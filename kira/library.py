@@ -319,7 +319,8 @@ class Library:
 
     # -- Shoots ---------------------------------------------------------------------
 
-    def create_shoot(self, name: str, year: str | None = None) -> dict:
+    def create_shoot(self, name: str, year: str | None = None, *, adopt: bool = False) -> dict:
+        """``adopt`` turns an existing folder without a manifest (copied in by hand) into the shoot."""
         root = self._require_online()
         clean = clean_folder_name(name)
         if clean.startswith(("_", ".")):
@@ -329,9 +330,9 @@ class Library:
             if not re.fullmatch(r"\d{4}", folder_year):
                 raise KiraError(HTTPStatus.BAD_REQUEST, "Year must have four digits")
             folder = root / folder_year / clean
-            if folder.exists():
+            if folder.exists() and not (adopt and folder.is_dir() and not (folder / MANIFEST_NAME).exists()):
                 raise KiraError(HTTPStatus.CONFLICT, f"A shoot named {clean} already exists in {folder_year}")
-            folder.mkdir(parents=True)
+            folder.mkdir(parents=True, exist_ok=True)
             shoot = {
                 "id": uuid.uuid4().hex[:12],
                 "name": clean,

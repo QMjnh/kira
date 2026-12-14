@@ -8,7 +8,9 @@ A folder with photos directly inside becomes one shoot, subfolders included; a f
 without any (``iphone/``) is looked into instead. Files are moved on the same drive and
 filed like an import: duplicates go to ``_trash``, unsure matches wait in review, files
 Kira does not handle stay where they were. Running it again continues where it stopped.
-Folders with the same year and name merge into one shoot.
+Folders with the same year and name merge into one shoot. A folder already at
+``<year>/<name>/`` without a manifest (copied in by hand) becomes a shoot where it is;
+if that run is interrupted, **Rescan folder** in Kira files the rest.
 """
 
 from __future__ import annotations
@@ -87,7 +89,8 @@ def migrate(library: Library, folder: Path, year: str, name: str) -> dict:
     shoot = next((item for item in library.shoots.values() if (item["year"], item["name"].casefold()) == wanted), None)
     if shoot:
         library.rescan(shoot["id"])  # picks up files moved just before an interrupted run saved
-    shoot = shoot or library.create_shoot(name, year)
+    in_place = folder == library.root / year / name
+    shoot = shoot or library.create_shoot(name, year, adopt=in_place)
     files = library._source_files(folder)
     counts: dict[str, int] = {}
     failed = []
@@ -129,6 +132,7 @@ def migrate(library: Library, folder: Path, year: str, name: str) -> dict:
         "shoot": f"{shoot['year']}/{shoot['name']}",
         "counts": counts,
         "failed": failed,
+        "in_place": in_place,
     }
 
 
@@ -152,7 +156,7 @@ def main() -> None:
             print(f"  {report['shoot']}: {report['counts']}")
             for line in report["failed"]:
                 print(f"  FAILED {line}")
-            if folder.exists():
+            if folder.exists() and not report["in_place"]:
                 print(f"  left behind in {folder}: files Kira does not handle")
     finally:
         library.close()

@@ -446,12 +446,28 @@
 
   document.querySelectorAll('dialog').forEach((dialog) => dialog.addEventListener('close', () => dialog.querySelectorAll('video').forEach((player) => player.pause())));
 
-  function openPhoto(photoId) {
+  function showPhoto(photoId) {
     state.photo = state.shoot.photos.find((p) => p.id === photoId);
     state.version = state.photo.final || state.photo.cover || state.photo.files[0]?.name;
     renderPhoto();
+  }
+
+  function openPhoto(photoId) {
+    showPhoto(photoId);
     el('photo-dialog').showModal();
   }
+
+  // Left/right arrows step through the photos the grid is showing.
+  document.addEventListener('keydown', (event) => {
+    const step = {ArrowLeft: -1, ArrowRight: 1}[event.key];
+    // A visible video player keeps the arrows for seeking; the hidden one can still hold focus.
+    if (!step || !el('photo-dialog').open || event.target.closest('video:not(.hidden)')) return;
+    const photos = visiblePhotos();
+    const next = photos[photos.findIndex((p) => p.id === state.photo.id) + step];
+    if (!next) return;
+    event.preventDefault();
+    showPhoto(next.id);
+  });
 
   function renderPhoto() {
     const photo = state.photo;
