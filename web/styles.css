@@ -199,6 +199,7 @@ details summary { cursor: pointer; }
 .bar span { display: block; height: 100%; background: var(--forest); transition: width .3s; }
 .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); background: var(--ink); color: white; padding: 10px 16px; border-radius: 10px; font-size: 14px; z-index: 40; max-width: min(640px, 92vw); box-shadow: var(--shadow); }
 .toast.error { background: var(--danger); }
+.toast-action { margin-left: 14px; background: none; border: 0; padding: 0; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
 
 @media (max-width: 760px) {
   main { width: calc(100% - 24px); }

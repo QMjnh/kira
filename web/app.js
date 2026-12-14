@@ -10,6 +10,7 @@
     filter: 'kept',
     selected: new Set(),
     photo: null,
+    anchor: null,
     version: null,
     cleanup: [],
     cleanupChosen: new Set(),
@@ -47,13 +48,24 @@
   };
   const day = (value) => captureDate(value)?.toLocaleDateString() ?? '';
 
-  function toast(message, isError = false) {
+  // ``action`` ({label, run}) adds a button, such as Undo, and keeps the toast up longer.
+  function toast(message, isError = false, action = null) {
     const node = el('toast');
+    // An open modal dialog makes the rest of the page inert, so the toast goes inside it.
+    (document.querySelector('dialog[open]') || document.body).append(node);
     node.textContent = message;
+    if (action) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'toast-action';
+      button.textContent = action.label;
+      button.addEventListener('click', () => { node.classList.add('hidden'); guarded(null, action.run); });
+      node.append(button);
+    }
     node.classList.toggle('error', isError);
     node.classList.remove('hidden');
     clearTimeout(toast.timer);
-    toast.timer = setTimeout(() => node.classList.add('hidden'), isError ? 7000 : 3500);
+    toast.timer = setTimeout(() => node.classList.add('hidden'), isError || action ? 7000 : 3500);
   }
 
   async function api(path, options = {}) {
@@ -299,20 +311,29 @@
     renderShoot();
   }));
 
+  // Shift-click selects every photo between the last one clicked and this one.
+  function clickSelect(id, range) {
+    const photos = visiblePhotos();
+    const from = range ? photos.findIndex((p) => p.id === state.anchor) : -1;
+    if (from < 0) {
+      state.selected.has(id) ? state.selected.delete(id) : state.selected.add(id);
+    } else {
+      const to = photos.findIndex((p) => p.id === id);
+      photos.slice(Math.min(from, to), Math.max(from, to) + 1).forEach((p) => state.selected.add(p.id));
+    }
+    state.anchor = id;
+    updateSelection();
+  }
+
+  // Keeps shift-click from also selecting the captions' text.
+  el('photo-grid').addEventListener('mousedown', (event) => { if (event.shiftKey) event.preventDefault(); });
+
   el('photo-grid').addEventListener('click', (event) => {
     const select = event.target.closest('[data-select]');
-    if (select) {
-      const id = select.dataset.select;
-      state.selected.has(id) ? state.selected.delete(id) : state.selected.add(id);
-      return updateSelection();
-    }
+    if (select) return clickSelect(select.dataset.select, event.shiftKey);
     const open = event.target.closest('[data-open]');
     if (open) {
-      if (event.shiftKey || event.ctrlKey || event.metaKey) {
-        const id = open.dataset.open;
-        state.selected.has(id) ? state.selected.delete(id) : state.selected.add(id);
-        return updateSelection();
-      }
+      if (event.shiftKey || event.ctrlKey || event.metaKey) return clickSelect(open.dataset.open, event.shiftKey);
       openPhoto(open.dataset.open);
     }
   });
@@ -332,8 +353,22 @@
     loadLibrary();
   }));
 
+  // Rejects or restores photos, then offers to undo it.
+  async function setRejected(photoIds, rejected) {
+    const shootId = state.shoot.id;
+    const send = (value) => post(`/api/shoots/${shootId}/reject`, {photo_ids: photoIds, rejected: value});
+    await send(rejected);
+    toast(`${plural(photoIds.length, 'photo')} ${rejected ? 'rejected' : 'restored'}`, false, {
+      label: 'Undo',
+      run: async () => {
+        await send(!rejected);
+        if (state.shoot?.id === shootId) await openShoot(shootId, true);
+      },
+    });
+  }
+
   el('reject-selected').addEventListener('click', () => guarded(el('reject-selected'), async () => {
-    await post(`/api/shoots/${state.shoot.id}/reject`, {photo_ids: [...state.selected], rejected: state.filter !== 'rejected'});
+    await setRejected([...state.selected], state.filter !== 'rejected');
     await openShoot(state.shoot.id);
   }));
 
@@ -444,7 +479,11 @@
     player.src = video;
   }
 
-  document.querySelectorAll('dialog').forEach((dialog) => dialog.addEventListener('close', () => dialog.querySelectorAll('video').forEach((player) => player.pause())));
+  document.querySelectorAll('dialog').forEach((dialog) => dialog.addEventListener('close', () => {
+    dialog.querySelectorAll('video').forEach((player) => player.pause());
+    // A toast shown inside the dialog, such as Undo after rejecting the last photo, stays on screen.
+    if (dialog.contains(el('toast'))) document.body.append(el('toast'));
+  }));
 
   function showPhoto(photoId) {
     state.photo = state.shoot.photos.find((p) => p.id === photoId);
@@ -457,16 +496,26 @@
     el('photo-dialog').showModal();
   }
 
-  // Left/right arrows step through the photos the grid is showing.
+  // Left/right arrows step through the photos the grid is showing; X, U and F reject, restore and
+  // make Final like in Lightroom. Clicking the buttons keeps their disabled state and error handling.
   document.addEventListener('keydown', (event) => {
+    if (!el('photo-dialog').open || event.ctrlKey || event.metaKey || event.altKey) return;
     const step = {ArrowLeft: -1, ArrowRight: 1}[event.key];
-    // A visible video player keeps the arrows for seeking; the hidden one can still hold focus.
-    if (!step || !el('photo-dialog').open || event.target.closest('video:not(.hidden)')) return;
-    const photos = visiblePhotos();
-    const next = photos[photos.findIndex((p) => p.id === state.photo.id) + step];
-    if (!next) return;
-    event.preventDefault();
-    showPhoto(next.id);
+    if (step) {
+      // A visible video player keeps the arrows for seeking; the hidden one can still hold focus.
+      if (event.target.closest('video:not(.hidden)')) return;
+      const photos = visiblePhotos();
+      const next = photos[photos.findIndex((p) => p.id === state.photo.id) + step];
+      if (!next) return;
+      event.preventDefault();
+      showPhoto(next.id);
+      return;
+    }
+    // Holding a key down should not reject a run of photos.
+    if (event.repeat) return;
+    const key = event.key.toLowerCase();
+    if ((key === 'x' && !state.photo.rejected) || (key === 'u' && state.photo.rejected)) el('toggle-reject').click();
+    else if (key === 'f') el('make-final').click();
   });
 
   function renderPhoto() {
@@ -509,10 +558,15 @@
     window.location.href = fileUrl(state.shoot.id, state.photo.id, state.version);
   });
 
+  // The photo leaves the grid's current filter either way, so the viewer moves on to its neighbour.
   el('toggle-reject').addEventListener('click', () => guarded(el('toggle-reject'), async () => {
-    await post(`/api/shoots/${state.shoot.id}/reject`, {photo_ids: [state.photo.id], rejected: !state.photo.rejected});
-    el('photo-dialog').close();
+    const photos = visiblePhotos();
+    const index = photos.findIndex((p) => p.id === state.photo.id);
+    const next = photos[index + 1] || photos[index - 1];
+    await setRejected([state.photo.id], !state.photo.rejected);
     await openShoot(state.shoot.id, true);
+    if (next && el('photo-dialog').open) showPhoto(next.id);
+    else el('photo-dialog').close();
   }));
 
   el('delete-version').addEventListener('click', async () => {
