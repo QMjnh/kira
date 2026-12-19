@@ -107,6 +107,7 @@
           <div class="row selection-actions">
             <span id="selection-count" class="muted"></span>
             <button id="select-all" class="quiet-button small" type="button">Select all</button>
+            <button id="compare-selected" class="quiet-button small" type="button" disabled title="Select 2 or more photos to compare side by side (C)">Compare</button>
             <button id="to-edit-selected" class="quiet-button small" type="button" disabled>To edit</button>
             <button id="send-ipad" class="primary-button small" type="button" disabled>Send to iPad</button>
             <select id="send-format" class="small" aria-label="File to send">
@@ -185,6 +186,7 @@
               <span id="gp-count" class="muted"></span>
               <button id="gp-select-all" class="quiet-button small hidden" type="button"></button>
               <button id="gp-clear" class="quiet-button small hidden" type="button">Clear</button>
+              <button id="gp-compare" class="quiet-button small hidden" type="button" title="Compare selected items side by side">Compare</button>
               <button id="gp-add" class="primary-button small hidden" type="button" aria-haspopup="dialog" disabled>Review import</button>
               <button id="gp-stop" class="quiet-button small hidden" type="button">Stop download</button>
             </div>
@@ -353,6 +355,7 @@
           <ol id="version-list" class="version-list"></ol>
           <div class="row wrap">
             <button id="make-final" class="primary-button small" type="button">Make Final</button>
+            <button id="compare-versions" class="quiet-button small hidden" type="button">Compare versions</button>
             <button id="toggle-to-edit" class="quiet-button small" type="button">To edit</button>
             <button id="download-version" class="quiet-button small" type="button">Download</button>
             <button id="toggle-reject" class="quiet-button small" type="button">Reject</button>
@@ -432,10 +435,40 @@
       </div>
     </dialog>
 
+    <!-- Side-by-side comparison -->
+    <dialog id="compare-dialog" class="compare-dialog" aria-labelledby="compare-title">
+      <div class="compare-shell">
+        <header class="compare-bar">
+          <div class="row wrap">
+            <h2 id="compare-title">Compare</h2>
+            <span id="compare-count" class="compare-muted"></span>
+          </div>
+          <div class="row wrap compare-controls">
+            <div id="compare-layout" class="segmented compare-segmented hidden" role="tablist" aria-label="Layout">
+              <button type="button" data-compare-layout="all" class="active">All</button>
+              <button type="button" data-compare-layout="pair">2-up</button>
+            </div>
+            <div class="segmented compare-segmented" role="group" aria-label="Zoom">
+              <button type="button" data-compare-zoom="1" class="active">Fit</button>
+              <button type="button" data-compare-zoom="2">2×</button>
+              <button type="button" data-compare-zoom="4">4×</button>
+            </div>
+            <span id="compare-zoom-readout" class="compare-muted hidden"></span>
+            <button id="compare-sync" class="quiet-button small compare-sync active" type="button" aria-pressed="true" title="Zoom and pan all photos together (S)">Sync zoom</button>
+            <button class="quiet-button small" type="button" data-close>Close</button>
+          </div>
+        </header>
+        <div id="compare-grid" class="compare-grid"></div>
+        <div id="compare-strip" class="compare-strip hidden" aria-label="Compared photos"></div>
+        <footer id="compare-keys" class="compare-keys desktop-only"></footer>
+      </div>
+    </dialog>
+
     <div id="tasks" class="tasks" aria-live="polite"></div>
     <div id="toast" class="toast hidden" role="status"></div>
   </div>
   <script src="/sha256.js"></script>
+  <script src="/compare.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

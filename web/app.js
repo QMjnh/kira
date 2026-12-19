@@ -26,6 +26,17 @@
     gpMonth: '',
     gpFilter: '',
     gpLimit: 0,
+    compare: {
+      source: 'shoot',
+      shootId: null,
+      items: [],
+      layout: 'all',
+      slots: [0, 1],
+      activeSlot: 0,
+      focus: 0,
+      sync: true,
+      view: {zoom: 1, x: 0, y: 0},
+    },
   };
 
   const el = (id) => document.getElementById(id);
@@ -55,8 +66,9 @@
   // ``action`` ({label, run}) adds a button, such as Undo, and keeps the toast up longer.
   function toast(message, isError = false, action = null) {
     const node = el('toast');
-    // An open modal dialog makes the rest of the page inert, so the toast goes inside it.
-    (document.querySelector('dialog[open]') || document.body).append(node);
+    // An open modal dialog makes the rest of the page inert, so the toast goes inside the topmost one.
+    const openDialogs = [...document.querySelectorAll('dialog[open]')];
+    (openDialogs.at(-1) || document.body).append(node);
     node.textContent = message;
     if (action) {
       const button = document.createElement('button');
@@ -307,6 +319,7 @@
     const selectedPhotos = state.shoot.photos.filter((p) => state.selected.has(p.id));
     const allToEdit = count > 0 && selectedPhotos.every(isToEdit);
     el('selection-count').textContent = count ? `${count} selected` : '';
+    el('compare-selected').disabled = count < 2;
     el('to-edit-selected').disabled = !count || state.filter === 'rejected';
     el('to-edit-selected').textContent = (state.filter === 'to-edit' || allToEdit) ? 'Remove from To edit' : 'To edit';
     el('send-ipad').disabled = !count;
@@ -389,6 +402,8 @@
     });
   }
 
+  el('compare-selected').addEventListener('click', openCompareShoot);
+
   el('to-edit-selected').addEventListener('click', () => guarded(el('to-edit-selected'), async () => {
     const ids = [...state.selected];
     const selectedPhotos = state.shoot.photos.filter((p) => state.selected.has(p.id));
@@ -398,7 +413,7 @@
   }));
 
   // Rejects or restores photos, then offers to undo it.
-  async function setRejected(photoIds, rejected) {
+  async function setRejected(photoIds, rejected, onUndo = null) {
     const shootId = state.shoot.id;
     const send = (value) => post(`/api/shoots/${shootId}/reject`, {photo_ids: photoIds, rejected: value});
     await send(rejected);
@@ -406,7 +421,10 @@
       label: 'Undo',
       run: async () => {
         await send(!rejected);
-        if (state.shoot?.id === shootId) await openShoot(shootId, true);
+        if (state.shoot?.id === shootId) {
+          await openShoot(shootId, true);
+          if (onUndo) onUndo();
+        }
       },
     });
   }
@@ -526,7 +544,10 @@
   document.querySelectorAll('dialog').forEach((dialog) => dialog.addEventListener('close', () => {
     dialog.querySelectorAll('video').forEach((player) => player.pause());
     // A toast shown inside the dialog, such as Undo after rejecting the last photo, stays on screen.
-    if (dialog.contains(el('toast'))) document.body.append(el('toast'));
+    if (dialog.contains(el('toast'))) {
+      const openDialogs = [...document.querySelectorAll('dialog[open]')];
+      (openDialogs.at(-1) || document.body).append(el('toast'));
+    }
   }));
 
   function showPhoto(photoId) {
@@ -543,7 +564,7 @@
   // Left/right arrows step through the photos the grid is showing; E, X, U and F mark To edit,
   // reject, restore and toggle Final. Clicking the buttons keeps their disabled state and error handling.
   document.addEventListener('keydown', (event) => {
-    if (!el('photo-dialog').open || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (!el('photo-dialog').open || el('compare-dialog').open || event.ctrlKey || event.metaKey || event.altKey) return;
     const step = {ArrowLeft: -1, ArrowRight: 1}[event.key];
     if (step) {
       // A visible video player keeps the arrows for seeking; the hidden one can still hold focus.
@@ -589,6 +610,7 @@
     el('make-final').textContent = isPinnedFinal
       ? (hasEdits ? 'Unpin Final' : 'Remove Final')
       : (photo.final === file?.name ? 'Keep as Final' : 'Make Final');
+    el('compare-versions').classList.toggle('hidden', viewablePhotoFiles(photo).length < 2);
     el('toggle-to-edit').disabled = photo.rejected;
     el('toggle-to-edit').textContent = toEdit ? 'Remove from To edit' : 'To edit';
     el('toggle-reject').textContent = photo.rejected ? 'Restore' : 'Reject';
@@ -659,6 +681,746 @@
   });
 
   document.querySelectorAll('dialog [data-close]').forEach((button) => button.addEventListener('click', () => button.closest('dialog').close()));
+
+  // -- Side-by-side comparison ----------------------------------------------------------------
+
+  const VERSION_ORDER = {original: 0, live: 1, edit: 2, project: 3, sidecar: 4, copy: 5};
+  const viewablePhotoFiles = (photo) => [...(photo?.files || [])]
+    .filter((f) => ['original', 'live', 'edit', 'copy'].includes(f.role))
+    .sort((a, b) => (VERSION_ORDER[a.role] ?? 9) - (VERSION_ORDER[b.role] ?? 9) || (a.edit || 0) - (b.edit || 0));
+  const defaultPhotoVersion = (photo) => photo.final || photo.cover || viewablePhotoFiles(photo)[0]?.name || photo.files[0]?.name;
+
+  function resetCompareState(source, items, focus = 0) {
+    state.compare = {
+      source,
+      shootId: source === 'gphotos' ? null : state.shoot?.id || null,
+      items,
+      layout: 'all',
+      slots: KiraCompare.pairSlots(items.length, [0, 1]),
+      activeSlot: 0,
+      focus: Math.max(0, Math.min(focus, Math.max(0, items.length - 1))),
+      sync: true,
+      view: {zoom: 1, x: 0, y: 0},
+    };
+  }
+
+  function openCompareShoot() {
+    if (!state.shoot || state.selected.size < 2) return;
+    let photos = visiblePhotos().filter((p) => state.selected.has(p.id));
+    if (photos.length < 2) photos = state.shoot.photos.filter((p) => state.selected.has(p.id));
+    if (photos.length < 2) return;
+    resetCompareState('shoot', photos.map((photo) => ({
+      key: `photo:${photo.id}`,
+      photoId: photo.id,
+      version: defaultPhotoVersion(photo),
+      view: {zoom: 1, x: 0, y: 0},
+    })));
+    renderCompare();
+    el('compare-dialog').showModal();
+  }
+
+  function openCompareVersions() {
+    if (!state.shoot || !state.photo) return;
+    const files = viewablePhotoFiles(state.photo);
+    if (files.length < 2) return;
+    const items = files.map((file) => ({
+      key: `version:${state.photo.id}:${file.name}`,
+      photoId: state.photo.id,
+      version: file.name,
+      view: {zoom: 1, x: 0, y: 0},
+    }));
+    const currentIdx = Math.max(0, files.findIndex((f) => f.name === state.version));
+    resetCompareState('versions', items, currentIdx);
+    renderCompare();
+    el('compare-dialog').showModal();
+  }
+
+  function openCompareGPhotos() {
+    if (gpChosen.size < 2) return;
+    const ordered = [];
+    const seen = new Set();
+    for (const item of state.gpShown || []) {
+      if (gpChosen.has(item.media_key)) { ordered.push(gpChosen.get(item.media_key)); seen.add(item.media_key); }
+    }
+    for (const [key, item] of gpChosen) {
+      if (!seen.has(key)) ordered.push(item);
+    }
+    if (ordered.length < 2) return;
+    resetCompareState('gphotos', ordered.map((item) => ({
+      key: `gp:${item.media_key}`,
+      gpItem: item,
+      view: {zoom: 1, x: 0, y: 0},
+    })));
+    renderCompare();
+    el('compare-dialog').showModal();
+  }
+
+  el('compare-versions').addEventListener('click', openCompareVersions);
+  el('gp-compare').addEventListener('click', openCompareGPhotos);
+
+  function compareEffectiveLayout() {
+    return state.compare.items.length >= 3 && state.compare.layout === 'pair' ? 'pair' : 'all';
+  }
+
+  function compareFocusedIndex() {
+    const cmp = state.compare;
+    if (!cmp.items.length) return -1;
+    if (compareEffectiveLayout() === 'pair') {
+      cmp.slots = KiraCompare.pairSlots(cmp.items.length, cmp.slots);
+      return cmp.slots[cmp.activeSlot === 1 ? 1 : 0] ?? cmp.slots[0];
+    }
+    cmp.focus = Math.max(0, Math.min(cmp.focus, cmp.items.length - 1));
+    return cmp.focus;
+  }
+
+  function compareViewFor(index) {
+    if (state.compare.sync) return state.compare.view;
+    return state.compare.items[index]?.view || {zoom: 1, x: 0, y: 0};
+  }
+
+  function compareStageBounds(stage, zoom) {
+    const img = stage.querySelector('img:not(.hidden)');
+    if (!img) return {maxX: 0, maxY: 0};
+    const rect = stage.getBoundingClientRect();
+    const clamped = KiraCompare.clampPan(1e6, 1e6, zoom, rect.width, rect.height, img.naturalWidth, img.naturalHeight);
+    return {maxX: clamped.x, maxY: clamped.y};
+  }
+
+  function applyCompareTransformForStage(stage) {
+    const index = Number(stage.dataset.compareIndex);
+    const view = compareViewFor(index);
+    const img = stage.querySelector('img:not(.hidden)');
+    const isVideo = Boolean(stage.querySelector('video:not(.hidden)'));
+    stage.classList.toggle('can-zoom', Boolean(img) && !isVideo && view.zoom <= 1);
+    stage.classList.toggle('zoomed', Boolean(img) && !isVideo && view.zoom > 1);
+    if (!img) return;
+    const rect = stage.getBoundingClientRect();
+    const pan = KiraCompare.clampPan(view.x, view.y, view.zoom, rect.width, rect.height, img.naturalWidth, img.naturalHeight);
+    img.style.transform = view.zoom <= 1
+      ? ''
+      : `translate(${(pan.x * 100).toFixed(3)}%, ${(pan.y * 100).toFixed(3)}%) scale(${view.zoom.toFixed(4)})`;
+  }
+
+  function applyCompareTransforms() {
+    el('compare-grid').querySelectorAll('.compare-stage').forEach(applyCompareTransformForStage);
+  }
+
+  function updateCompareControls() {
+    const cmp = state.compare;
+    const layout = compareEffectiveLayout();
+    el('compare-layout').classList.toggle('hidden', cmp.items.length < 3);
+    document.querySelectorAll('[data-compare-layout]').forEach((btn) => btn.classList.toggle('active', btn.dataset.compareLayout === layout));
+    const focused = compareFocusedIndex();
+    const activeView = focused >= 0 ? compareViewFor(focused) : cmp.view;
+    const z = KiraCompare.clampZoom(activeView.zoom);
+    document.querySelectorAll('[data-compare-zoom]').forEach((btn) => {
+      const target = Number(btn.dataset.compareZoom);
+      btn.classList.toggle('active', Math.abs(z - target) < 0.05);
+    });
+    const readout = el('compare-zoom-readout');
+    const customZoom = z > 1 && ![2, 4].some((preset) => Math.abs(z - preset) < 0.05);
+    readout.classList.toggle('hidden', !customZoom);
+    if (customZoom) readout.textContent = `${z.toFixed(1)}×`;
+    el('compare-sync').classList.toggle('active', cmp.sync);
+    el('compare-sync').setAttribute('aria-pressed', String(cmp.sync));
+  }
+
+  function updateCompareFocus() {
+    const cmp = state.compare;
+    const layout = compareEffectiveLayout();
+    const focused = compareFocusedIndex();
+    el('compare-grid').querySelectorAll('.compare-pane').forEach((pane) => {
+      const idx = Number(pane.dataset.compareIndex);
+      const slot = Number(pane.dataset.compareSlot);
+      const isFocused = layout === 'pair' ? slot === cmp.activeSlot : idx === focused;
+      pane.classList.toggle('focused', isFocused);
+    });
+    el('compare-strip').querySelectorAll('.compare-thumb').forEach((thumb) => {
+      const idx = Number(thumb.dataset.compareThumb);
+      thumb.classList.toggle('active-slot', layout === 'pair' && idx === focused);
+    });
+    updateCompareControls();
+  }
+
+  function clampCompareViewToStages(view, targetIndex = null) {
+    if (view.zoom <= 1) { view.x = 0; view.y = 0; return; }
+    const selector = targetIndex === null ? '.compare-stage' : `.compare-stage[data-compare-index="${targetIndex}"]`;
+    let maxX = 0;
+    let maxY = 0;
+    let measured = false;
+    el('compare-grid').querySelectorAll(selector).forEach((stage) => {
+      const img = stage.querySelector('img:not(.hidden)');
+      if (!img || !img.naturalWidth) return;
+      const b = compareStageBounds(stage, view.zoom);
+      maxX = Math.max(maxX, b.maxX);
+      maxY = Math.max(maxY, b.maxY);
+      measured = true;
+    });
+    if (measured) {
+      view.x = Math.max(-maxX, Math.min(maxX, view.x));
+      view.y = Math.max(-maxY, Math.min(maxY, view.y));
+    }
+  }
+
+  function setCompareZoom(nextZoom, relX = 0, relY = 0, targetIndex = null) {
+    const cmp = state.compare;
+    if (cmp.sync) {
+      cmp.view = KiraCompare.zoomAtPoint(cmp.view.zoom, cmp.view.x, cmp.view.y, nextZoom, relX, relY);
+      clampCompareViewToStages(cmp.view, null);
+    } else {
+      const idx = targetIndex ?? compareFocusedIndex();
+      if (idx < 0 || !cmp.items[idx]) return;
+      const v = cmp.items[idx].view;
+      cmp.items[idx].view = KiraCompare.zoomAtPoint(v.zoom, v.x, v.y, nextZoom, relX, relY);
+      clampCompareViewToStages(cmp.items[idx].view, idx);
+    }
+    applyCompareTransforms();
+    updateCompareControls();
+  }
+
+  function renderComparePane(item, index, slotIndex, layout) {
+    const cmp = state.compare;
+    const canRemove = cmp.items.length > 1;
+    const stepControls = layout === 'pair' && cmp.items.length > 2
+      ? `<button type="button" class="quiet-button small" data-compare-step="-1" data-compare-slot="${slotIndex}" aria-label="Previous photo" title="Previous photo">‹</button><button type="button" class="quiet-button small" data-compare-step="1" data-compare-slot="${slotIndex}" aria-label="Next photo" title="Next photo">›</button>`
+      : '';
+    const removeBtn = canRemove
+      ? `<button type="button" class="quiet-button small" data-compare-remove="${index}" aria-label="Remove from comparison" title="Remove from comparison">✕</button>`
+      : '';
+
+    let title = '';
+    let pills = '';
+    let meta = '';
+    let actions = '';
+    let still = '';
+    let video = '';
+    let rejected = false;
+    let preload = 'metadata';
+
+    if (cmp.source === 'gphotos') {
+      const gp = item.gpItem;
+      title = gp.file_name || 'Unnamed';
+      pills = [
+        gp.pending_review ? '<span class="pill">In review</span>' : gpStatus[gp.status] || '',
+        gp.video ? '<span class="pill">Video</span>' : '',
+      ].join('');
+      meta = [
+        captureLabel(gp.local_time) || '',
+        gp.width && gp.height ? `${gp.width}×${gp.height}` : '',
+        gp.size ? bytes(gp.size) : '',
+      ].filter(Boolean).join(' · ');
+      still = gp.thumbnail ? gpThumb(gp.media_key, 1600) : '';
+      video = gp.video && gp.thumbnail && state.gp?.web?.connected
+        ? withToken(`/api/gphotos/video?key=${encodeURIComponent(gp.media_key)}`) : '';
+      preload = 'none';
+      actions = `${stepControls}<button type="button" class="quiet-button small" data-compare-gp-deselect="${index}">Deselect</button>${removeBtn}`;
+    } else {
+      const photo = state.shoot?.photos.find((p) => p.id === item.photoId);
+      if (!photo) return '';
+      rejected = photo.rejected;
+      const files = viewablePhotoFiles(photo);
+      const file = photo.files.find((f) => f.name === item.version) || files[0] || photo.files[0];
+      if (file) item.version = file.name;
+      const toEdit = isToEdit(photo);
+      still = file ? previewUrl(state.shoot.id, photo.id, file.name, 1600) : '';
+      video = file && !file.missing && isVideoName(file.name)
+        ? fileUrl(state.shoot.id, photo.id, file.name, '?inline=1') : '';
+
+      if (cmp.source === 'versions') {
+        title = file ? roleLabel(file) : photo.stem;
+        pills = [
+          file?.name === photo.final ? '<span class="pill final">Final</span>' : '',
+          file?.missing ? '<span class="pill warn">Missing</span>' : '',
+        ].join('');
+        meta = [file?.name || '', file ? bytes(file.size) : '', file?.source ? `from ${file.source}` : ''].filter(Boolean).join(' · ');
+        const finalable = file && ['original', 'edit'].includes(file.role) && photo.kind !== 'video';
+        const isPinnedFinal = Boolean(file && photo.final === file.name && photo.final_pinned);
+        const hasEdits = photo.files.some((f) => f.role === 'edit' && !f.missing);
+        const finalLabel = isPinnedFinal
+          ? (hasEdits ? 'Unpin Final' : 'Remove Final')
+          : (photo.final === file?.name ? 'Keep as Final' : 'Make Final');
+        const finalClass = isPinnedFinal ? 'quiet-button small' : 'primary-button small';
+        actions = `${stepControls}<button type="button" class="${finalClass}" data-compare-final="${index}" ${finalable ? '' : 'disabled'}>${finalLabel}</button>${removeBtn}`;
+      } else {
+        title = photo.stem;
+        pills = [
+          toEdit ? '<span class="pill to-edit">To edit</span>' : '',
+          photo.rejected ? '<span class="pill warn">Rejected</span>' : '',
+          photo.kind === 'video' ? '<span class="pill">Video</span>' : '',
+        ].join('');
+        const formats = [...new Set(photo.files.filter((f) => f.role === 'original').map((f) => f.name.split('.').pop().toUpperCase()))].join('+');
+        meta = [captureLabel(photo.capture_time) || '', photo.model, formats, file ? bytes(file.size) : ''].filter(Boolean).join(' · ');
+        const versionSelect = files.length > 1
+          ? `<select class="compare-version" data-compare-version="${index}" aria-label="Version for ${escapeHtml(photo.stem)}">${files.map((f) => `<option value="${escapeHtml(f.name)}" ${f.name === item.version ? 'selected' : ''}>${escapeHtml(roleLabel(f))}${f.name === photo.final ? ' (Final)' : ''}</option>`).join('')}</select>`
+          : '';
+        actions = `${stepControls}${versionSelect}<button type="button" class="quiet-button small compare-sync ${toEdit ? 'active' : ''}" data-compare-to-edit="${index}" aria-pressed="${toEdit}" ${photo.rejected ? 'disabled' : ''}>To edit</button><button type="button" class="quiet-button small" data-compare-reject="${index}">${photo.rejected ? 'Restore' : 'Reject'}</button>${removeBtn}`;
+      }
+    }
+
+    const media = video
+      ? `<video controls playsinline preload="${preload}" poster="${escapeHtml(still)}" src="${escapeHtml(video)}"></video><img class="hidden" alt="" draggable="false"><p class="viewer-none hidden"></p>`
+      : still
+        ? `<img alt="${escapeHtml(title)}" draggable="false" src="${escapeHtml(still)}"><p class="viewer-none hidden"></p>`
+        : '<p class="viewer-none">No preview for this file.</p>';
+
+    const focused = layout === 'pair' ? slotIndex === cmp.activeSlot : index === cmp.focus;
+    return `<section class="compare-pane ${focused ? 'focused' : ''} ${rejected ? 'rejected' : ''}" data-compare-index="${index}" data-compare-slot="${slotIndex}">
+      <div class="compare-stage" data-compare-index="${index}" data-compare-slot="${slotIndex}" data-still="${escapeHtml(still)}">${media}</div>
+      <div class="compare-foot">
+        <div class="compare-info">
+          <div class="compare-name"><span title="${escapeHtml(title)}">${escapeHtml(title)}</span>${pills}</div>
+          <div class="compare-meta" title="${escapeHtml(meta)}">${escapeHtml(meta)}</div>
+        </div>
+        <div class="compare-actions">${actions}</div>
+      </div>
+    </section>`;
+  }
+
+  function renderCompare() {
+    const cmp = state.compare;
+    if (!cmp.items.length) {
+      if (el('compare-dialog').open) el('compare-dialog').close();
+      return;
+    }
+    const layout = compareEffectiveLayout();
+    cmp.slots = KiraCompare.pairSlots(cmp.items.length, cmp.slots);
+    cmp.focus = Math.max(0, Math.min(cmp.focus, cmp.items.length - 1));
+    if (layout === 'pair' && cmp.slots.length < 2) cmp.activeSlot = 0;
+
+    if (cmp.source === 'versions' && state.photo) {
+      el('compare-title').textContent = `Compare versions · ${state.photo.stem}`;
+      el('compare-count').textContent = plural(cmp.items.length, 'version');
+    } else if (cmp.source === 'gphotos') {
+      el('compare-title').textContent = 'Compare Google Photos';
+      el('compare-count').textContent = plural(cmp.items.length, 'item');
+    } else {
+      el('compare-title').textContent = 'Compare';
+      el('compare-count').textContent = plural(cmp.items.length, 'photo');
+    }
+
+    const visibleIndices = layout === 'pair' ? cmp.slots : cmp.items.map((_, i) => i);
+    const grid = el('compare-grid');
+    grid.style.setProperty('--compare-cols', String(KiraCompare.gridColumns(visibleIndices.length, layout)));
+    grid.classList.toggle('single', visibleIndices.length <= 1);
+    grid.classList.toggle('scroll-rows', layout === 'all' && visibleIndices.length > 6);
+    grid.innerHTML = visibleIndices.map((itemIndex, slotIndex) => renderComparePane(cmp.items[itemIndex], itemIndex, slotIndex, layout)).join('');
+
+    grid.querySelectorAll('.compare-stage').forEach((stage) => {
+      const img = stage.querySelector('img');
+      const player = stage.querySelector('video');
+      const none = stage.querySelector('.viewer-none');
+      if (img && !player) {
+        img.addEventListener('load', () => applyCompareTransformForStage(stage));
+        img.addEventListener('error', () => {
+          img.classList.add('hidden');
+          if (none) { none.textContent = 'No preview for this file.'; none.classList.remove('hidden'); }
+          applyCompareTransformForStage(stage);
+        });
+      }
+      if (player) {
+        player.addEventListener('error', () => {
+          player.classList.add('hidden');
+          player.removeAttribute('src');
+          if (none) { none.textContent = "This browser can't play this video."; none.classList.remove('hidden'); }
+          const still = stage.dataset.still;
+          if (img && still) { img.src = still; img.classList.remove('hidden'); }
+        });
+      }
+    });
+
+    const strip = el('compare-strip');
+    strip.classList.toggle('hidden', layout !== 'pair');
+    if (layout === 'pair') {
+      const focused = compareFocusedIndex();
+      strip.innerHTML = cmp.items.map((item, idx) => {
+        let thumbUrl = '';
+        let label = '';
+        if (cmp.source === 'gphotos') {
+          thumbUrl = item.gpItem.thumbnail ? gpThumb(item.gpItem.media_key, 200) : '';
+          label = item.gpItem.file_name || 'Item';
+        } else {
+          const photo = state.shoot?.photos.find((p) => p.id === item.photoId);
+          thumbUrl = photo && item.version ? previewUrl(state.shoot.id, photo.id, item.version, 480) : '';
+          label = cmp.source === 'versions' ? (photo?.files.find((f) => f.name === item.version)?.name || item.version) : (photo?.stem || '');
+        }
+        const badge = cmp.slots[0] === idx ? '<span class="compare-thumb-badge">L</span>' : cmp.slots[1] === idx ? '<span class="compare-thumb-badge">R</span>' : '';
+        const inPair = cmp.slots.includes(idx);
+        return `<button type="button" class="compare-thumb ${inPair ? 'in-pair' : ''} ${idx === focused ? 'active-slot' : ''}" data-compare-thumb="${idx}" title="${escapeHtml(label)}">${thumbUrl ? `<img loading="lazy" src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(label)}">` : escapeHtml(label.slice(0, 4))}${badge}</button>`;
+      }).join('');
+    } else {
+      strip.replaceChildren();
+    }
+
+    const keys = [];
+    keys.push(layout === 'pair' ? '← → step pane · 1/2 switch pane' : '← → focus');
+    if (cmp.source === 'shoot') keys.push('E to edit · X reject · U restore');
+    else if (cmp.source === 'versions') keys.push('F toggle Final');
+    keys.push('Z zoom · +/− step · 0 fit · S sync · double-click to zoom');
+    el('compare-keys').textContent = `Keys: ${keys.join(' · ')}`;
+
+    applyCompareTransforms();
+    updateCompareControls();
+  }
+
+  function removeCompareItem(index) {
+    const cmp = state.compare;
+    const next = KiraCompare.removeAt(cmp.items, index, cmp.slots, cmp.activeSlot, cmp.focus);
+    cmp.items = next.items;
+    cmp.slots = next.slots;
+    cmp.activeSlot = next.activeSlot;
+    cmp.focus = next.focus;
+    if (!cmp.items.length) el('compare-dialog').close();
+    else renderCompare();
+  }
+
+  // Layout, zoom preset, and sync toolbar controls
+  document.querySelectorAll('[data-compare-layout]').forEach((button) => button.addEventListener('click', () => {
+    state.compare.layout = button.dataset.compareLayout;
+    renderCompare();
+  }));
+
+  document.querySelectorAll('[data-compare-zoom]').forEach((button) => button.addEventListener('click', () => {
+    setCompareZoom(Number(button.dataset.compareZoom));
+  }));
+
+  el('compare-sync').addEventListener('click', () => {
+    const cmp = state.compare;
+    if (cmp.sync) {
+      // Switching to independent zoom/pan: snapshot the shared view into each item so nothing jumps.
+      cmp.items.forEach((item) => { item.view = {...cmp.view}; });
+      cmp.sync = false;
+    } else {
+      // Switching back to synced zoom/pan: adopt the focused pane's view across all panes.
+      const focused = compareFocusedIndex();
+      cmp.view = {...(cmp.items[focused]?.view || {zoom: 1, x: 0, y: 0})};
+      cmp.sync = true;
+    }
+    applyCompareTransforms();
+    updateCompareControls();
+  });
+
+  // Filmstrip clicks in 2-up mode
+  el('compare-strip').addEventListener('click', (event) => {
+    const thumb = event.target.closest('[data-compare-thumb]');
+    if (!thumb) return;
+    const cmp = state.compare;
+    const picked = KiraCompare.pickPairItem(cmp.items.length, cmp.slots, cmp.activeSlot, Number(thumb.dataset.compareThumb));
+    cmp.slots = picked.slots;
+    cmp.activeSlot = picked.activeSlot;
+    renderCompare();
+  });
+
+  // Per-pane actions
+  el('compare-grid').addEventListener('change', (event) => {
+    const select = event.target.closest('[data-compare-version]');
+    if (!select) return;
+    const idx = Number(select.dataset.compareVersion);
+    if (!state.compare.items[idx]) return;
+    state.compare.items[idx].version = select.value;
+    renderCompare();
+  });
+
+  el('compare-grid').addEventListener('click', (event) => {
+    const pane = event.target.closest('.compare-pane');
+    if (pane) {
+      const idx = Number(pane.dataset.compareIndex);
+      const slot = Number(pane.dataset.compareSlot);
+      if (compareEffectiveLayout() === 'pair') state.compare.activeSlot = slot;
+      else state.compare.focus = idx;
+      updateCompareFocus();
+    }
+
+    const stepBtn = event.target.closest('[data-compare-step]');
+    if (stepBtn) {
+      const cmp = state.compare;
+      const slot = Number(stepBtn.dataset.compareSlot);
+      cmp.activeSlot = slot;
+      cmp.slots = KiraCompare.stepPairSlot(cmp.items.length, cmp.slots, slot, Number(stepBtn.dataset.compareStep));
+      renderCompare();
+      return;
+    }
+
+    const removeBtn = event.target.closest('[data-compare-remove]');
+    if (removeBtn) {
+      removeCompareItem(Number(removeBtn.dataset.compareRemove));
+      return;
+    }
+
+    const gpDeselect = event.target.closest('[data-compare-gp-deselect]');
+    if (gpDeselect) {
+      const idx = Number(gpDeselect.dataset.compareGpDeselect);
+      const item = state.compare.items[idx];
+      if (!item) return;
+      gpChosen.delete(item.gpItem.media_key);
+      updateGPSelection();
+      removeCompareItem(idx);
+      return;
+    }
+
+    const rejectBtn = event.target.closest('[data-compare-reject]');
+    if (rejectBtn) {
+      const idx = Number(rejectBtn.dataset.compareReject);
+      const entry = state.compare.items[idx];
+      const photo = entry && state.shoot?.photos.find((p) => p.id === entry.photoId);
+      if (!photo) return;
+      const shootId = state.shoot.id;
+      const nextRejected = !photo.rejected;
+      const leavesFilter = (state.filter === 'rejected') !== nextRejected;
+      guarded(rejectBtn, async () => {
+        await setRejected([photo.id], nextRejected, () => {
+          if (leavesFilter) {
+            state.selected.add(photo.id);
+            updateSelection();
+            if (el('compare-dialog').open && state.compare.source === 'shoot' && state.compare.shootId === shootId) {
+              state.compare.items = KiraCompare.restoreAt(state.compare.items, entry, idx);
+              renderCompare();
+            }
+          } else if (el('compare-dialog').open && state.compare.source === 'shoot' && state.compare.shootId === shootId) {
+            renderCompare();
+          }
+        });
+        if (leavesFilter) state.selected.delete(photo.id);
+        await openShoot(shootId, true);
+        if (!el('compare-dialog').open) return;
+        if (leavesFilter) removeCompareItem(idx);
+        else renderCompare();
+      });
+      return;
+    }
+
+    const toEditBtn = event.target.closest('[data-compare-to-edit]');
+    if (toEditBtn) {
+      const idx = Number(toEditBtn.dataset.compareToEdit);
+      const entry = state.compare.items[idx];
+      const photo = entry && state.shoot?.photos.find((p) => p.id === entry.photoId);
+      if (!photo || photo.rejected) return;
+      const shootId = state.shoot.id;
+      const mark = !isToEdit(photo);
+      const leavesFilter = state.filter === 'to-edit' && !mark;
+      guarded(toEditBtn, async () => {
+        await setToEdit([photo.id], mark, () => {
+          if (leavesFilter) {
+            state.selected.add(photo.id);
+            updateSelection();
+            if (el('compare-dialog').open && state.compare.source === 'shoot' && state.compare.shootId === shootId) {
+              state.compare.items = KiraCompare.restoreAt(state.compare.items, entry, idx);
+              renderCompare();
+            }
+          } else if (el('compare-dialog').open && state.compare.source === 'shoot' && state.compare.shootId === shootId) {
+            renderCompare();
+          }
+        });
+        if (leavesFilter) state.selected.delete(photo.id);
+        await openShoot(shootId, true);
+        if (!el('compare-dialog').open) return;
+        if (leavesFilter) removeCompareItem(idx);
+        else renderCompare();
+      });
+      return;
+    }
+
+    const finalBtn = event.target.closest('[data-compare-final]');
+    if (finalBtn) {
+      const idx = Number(finalBtn.dataset.compareFinal);
+      const entry = state.compare.items[idx];
+      const photo = entry && state.shoot?.photos.find((p) => p.id === entry.photoId);
+      if (!photo) return;
+      guarded(finalBtn, async () => {
+        const unpin = photo.final === entry.version && photo.final_pinned;
+        const updated = await post(`/api/shoots/${state.shoot.id}/final`, {
+          photo_id: photo.id,
+          name: unpin ? null : entry.version,
+        });
+        Object.assign(photo, updated);
+        if (state.photo?.id === photo.id) { Object.assign(state.photo, updated); renderPhoto(); }
+        renderCompare();
+        await openShoot(state.shoot.id, true);
+        const refreshed = state.shoot?.photos.find((p) => p.id === photo.id);
+        if (refreshed && state.photo?.id === photo.id) state.photo = refreshed;
+      });
+    }
+  });
+
+  // Pointer drag-to-pan, double-click zoom, and wheel zoom on compare stages
+  let compareDrag = null;
+
+  el('compare-grid').addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const stage = event.target.closest('.compare-stage');
+    if (!stage || event.target.closest('video, button, select, a')) return;
+    const idx = Number(stage.dataset.compareIndex);
+    const slot = Number(stage.dataset.compareSlot);
+    if (compareEffectiveLayout() === 'pair') state.compare.activeSlot = slot;
+    else state.compare.focus = idx;
+    updateCompareFocus();
+
+    const img = stage.querySelector('img:not(.hidden)');
+    const view = compareViewFor(idx);
+    if (!img || view.zoom <= 1) return;
+    event.preventDefault();
+    stage.setPointerCapture(event.pointerId);
+    stage.classList.add('dragging');
+    compareDrag = {pointerId: event.pointerId, stage, index: idx, lastX: event.clientX, lastY: event.clientY};
+  });
+
+  el('compare-grid').addEventListener('pointermove', (event) => {
+    if (!compareDrag || event.pointerId !== compareDrag.pointerId) return;
+    const rect = compareDrag.stage.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dx = (event.clientX - compareDrag.lastX) / rect.width;
+    const dy = (event.clientY - compareDrag.lastY) / rect.height;
+    compareDrag.lastX = event.clientX;
+    compareDrag.lastY = event.clientY;
+    const cmp = state.compare;
+    if (cmp.sync) {
+      let maxX = 0;
+      let maxY = 0;
+      el('compare-grid').querySelectorAll('.compare-stage').forEach((stage) => {
+        const b = compareStageBounds(stage, cmp.view.zoom);
+        maxX = Math.max(maxX, b.maxX);
+        maxY = Math.max(maxY, b.maxY);
+      });
+      cmp.view.x = Math.max(-maxX, Math.min(maxX, cmp.view.x + dx));
+      cmp.view.y = Math.max(-maxY, Math.min(maxY, cmp.view.y + dy));
+    } else {
+      const item = cmp.items[compareDrag.index];
+      if (!item) return;
+      const b = compareStageBounds(compareDrag.stage, item.view.zoom);
+      item.view.x = Math.max(-b.maxX, Math.min(b.maxX, item.view.x + dx));
+      item.view.y = Math.max(-b.maxY, Math.min(b.maxY, item.view.y + dy));
+    }
+    applyCompareTransforms();
+  });
+
+  const endCompareDrag = (event) => {
+    if (!compareDrag || (event && event.pointerId !== compareDrag.pointerId)) return;
+    if (event && compareDrag.stage.hasPointerCapture?.(event.pointerId)) {
+      compareDrag.stage.releasePointerCapture(event.pointerId);
+    }
+    compareDrag.stage.classList.remove('dragging');
+    compareDrag = null;
+  };
+  el('compare-grid').addEventListener('pointerup', endCompareDrag);
+  el('compare-grid').addEventListener('pointercancel', endCompareDrag);
+
+  el('compare-grid').addEventListener('dblclick', (event) => {
+    const stage = event.target.closest('.compare-stage');
+    if (!stage || event.target.closest('video, button, select, a')) return;
+    if (!stage.querySelector('img:not(.hidden)')) return;
+    const idx = Number(stage.dataset.compareIndex);
+    const rect = stage.getBoundingClientRect();
+    const relX = rect.width ? (event.clientX - rect.left) / rect.width - 0.5 : 0;
+    const relY = rect.height ? (event.clientY - rect.top) / rect.height - 0.5 : 0;
+    const view = compareViewFor(idx);
+    setCompareZoom(view.zoom > 1.05 ? 1 : 2, relX, relY, idx);
+  });
+
+  el('compare-grid').addEventListener('wheel', (event) => {
+    const stage = event.target.closest('.compare-stage');
+    if (!stage || event.target.closest('video')) return;
+    if (!stage.querySelector('img:not(.hidden)')) return;
+    const idx = Number(stage.dataset.compareIndex);
+    const view = compareViewFor(idx);
+    const grid = el('compare-grid');
+    if (grid.scrollHeight > grid.clientHeight + 2 && view.zoom <= 1 && !event.ctrlKey) return;
+    event.preventDefault();
+    const rect = stage.getBoundingClientRect();
+    const relX = rect.width ? (event.clientX - rect.left) / rect.width - 0.5 : 0;
+    const relY = rect.height ? (event.clientY - rect.top) / rect.height - 0.5 : 0;
+    const factor = event.deltaY < 0 ? 1.25 : 1 / 1.25;
+    setCompareZoom(view.zoom * factor, relX, relY, idx);
+  }, {passive: false});
+
+  window.addEventListener('resize', () => {
+    if (el('compare-dialog').open) applyCompareTransforms();
+  });
+
+  el('compare-dialog').addEventListener('close', () => {
+    compareDrag = null;
+    if (state.compare.source === 'gphotos') {
+      el('compare-grid').querySelectorAll('video').forEach((player) => {
+        if (player.hasAttribute('src')) {
+          player.onerror = null;
+          player.removeAttribute('src');
+          player.load();
+        }
+      });
+    }
+    if (el('photo-dialog').open && state.photo) renderPhoto();
+  });
+
+  // Keyboard shortcuts for Compare (and C in shoot view to launch Compare)
+  document.addEventListener('keydown', (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.target.closest('input, select, textarea')) return;
+
+    if (!el('compare-dialog').open) {
+      if (event.repeat || document.querySelector('dialog[open]')) return;
+      if (!el('view-shoot').classList.contains('hidden') && event.key.toLowerCase() === 'c' && state.selected.size >= 2) {
+        event.preventDefault();
+        openCompareShoot();
+      }
+      return;
+    }
+
+    const cmp = state.compare;
+    const layout = compareEffectiveLayout();
+    const focused = compareFocusedIndex();
+    const step = {ArrowLeft: -1, ArrowRight: 1}[event.key];
+    if (step) {
+      if (event.target.closest('video:not(.hidden)')) return;
+      event.preventDefault();
+      if (layout === 'pair') {
+        cmp.slots = KiraCompare.stepPairSlot(cmp.items.length, cmp.slots, cmp.activeSlot, step);
+        renderCompare();
+      } else if (cmp.items.length > 1) {
+        cmp.focus = (cmp.focus + step + cmp.items.length) % cmp.items.length;
+        updateCompareFocus();
+      }
+      return;
+    }
+
+    if (event.repeat) return;
+    const key = event.key.toLowerCase();
+    if (/^[1-9]$/.test(key)) {
+      const n = Number(key) - 1;
+      if (layout === 'pair' && n < 2) { cmp.activeSlot = n; updateCompareFocus(); }
+      else if (layout === 'all' && n < cmp.items.length) { cmp.focus = n; updateCompareFocus(); }
+      return;
+    }
+    if (key === '0') { event.preventDefault(); setCompareZoom(1); return; }
+    if (key === 'z') {
+      event.preventDefault();
+      const v = focused >= 0 ? compareViewFor(focused) : cmp.view;
+      setCompareZoom(v.zoom > 1.05 ? 1 : 2);
+      return;
+    }
+    if (key === '+' || key === '=') {
+      event.preventDefault();
+      const v = focused >= 0 ? compareViewFor(focused) : cmp.view;
+      setCompareZoom(v.zoom * 1.5);
+      return;
+    }
+    if (key === '-') {
+      event.preventDefault();
+      const v = focused >= 0 ? compareViewFor(focused) : cmp.view;
+      setCompareZoom(v.zoom / 1.5);
+      return;
+    }
+    if (key === 's') { event.preventDefault(); el('compare-sync').click(); return; }
+    if (focused < 0) return;
+
+    const pane = el('compare-grid').querySelector(`.compare-pane[data-compare-index="${focused}"]`);
+    if (!pane) return;
+    if (cmp.source === 'shoot') {
+      const photo = state.shoot?.photos.find((p) => p.id === cmp.items[focused]?.photoId);
+      if (!photo) return;
+      if ((key === 'x' && !photo.rejected) || (key === 'u' && photo.rejected)) pane.querySelector('[data-compare-reject]')?.click();
+      else if (key === 'e') pane.querySelector('[data-compare-to-edit]')?.click();
+    } else if (cmp.source === 'versions' && key === 'f') {
+      pane.querySelector('[data-compare-final]')?.click();
+    }
+  });
 
   // -- Folder browser -------------------------------------------------------------------------
 
@@ -1375,6 +2137,7 @@
     selectAll.textContent = `${all ? 'Deselect' : 'Select'} all (${available.length})`;
     selectAll.title = 'All available photos and videos in this filtered view, including those below Show more';
     el('gp-clear').classList.toggle('hidden', busy || !count);
+    el('gp-compare').classList.toggle('hidden', busy || count < 2);
     el('gp-stop').classList.toggle('hidden', !busy);
     el('gp-add').disabled = busy || !count || !state.gp.web.connected;
     el('gp-add').classList.toggle('hidden', !count && !busy);

@@ -1060,6 +1060,18 @@ class LibraryWorkflowTest(unittest.TestCase):
         )
         self.assertEqual(self.request("GET", f"/api/shoots/{shoot_id}")["to_edit_count"], 0)
 
+    def test_static_web_assets_include_compare(self) -> None:
+        for path in ("/", "/compare.js", "/app.js", "/styles.css"):
+            with urllib.request.urlopen(f"{self.base}{path}") as response:
+                self.assertEqual(response.status, 200)
+                body = response.read().decode("utf-8")
+                if path == "/":
+                    self.assertIn('id="compare-dialog"', body)
+                    self.assertIn('id="compare-selected"', body)
+                    self.assertIn('src="/compare.js"', body)
+                elif path == "/compare.js":
+                    self.assertIn("KiraCompare", body)
+
     def test_wrong_token_is_rejected(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         with self.assertRaises(urllib.error.HTTPError) as caught:
