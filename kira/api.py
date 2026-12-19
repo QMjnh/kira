@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -89,8 +90,10 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "backup", "run"), ("POST",), "_h_backup_run", True),
     (("api", "backup", "restore"), ("POST",), "_h_backup_restore", True),
     (("api", "gphotos", "index"), ("GET",), "_h_gphotos_index", True),
+    (("api", "gphotos", "import"), ("POST",), "_h_gphotos_import", True),
     (("api", "gphotos", "scan"), ("POST",), "_h_gphotos_scan", True),
     (("api", "gphotos", "thumbnail"), ("GET", "HEAD"), "_h_gphotos_thumbnail", True),
+    (("api", "gphotos", "video"), ("GET", "HEAD"), "_h_gphotos_video", True),
     (("api", "photos", "check"), ("POST",), "_h_photos_check", True),
     (("api", "photos", "upload-finals"), ("POST",), "_h_photos_upload", True),
     (("api", "photos", "cleanup", "plan"), ("POST",), "_h_cleanup_plan", True),
@@ -98,7 +101,7 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "photos", "cleanup", "apply"), ("POST",), "_h_cleanup_apply", True),
     (("api", "photos", "picker"), ("POST",), "_h_picker_start", True),
     (("api", "photos", "picker", "{session_id}"), ("GET",), "_h_picker_status", True),
-    (("api", "photos", "picker", "{session_id}", "import"), ("POST",), "_h_picker_import", True),
+    (("api", "photos", "picker", "{session_id}", "import"), ("POST",), "_h_gphotos_import", True),
 ]
 
 STATIC_PATHS = {"/", "/index.html", "/app.js", "/sha256.js", "/styles.css"}
@@ -234,7 +237,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: object) -> None:
         timestamp = datetime.now().strftime("%H:%M:%S")
-        print(f"[{timestamp}] {self.client_address[0]} {format % args}")
+        message = re.sub(r"([?&]token=)[^&\s]+", r"\1[redacted]", format % args)
+        print(f"[{timestamp}] {self.client_address[0]} {message}")
 
     def do_GET(self) -> None:
         self._dispatch("GET")
@@ -656,15 +660,94 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._start("drive-restore", "Restore missing files from Drive", self.app.drive.restore)
 
     def _h_gphotos_index(self, params: dict, query: dict) -> None:
-        self._send_json(self.app.gphotos_index.listing(_query(query, "month"), _query(query, "status")))
+        self._send_json(
+            self.app.gphotos_index.listing(_query(query, "month"), _query(query, "status"), _query(query, "kind"))
+        )
 
     def _h_gphotos_thumbnail(self, params: dict, query: dict) -> None:
         size = int(_query(query, "size", "400") or 400)
         path = self.app.gphotos_index.thumbnail(_query(query, "key"), size)
         self._serve_file(path, path.name, self.command == "HEAD", "image/jpeg", "inline", "private, max-age=86400")
 
+    def _h_gphotos_video(self, params: dict, query: dict) -> None:
+        # Google serves these as sequential streams and may ignore byte-range requests.
+        with self.app.gphotos_index.video_preview(_query(query, "key")) as (mime, length, chunks):
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "video/mp4" if mime == "video/quicktime" else mime)
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Accept-Ranges", "none")
+            if length is not None:
+                self.send_header("Content-Length", str(length))
+            else:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            try:
+                for chunk in chunks:
+                    self.wfile.write(chunk)
+            except OSError:
+                # Playback stopped or the upstream stream failed after headers were sent.
+                self.close_connection = True
+
     def _h_gphotos_scan(self, params: dict, query: dict) -> None:
-        self._start("gphotos-scan", "Compare Google Photos with the library", self.app.gphotos_index.scan)
+        self._discard_optional_body()
+        task = self.app.tasks.start(
+            "gphotos-scan",
+            "Compare Google Photos with the library",
+            self.app.gphotos_index.scan,
+            conflicts=("gphotos-import",),
+        )
+        self._send_json(task, status=HTTPStatus.ACCEPTED)
+
+    def _h_gphotos_import(self, params: dict, query: dict) -> None:
+        body = self._read_json()
+        index = self.app.gphotos_index
+        shoot_id = str(body.get("shoot_id") or "").strip()
+        name = str(body.get("shoot_name") or "").strip()
+        year = str(body.get("year") or "").strip()
+        if shoot_id:
+            self.app.library.shoot(shoot_id)
+        elif not name or (year and not re.fullmatch(r"[0-9]{4}", year)):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose a shoot or enter a new name and four-digit year")
+        session_id = params.get("session_id") or body.get("picker_session", "")
+        picker_ids = body.get("picker_ids")
+        if not isinstance(session_id, str) or (
+            picker_ids is not None
+            and (
+                not session_id
+                or not isinstance(picker_ids, list)
+                or not picker_ids
+                or not all(isinstance(key, str) and key for key in picker_ids)
+            )
+        ):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid picker selection")
+        if session_id and not picker_ids and not params.get("session_id"):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose items from the picker")
+        organize = body.get("organize", False)
+        if not isinstance(organize, bool):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid album option")
+        if organize and not index.web.status()["connected"]:
+            raise KiraError(HTTPStatus.CONFLICT, "Sign in to Photos web to add items to an album and archive them")
+        self.app.library._require_online()
+        keys = body.get("media_keys", [])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            picker = pool.submit(self.app.photos.picker_items, session_id, picker_ids) if session_id else None
+            items = [] if picker and keys == [] else index.selection(keys)
+            picked = picker.result() if picker else []
+        if not items and not picked:
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Select photos or videos to download")
+        task = self.app.tasks.start(
+            "gphotos-import",
+            "Download Google Photos",
+            lambda task: index.import_selected(
+                items, shoot_id, name, year, task, picked=picked, session_id=session_id, organize=organize
+            ),
+            conflicts=("gphotos-scan", "gphotos-import"),
+        )
+        self._send_json(task, status=HTTPStatus.ACCEPTED)
 
     def _h_photos_check(self, params: dict, query: dict) -> None:
         self._start("photos-check", "Check what Google Photos holds", self.app.photos.check)
@@ -694,19 +777,6 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def _h_picker_status(self, params: dict, query: dict) -> None:
         self._send_json(self.app.photos.picker_status(params["session_id"]))
-
-    def _h_picker_import(self, params: dict, query: dict) -> None:
-        shoot_id = self._shoot_for(self._read_json())
-        session_id = params["session_id"]
-        photos = self.app.photos
-        self._send_json(
-            self.app.tasks.start(
-                "picker-import",
-                "Import from Google Photos",
-                lambda task: photos.picker_import(session_id, shoot_id, task),
-            ),
-            status=HTTPStatus.ACCEPTED,
-        )
 
     # -- Request helpers -----------------------------------------------------------------
 

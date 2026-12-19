@@ -125,6 +125,28 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .photo-card.selected .select-box { background: var(--forest); }
 .photo-card.selected .select-box::after { content: "✓"; color: white; font-size: 14px; font-weight: 800; display: grid; place-items: center; height: 100%; }
 
+/* Import */
+#import-heading { margin: 0; }
+#import-from { width: auto; max-width: 100%; color: var(--forest); font-size: 18px; font-weight: 700; cursor: pointer; }
+#import-form { max-width: 640px; }
+#import-source { min-width: 0; }
+#gp-summary { margin-bottom: 4px; }
+
+/* Google Photos */
+#gp-grid .photo-badges { max-width: calc(100% - 44px); flex-wrap: wrap; justify-content: flex-end; pointer-events: none; }
+#gp-grid .select-box { background-color: rgba(20, 33, 24, .55); box-shadow: 0 1px 4px #0004; }
+#gp-grid .selected .select-box { background-color: var(--forest); }
+#gp-grid .selected .photo-open { padding: 5px; background: var(--forest-soft); }
+#gp-year { flex: 0 0 86px; }
+#gp-name { min-width: 0; }
+#gp-import-files { max-height: 24vh; overflow: auto; font-size: 13px; overflow-wrap: anywhere; }
+#gp-import-dialog summary { cursor: pointer; font-weight: 650; }
+#gp-toolbar .segmented { flex-wrap: wrap; }
+.gp-organize { align-items: flex-start; line-height: 1.4; }
+.gp-organize input { width: 16px; height: 16px; flex: none; accent-color: var(--forest); }
+#gp-organize-hint:empty { display: none; }
+#gp-more-row { justify-content: center; margin-top: 18px; }
+
 /* Drives */
 #drive-folders:not(:empty) { margin-bottom: 22px; }
 #drive-more-row { justify-content: center; margin-top: 18px; }

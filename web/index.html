@@ -18,9 +18,8 @@
         </a>
         <nav id="nav" class="nav hidden" aria-label="Sections">
           <a href="#library" data-view="library">Library</a>
-          <a href="#import" data-view="import" class="desktop-only">Import</a>
-          <a href="#drives" data-view="drives" class="desktop-only">Drives</a>
-          <a href="#gphotos" data-view="gphotos" class="desktop-only">Google Photos <span id="gphotos-badge" class="badge warn hidden"></span></a>
+          <a href="#import" data-view="import" class="desktop-only">Import <span id="gphotos-badge" class="badge warn hidden" title="Google Photos items missing from the library"></span></a>
+          <a href="#drives" data-view="drives" class="desktop-only">Local drives</a>
           <a href="#review" data-view="review">Review <span id="review-badge" class="badge hidden"></span></a>
           <a href="#ipad" data-view="ipad">iPad <span id="ipad-badge" class="badge hidden"></span></a>
           <a href="#cloud" data-view="cloud" class="desktop-only">Cloud <span id="cloud-badge" class="badge warn hidden"></span></a>
@@ -79,7 +78,7 @@
         </div>
         <p id="library-offline" class="notice warn hidden">The library drive is not connected. You can browse previews; imports and changes wait until it's back.</p>
         <div id="shoot-grid" class="shoot-grid"></div>
-        <p id="library-empty" class="empty hidden">No shoots yet. Import a card or folder to start.</p>
+        <p id="library-empty" class="empty hidden">No shoots yet. Import photos from Google Photos, a folder or a card to start.</p>
       </section>
 
       <!-- One shoot -->
@@ -122,10 +121,22 @@
 
       <!-- Import -->
       <section id="view-import" class="view hidden">
-        <div class="view-head"><div><h1>Import</h1><p class="muted">Copy new photos from a card, phone folder or any folder. Kira skips what it already has and never changes the source.</p></div></div>
-        <div class="grid-2">
+        <div class="view-head">
+          <div class="row wrap">
+            <h1 id="import-heading">Import from</h1>
+            <select id="import-from" aria-labelledby="import-heading">
+              <option value="google">Google Photos</option>
+              <option value="folder">Folder or card</option>
+            </select>
+          </div>
+          <div id="gp-source-actions" class="row wrap desktop-only">
+            <button id="gp-signin" class="primary-button hidden" type="button">Sign in to Photos web</button>
+            <button id="gp-scan" class="quiet-button" type="button" disabled title="Compare Google Photos with your library without downloading originals">Scan Google Photos</button>
+          </div>
+        </div>
+        <div id="import-folder" class="hidden">
           <form id="import-form" class="card stack">
-            <h2>Import a folder or card</h2>
+            <p class="muted">Kira copies new photos from the selected folder and skips files already in your library. The source stays unchanged.</p>
             <label for="import-source">From</label>
             <div class="row">
               <input id="import-source" type="text" placeholder="E:\DCIM" required>
@@ -134,21 +145,52 @@
             <label for="import-shoot">Into shoot</label>
             <select id="import-shoot"></select>
             <input id="import-shoot-name" type="text" placeholder="New shoot name, e.g. 2026-07 NYC">
-            <div class="row">
+            <div class="row wrap">
               <button class="primary-button" type="submit">Import new photos</button>
               <button id="import-check" class="quiet-button" type="button">Is it safe to wipe?</button>
             </div>
             <div id="import-result" class="result"></div>
           </form>
-          <div class="card stack">
-            <h2>Pick from Google Photos</h2>
-            <p class="muted">For phone photos that synced to Google Photos. Choose the ones that belong in a shoot; the rest stay in Google Photos only.</p>
-            <label for="picker-shoot">Into shoot</label>
-            <select id="picker-shoot"></select>
-            <input id="picker-shoot-name" type="text" placeholder="New shoot name">
-            <button id="picker-start" class="quiet-button" type="button">Open Google Photos picker</button>
-            <div id="picker-result" class="result"></div>
+        </div>
+        <div id="import-google">
+          <div class="row wrap">
+            <div id="gp-crumbs" class="crumbs back-crumbs"></div>
+            <h2 id="gp-title" class="hidden"></h2>
           </div>
+          <p id="gp-summary" class="muted"></p>
+          <p class="muted small-text">Tick photos and videos to import together. Click a thumbnail to preview it. Live Photos include their motion clips.</p>
+          <div id="gp-result" class="result"></div>
+          <div id="gp-import-result" class="result" role="status"></div>
+          <div id="gp-toolbar" class="toolbar hidden">
+            <div id="gp-filters" class="row wrap">
+              <div class="segmented" role="tablist" aria-label="Group">
+                <button type="button" data-gp-scope="months" class="active">By month</button>
+                <button type="button" data-gp-scope="all">Every item</button>
+              </div>
+              <select id="gp-kind" class="small" aria-label="Media type">
+                <option value="">Photos &amp; videos</option>
+                <option value="photo">Photos only</option>
+                <option value="video">Videos only</option>
+              </select>
+              <div class="segmented" role="tablist" aria-label="Show">
+                <button type="button" data-gp-filter="" class="active">All</button>
+                <button type="button" data-gp-filter="missing">Not in library</button>
+                <button type="button" data-gp-filter="similar">Same shot, other file</button>
+                <button type="button" data-gp-filter="library">In library</button>
+              </div>
+            </div>
+            <div class="row wrap gp-actions">
+              <span id="gp-count" class="muted"></span>
+              <button id="gp-select-all" class="quiet-button small hidden" type="button"></button>
+              <button id="gp-clear" class="quiet-button small hidden" type="button">Clear</button>
+              <button id="gp-add" class="primary-button small hidden" type="button" aria-haspopup="dialog" disabled>Review import</button>
+              <button id="gp-stop" class="quiet-button small hidden" type="button">Stop download</button>
+            </div>
+          </div>
+          <div id="gp-months" class="shoot-grid"></div>
+          <div id="gp-grid" class="photo-grid"></div>
+          <div class="row hidden" id="gp-more-row"><button id="gp-more" class="quiet-button" type="button">Show more</button></div>
+          <p id="gp-empty" class="empty hidden"></p>
         </div>
       </section>
 
@@ -157,7 +199,7 @@
         <div class="view-head">
           <div>
             <div id="drive-crumbs" class="crumbs back-crumbs"></div>
-            <h1 id="drive-title">Drives</h1>
+            <h1 id="drive-title">Local drives</h1>
             <p id="drive-summary" class="muted"></p>
           </div>
           <div class="row wrap desktop-only">
@@ -188,42 +230,6 @@
         <div id="drive-grid" class="photo-grid"></div>
         <div class="row hidden" id="drive-more-row"><button id="drive-more" class="quiet-button" type="button">Show more</button></div>
         <p id="drive-empty" class="empty hidden">No photos or videos here.</p>
-      </section>
-
-      <!-- Google Photos: what it holds that the library doesn't -->
-      <section id="view-gphotos" class="view hidden">
-        <div class="view-head">
-          <div>
-            <div id="gp-crumbs" class="crumbs back-crumbs"></div>
-            <h1 id="gp-title">Google Photos</h1>
-            <p id="gp-summary" class="muted"></p>
-          </div>
-          <div class="row wrap desktop-only">
-            <button id="gp-signin" class="quiet-button hidden" type="button">Sign in to Photos web</button>
-            <button id="gp-scan" class="primary-button" type="button" title="Reads names, sizes and dates from Google Photos and compares them with the library">Scan Google Photos</button>
-          </div>
-        </div>
-        <p class="muted small-text">A scan reads only names, sizes and dates. Originals are never downloaded; Google's small previews are fetched as you view them and kept in Kira's working folder.</p>
-        <div id="gp-result" class="result"></div>
-        <div id="gp-toolbar" class="toolbar hidden">
-          <div class="row wrap">
-            <div class="segmented" role="tablist" aria-label="Group">
-              <button type="button" data-gp-scope="months" class="active">By month</button>
-              <button type="button" data-gp-scope="all">Every item</button>
-            </div>
-            <div class="segmented" role="tablist" aria-label="Show">
-              <button type="button" data-gp-filter="" class="active">All</button>
-              <button type="button" data-gp-filter="missing">Not in library</button>
-              <button type="button" data-gp-filter="similar">Same shot, other file</button>
-              <button type="button" data-gp-filter="library">In library</button>
-            </div>
-          </div>
-          <span id="gp-count" class="muted"></span>
-        </div>
-        <div id="gp-months" class="shoot-grid"></div>
-        <div id="gp-grid" class="photo-grid"></div>
-        <div class="row hidden" id="gp-more-row"><button id="gp-more" class="quiet-button" type="button">Show more</button></div>
-        <p id="gp-empty" class="empty hidden"></p>
       </section>
 
       <!-- Review -->
@@ -283,7 +289,7 @@
 
       <!-- Cloud -->
       <section id="view-cloud" class="view hidden">
-        <div class="view-head"><div><h1>Cloud</h1><p class="muted">Google Drive keeps exact copies of camera files, edits and project files. Google Photos keeps your phone photos and shows your Finals.</p></div></div>
+        <div class="view-head"><div><h1>Cloud</h1><p class="muted">Back up files to Google Drive or publish finished photos to Google Photos. Each runs separately.</p></div></div>
         <div class="card stack" id="google-account">
           <div class="row spread">
             <div><h2>Google account</h2><p id="google-account-state" class="muted"></p></div>
@@ -293,23 +299,25 @@
         <div class="grid-2">
           <div class="card stack">
             <h2>Google Drive backup</h2>
+            <p class="muted small-text">Keep exact copies of originals, RAW files, edits, sidecars and project files. You can restore missing files from a backup.</p>
             <dl class="facts" id="drive-facts"></dl>
-            <div class="row">
-              <button id="drive-backup" class="primary-button" type="button">Back up now</button>
+            <div class="row wrap">
+              <button id="drive-backup" class="primary-button" type="button">Back up to Drive</button>
               <button id="drive-restore" class="quiet-button hidden" type="button">Restore missing files</button>
             </div>
-            <p class="muted small-text">Drive never loses a file because of Kira: changed files are added as new copies, and files deleted on the library drive stay on Drive.</p>
+            <p class="muted small-text">Kira skips a phone original or Live Photo clip only when it has confirmed an exact copy in Google Photos.</p>
             <div id="drive-result" class="result"></div>
           </div>
           <div class="card stack">
-            <h2>Google Photos</h2>
+            <h2>Google Photos albums</h2>
+            <p class="muted small-text">Upload each photo’s Final to its shoot album. The Final is your pinned version or the latest edit. RAW files and videos are skipped.</p>
             <dl class="facts" id="photos-facts"></dl>
             <div class="row wrap">
               <button id="photos-upload" class="primary-button" type="button">Upload Finals</button>
-              <button id="photos-check" class="quiet-button" type="button">Check phone photos</button>
+              <button id="photos-check" class="quiet-button" type="button">Check for exact copies</button>
               <button id="web-signin" class="quiet-button" type="button">Sign in to Photos web</button>
             </div>
-            <p class="muted small-text">Checking and clean-up use Google Photos' web session (unofficial). If it ever stops working, nothing is lost; uploads keep using the official API.</p>
+            <p class="muted small-text">Checking compares phone photos, edits and imports with Google Photos. Checks and cleanup use a separate, unofficial Photos web session.</p>
             <div id="photos-result" class="result"></div>
           </div>
         </div>
@@ -317,7 +325,7 @@
           <div class="row spread">
             <div>
               <h2>Clean up Google Photos</h2>
-              <p class="muted">Hides copies that duplicate a Final, such as other edits and phone originals you edited. They move to Archive: out of the timeline, still in your account, never deleted. Nothing happens until you click Hide.</p>
+              <p class="muted">Review older edits and phone originals before hiding them. Archive removes selected items from the timeline and keeps them in your Google account.</p>
             </div>
             <button id="cleanup-plan" class="quiet-button" type="button">Find copies</button>
           </div>
@@ -365,7 +373,11 @@
     <!-- A Google Photos item -->
     <dialog id="gp-dialog" class="photo-dialog">
       <div class="dialog-body">
-        <div class="viewer"><img id="gp-image" alt=""></div>
+        <div id="gp-viewer" class="viewer">
+          <img alt="">
+          <video controls playsinline preload="none" aria-label="Video preview"></video>
+          <p class="viewer-none hidden"></p>
+        </div>
         <aside class="versions">
           <div class="row spread"><h2 id="gp-item-title"></h2><button class="quiet-button small" type="button" data-close>Close</button></div>
           <dl id="gp-item-facts" class="facts"></dl>
@@ -373,9 +385,34 @@
             <a id="gp-open" class="quiet-button small link-button" target="_blank" rel="noopener">Open in Google Photos</a>
             <a id="gp-shoot" class="quiet-button small link-button hidden">Open in library</a>
           </div>
-          <p class="muted small-text">Kira hasn't downloaded this item. The picture is Google's own preview.</p>
+          <button id="gp-toggle" type="button" class="primary-button"></button>
+          <p id="gp-hint" class="muted small-text"></p>
         </aside>
       </div>
+    </dialog>
+
+    <dialog id="gp-import-dialog" class="browse-dialog" aria-labelledby="gp-import-title">
+      <form id="gp-import-form" class="stack">
+        <div class="row spread">
+          <h2 id="gp-import-title">Review import</h2>
+          <button class="quiet-button small" type="button" data-close>Cancel</button>
+        </div>
+        <p id="gp-import-summary" class="muted"></p>
+        <details>
+          <summary>Selected files</summary>
+          <ul id="gp-import-files"></ul>
+        </details>
+        <label for="gp-target">Destination shoot</label>
+        <select id="gp-target"></select>
+        <div id="gp-new" class="row">
+          <input id="gp-name" type="text" placeholder="New shoot name" aria-label="New shoot name" required>
+          <input id="gp-year" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" aria-label="Shoot year" required>
+        </div>
+        <p class="muted small-text">Kira skips identical files and may file edits with their originals. Google Photos stays unchanged unless you choose the option below.</p>
+        <label class="row gp-organize"><input id="gp-organize" type="checkbox"> Add filed items to the shoot’s Google Photos album and archive them</label>
+        <p id="gp-organize-hint" class="muted small-text"></p>
+        <button id="gp-confirm" class="primary-button" type="submit">Download to Kira</button>
+      </form>
     </dialog>
 
     <!-- Folder browser -->
