@@ -129,9 +129,12 @@ class TaskRunner:
         except KiraError as exc:
             task.state, task.error = "failed", exc.message
         except Exception as exc:  # noqa: BLE001 - surfaced to the user as the task error
-            traceback.print_exc()
             task.state, task.error = "failed", str(exc) or exc.__class__.__name__
+            traceback.print_exc()
         finally:
+            # Never leave a dead worker marked running: it would block every later task of its kind.
+            if task.state == "running":
+                task.state, task.error = "failed", task.error or "Task stopped unexpectedly"
             task.finished_at = utc_now()
 
     def get(self, task_id: str) -> dict:

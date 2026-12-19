@@ -532,7 +532,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         index._store(items)
         seen = []
 
-        def fetch(item, url, path, cancelled):
+        def fetch(item, url, path, cancelled, **_):
             key = item["media_key"]
             seen.append(key)
             path.write_bytes(payloads[key])
@@ -570,7 +570,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertEqual([row["media_key"] for row in index.state.execute("SELECT media_key FROM gphotos")], ["a"])
         # The download receipt also survives a rescan of recompressed media.
         self.assertEqual(index._match(items[:2])["library"], 2)
-        fake.download_original = lambda item, url, path, cancelled: fetch(items[0], url, path, cancelled)
+        fake.download_original = lambda item, url, path, cancelled, **_: fetch(items[0], url, path, cancelled)
         retry = self.wait(
             self.request("POST", "/api/gphotos/import", {"shoot_id": r["shoot_id"], "media_keys": ["fail"]})
         )
@@ -714,7 +714,7 @@ class LibraryWorkflowTest(unittest.TestCase):
                 ]
             }
 
-        def fetch_grid(item, url, path, cancelled):
+        def fetch_grid(item, url, path, cancelled, **_):
             seen.append(item["media_key"])
             gate.wait(timeout=4)
             shutil.copyfile(grid, path)
@@ -766,7 +766,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         }
         gate = threading.Barrier(2)
 
-        def fetch(part, url, staged, cancelled):
+        def fetch(part, url, staged, cancelled, **_):
             gate.wait(timeout=4)
             data = video if part.get("motion") else still.read_bytes()
             staged.write_bytes(data)
@@ -856,7 +856,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         index = self.app.gphotos_index
         index.web = fake = FakeWeb()
 
-        def fetch(item, url, path, cancelled):
+        def fetch(item, url, path, cancelled, **_):
             path.write_bytes(b"partial")
             cancelled.set()
             return "unused", False

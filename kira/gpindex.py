@@ -37,7 +37,7 @@ from .media import MEDIA_EXTENSIONS, PHOTO_EXTENSIONS, VIDEO_EXTENSIONS, match_k
 from .metadata import read_metadata
 from .tasks import Task, ordered_parallel
 
-PHOTO_DOWNLOAD_WORKERS = 10
+PHOTO_DOWNLOAD_WORKERS = 16
 SAME_SHOT_SECONDS = 2
 STATUSES = ("library", "similar", "missing")
 LINKABLE_ROLES = {"original", "edit", "copy", "live"}
@@ -408,7 +408,9 @@ class GooglePhotosIndex:
                         )
                     item["hash"] = google_hash
                 else:
-                    digest, exact = self.web.download_original(item, url, staged, cancelled)
+                    digest, exact = self.web.download_original(
+                        item, url, staged, cancelled, write_lock=self.library._stage_write_lock
+                    )
                 metadata = read_metadata(staged)
                 if item.get("video") and item.get("local_time") and not metadata.get("offset"):
                     # A QuickTime UTC timestamp alone cannot recover the camera's local date.
@@ -469,6 +471,12 @@ class GooglePhotosIndex:
             counts = report["counts"]
             counts[result] = counts.get(result, 0) + 1
 
+        def advance(name: str) -> None:
+            done = len(report["completed"]) + len(report["picked_completed"]) + len(report["failed"])
+            task.progress(done, total, name)
+            if done % 25 == 0:
+                save_batch()
+
         def consume(grid, picks):
             with (
                 closing(self._download_sources(grid, picks, cancelled, report)) as stream,
@@ -507,13 +515,68 @@ class GooglePhotosIndex:
                             discard(motion)
                         if fetched:
                             discard(fetched)
-                    done = len(report["completed"]) + len(report["picked_completed"]) + len(report["failed"])
-                    task.progress(done, total, item["file_name"])
-                    if done % 25 == 0:
-                        save_batch()
+                    advance(item["file_name"])
+
+        def file_zipped(zipped: list[dict], matched: dict[str, tuple[Path, str]]) -> None:
+            """File the photos the ZIP export delivered, reading their metadata in parallel."""
+
+            def prepare(item: dict):
+                staged, digest = matched[item["media_key"]]
+                return item, (staged, digest, True, read_metadata(staged))
+
+            ready = [item for item in zipped if item["media_key"] in matched]
+            if not ready:
+                return
+            with ThreadPoolExecutor(max_workers=min(8, len(ready)), thread_name_prefix="kira-meta") as pool:
+                for item, fetched in pool.map(prepare, ready):
+                    if cancelled.is_set():
+                        return
+                    if item["media_key"] not in linked:
+                        file_one(item, fetched, None)
+                        advance(item["file_name"])
 
         try:
-            consume(independent, picked)
+            # Original-quality photos go through Google's bulk ZIP export on its own thread while
+            # videos, other grid items and Picker downloads stream concurrently.
+            zipped = [
+                item
+                for item in independent
+                if not item.get("video") and item.get("original_quality") and (item.get("size") or 0) > 0
+            ]
+            if len(zipped) < GooglePhotosWebService.ZIP_MIN_ITEMS:
+                zipped = []
+            zipped_keys = {item["media_key"] for item in zipped}
+            # Photos before videos, so one large video never holds up the ordered download window.
+            direct = sorted(
+                (item for item in independent if item["media_key"] not in zipped_keys),
+                key=lambda item: bool(item.get("video")),
+            )
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kira-gp-zip") as zip_pool:
+                zip_job = (
+                    zip_pool.submit(
+                        self.web.download_zip_batch,
+                        zipped,
+                        lambda item: self.library.staging_path(safe_filename(item["file_name"])),
+                        cancelled,
+                        write_lock=self.library._stage_write_lock,
+                    )
+                    if zipped
+                    else None
+                )
+                try:
+                    if direct or picked:
+                        consume(direct, picked)
+                    matched, fallback = zip_job.result() if zip_job else ({}, [])
+                    if not cancelled.is_set():
+                        file_zipped(zipped, matched)
+                finally:
+                    if zip_job:
+                        # Whatever the ZIP staged and was not filed, even if streaming failed.
+                        for staged, _ in zip_job.result()[0].values():
+                            staged.unlink(missing_ok=True)
+            if fallback and not cancelled.is_set():
+                consume(fallback, [])
+
             # Only potential duplicates depend on the picker's computed hashes.
             pending = [item for item in overlaps if item["media_key"] not in linked]
             if pending and not cancelled.is_set():

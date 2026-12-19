@@ -10,15 +10,17 @@ import os
 import tempfile
 import threading
 import time
+import zipfile
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import http_pool
 from .google_auth import GoogleError, _windows_protect, _windows_unprotect
 from .google_signin import GoogleSignInBrowser, GoogleSignInError, find_browser
 from .media import CHUNK_COPY_SIZE, atomic_json_write
@@ -36,6 +38,11 @@ class GooglePhotosWebService:
     MAX_HASHES = 5000
     HASH_BATCH_SIZE = 100
     INFO_BATCH_SIZE = 100
+    PRIME_INFO_BATCH = 16
+    ZIP_MIN_ITEMS = 16
+    ZIP_MAX_ITEMS = 250
+    ZIP_POLL_ATTEMPTS = 15
+    ZIP_SPOOL_BYTES = 64 * 1024 * 1024  # larger exports spill to a temporary file
     VERIFY_ATTEMPTS = 10
     VERIFY_INTERVAL_SECONDS = 0.5
     # Google retires the __Secure-*PSIDTS cookies every few hours; a browser swaps in fresh ones
@@ -56,7 +63,9 @@ class GooglePhotosWebService:
         self._signin_thread = None
         self._signin_state = {"status": "idle"}
         self._thumbnail_lock = threading.Lock()
-        self._thumbnail_session: tuple[int, object] | None = None
+        self._media_local = threading.local()
+        # gpwc's page data (WIZ_global_data), keyed by (saved sign-in mtime, account index).
+        self._wiz_cache: tuple[tuple[int, int], dict] | None = None
         self._cookie_lock = threading.Lock()
         self._rotated_at: float | None = None
         self._keepalive_stop = threading.Event()
@@ -187,15 +196,12 @@ class GooglePhotosWebService:
         return not self._session_expired
 
     def _cookie_session(self, raw: bytes) -> object:
-        """A plain requests session carrying the saved cookies, with no page load."""
+        """A pooled cookie session carrying the saved cookies, with no page load."""
         self._dependency()
-        requests = importlib.import_module("requests")
         with self._temporary_cookie_file(raw) as path:
             jar = MozillaCookieJar(str(path))
             jar.load(ignore_discard=True, ignore_expires=True)
-        session = requests.Session()
-        session.cookies.update(jar)
-        return session
+        return http_pool.create_cookie_session(jar)
 
     def _save_cookies(self, cookies: object) -> bool:
         """Fold cookies Google set during a session back into the saved sign-in.
@@ -636,10 +642,12 @@ class GooglePhotosWebService:
     def original_batches(self, items: list[dict], cancelled: threading.Event) -> Iterator[list[tuple[dict, str]]]:
         """Resolve short-lived download URLs in bounded batches. Never use preview URLs."""
         with self._client() as (client, payloads):
-            for start in range(0, len(items), self.INFO_BATCH_SIZE):
+            # A small first batch gets downloads started while the larger batches resolve.
+            bounds = [0, *range(min(self.PRIME_INFO_BATCH, len(items)), len(items), self.INFO_BATCH_SIZE), len(items)]
+            for start, end in zip(bounds, bounds[1:], strict=False):
                 if cancelled.is_set():
                     return
-                batch = items[start : start + self.INFO_BATCH_SIZE]
+                batch = items[start:end]
                 requests = [payloads.GetItemInfo(item["media_key"]) for item in batch]
                 try:
                     replies = {r.response_id: r.data for r in client.send_api_request(requests)}
@@ -671,6 +679,95 @@ class GooglePhotosWebService:
                         sources.append((item, url))
                 yield sources
 
+    def download_zip_batch(
+        self, items: list[dict], staging_fn, cancelled: threading.Event, *, write_lock: threading.Lock | None = None
+    ) -> tuple[dict[str, tuple[Path, str]], list[dict]]:
+        """Download original-quality photos through Google Photos' bulk ZIP export.
+
+        Each ZIP entry is matched to an item strictly by SHA-1 (``dedup_key``) and byte size, and staged
+        at ``staging_fn(item)``. Returns ``({media_key: (staged path, sha256)}, fallback)``; items not
+        found in the ZIP (such as Live Photos, whose size includes the video) are in ``fallback`` for
+        individual download. Any failure sends the whole batch to ``fallback``, unless cancelled.
+        """
+        if len(items) < self.ZIP_MIN_ITEMS or cancelled.is_set():
+            return {}, list(items)
+        try:
+            _, payloads = self._dependency()
+        except GooglePhotosWebError:
+            return {}, list(items)
+        if not (hasattr(payloads, "GetDownloadToken") and hasattr(payloads, "CheckDownloadToken")):
+            return {}, list(items)
+
+        matched: dict[str, tuple[Path, str]] = {}
+        fallback: list[dict] = []
+        try:
+            with self._client() as (client, payloads):
+                for start in range(0, len(items), self.ZIP_MAX_ITEMS):
+                    chunk = items[start : start + self.ZIP_MAX_ITEMS]
+                    url = self._zip_url(client, payloads, chunk, cancelled)
+                    if cancelled.is_set():
+                        break
+                    with tempfile.SpooledTemporaryFile(max_size=self.ZIP_SPOOL_BYTES) as archive:
+                        if not url or not self._fetch_zip(url, archive, cancelled):
+                            fallback.extend(chunk)
+                            continue
+                        fallback.extend(self._extract_zip(archive, chunk, staging_fn, write_lock, matched))
+        except Exception:
+            for staged, _ in matched.values():
+                staged.unlink(missing_ok=True)
+            return {}, [] if cancelled.is_set() else list(items)
+        return matched, fallback
+
+    def _zip_url(self, client, payloads, items: list[dict], cancelled: threading.Event) -> str:
+        """Ask Google to build a ZIP of ``items`` and wait for its download link ("" if it never comes)."""
+        reply = client.send_api_request(payloads.GetDownloadToken([item["media_key"] for item in items]))
+        data = getattr(reply, "data", None)
+        token = data[0] if isinstance(data, list) and data else ""
+        if not token:
+            return ""
+        for attempt in range(self.ZIP_POLL_ATTEMPTS):
+            info = getattr(client.send_api_request(payloads.CheckDownloadToken(token)), "data", None)
+            url = str(getattr(info, "download_url", "") or "")
+            if url or cancelled.wait(min(1.5, 0.25 * (attempt + 1))):
+                return url
+        return ""
+
+    def _fetch_zip(self, url: str, archive, cancelled: threading.Event) -> bool:
+        self._check_media_url(url)
+        with self._media_session().get(url, stream=True, timeout=(15, 180)) as response:
+            if response.status_code != 200:
+                return False
+            for part in response.iter_content(CHUNK_COPY_SIZE):
+                if cancelled.is_set():
+                    raise GooglePhotosWebError("Download cancelled")
+                archive.write(part)
+        archive.seek(0)
+        return True
+
+    @staticmethod
+    def _extract_zip(
+        archive, items: list[dict], staging_fn, write_lock: threading.Lock | None, matched: dict[str, tuple[Path, str]]
+    ) -> list[dict]:
+        """Stage every ZIP entry that matches an item into ``matched``; return the unmatched items."""
+        by_signature: dict[tuple[str, int], list[dict]] = {}
+        for item in items:
+            by_signature.setdefault((item["dedup_key"], int(item["size"])), []).append(item)
+        with zipfile.ZipFile(archive) as bundle:
+            for entry in bundle.infolist():
+                if entry.is_dir():
+                    continue
+                data = bundle.read(entry)
+                dedup = base64.urlsafe_b64encode(hashlib.sha1(data).digest()).decode("ascii").rstrip("=")
+                candidates = by_signature.get((dedup, len(data)))
+                if not candidates:
+                    continue
+                item = candidates.pop(0)
+                staged = staging_fn(item)
+                with write_lock or nullcontext():
+                    staged.write_bytes(data)
+                matched[item["media_key"]] = (staged, hashlib.sha256(data).hexdigest())
+        return [item for remaining in by_signature.values() for item in remaining]
+
     @staticmethod
     def _check_media_url(url: str) -> None:
         parts = urlsplit(url)
@@ -693,63 +790,77 @@ class GooglePhotosWebService:
             length = response.headers.get("Content-Length", "")
             yield mime, int(length) if length.isdigit() else None, response.iter_content(128 * 1024)
 
-    def download_original(self, item: dict, url: str, path: Path, cancelled: threading.Event) -> tuple[str, bool]:
+    def download_original(
+        self, item: dict, url: str, path: Path, cancelled: threading.Event, *, write_lock: threading.Lock | None = None
+    ) -> tuple[str, bool]:
         """Stream to staging and return SHA-256 and whether Google's upload hash matches."""
         self._check_media_url(url)
-        session = self._media_session()
-        try:
-            with session.get(url, stream=True, timeout=(15, 90)) as response:
-                if response.status_code in (401, 403):
-                    raise GooglePhotosWebError("Google denied the download. Check Photos web sign-in.")
-                mime = response.headers.get("Content-Type", "").split(";")[0].lower()
-                motion = item.get("motion", False)
-                video = bool(item.get("video"))
-                expected_type = "video/" if motion or video else "image/"
-                if response.status_code != 200 or not (
-                    mime.startswith(expected_type) or mime == "application/octet-stream"
-                ):
-                    raise GooglePhotosWebError(
-                        f"Google did not return the requested media (HTTP {response.status_code})."
-                    )
-                # Google may transcode Storage saver videos on demand. The returned length
-                # can differ from the size on the timeline, in either direction.
+        motion = item.get("motion", False)
+        video = bool(item.get("video"))
+        expected_type = "video/" if motion or video else "image/"
+        # Google may transcode Storage saver videos on demand. The returned length
+        # can differ from the size on the timeline, in either direction.
+        transcoded = video and not item["original_quality"]
+        expected = int(item["size"])
+        length = 0
+        # Live Photo parts are sized as a pair, so only plain originals can be split into ranges.
+        ranged = item["original_quality"] and not item.get("live") and not motion
+
+        def validate(response) -> None:
+            nonlocal expected, length
+            if response.status_code in (401, 403):
+                raise GooglePhotosWebError("Google denied the download. Check Photos web sign-in.")
+            mime = response.headers.get("Content-Type", "").split(";")[0].lower()
+            if response.status_code not in (200, 206) or not (
+                mime.startswith(expected_type) or mime == "application/octet-stream"
+            ):
+                raise GooglePhotosWebError(f"Google did not return the requested media (HTTP {response.status_code}).")
+            if response.status_code == 200:
                 length = int(response.headers.get("Content-Length") or 0)
-                transcoded = video and not item["original_quality"]
-                expected = length if transcoded and length else item["size"]
-                sha256, sha1 = hashlib.sha256(), hashlib.sha1()
-                size = 0
-                with path.open("xb") as output:
-                    for chunk in response.iter_content(CHUNK_COPY_SIZE):
-                        if cancelled.is_set():
-                            raise GooglePhotosWebError("Download cancelled")
-                        size += len(chunk)
-                        if size > expected:
-                            raise GooglePhotosWebError("Unexpected file size. Scan again before retrying.")
-                        sha256.update(chunk)
-                        sha1.update(chunk)
-                        output.write(chunk)
-                if not size or (length and size != length):
-                    raise GooglePhotosWebError("Incomplete download. Retry this item.")
-                if motion:
-                    return sha256.hexdigest(), False
-                if not item.get("live") and size != expected:
-                    raise GooglePhotosWebError("Incomplete download. Retry this item.")
-                exact = base64.urlsafe_b64encode(sha1.digest()).decode().rstrip("=") == item["dedup_key"]
-                if transcoded and not exact:
-                    self._check_video(path)
-                # Storage saver may retain the upload hash after recompression.
-                if item["original_quality"] and not exact:
-                    raise GooglePhotosWebError(
-                        "The downloaded file did not match the original. Scan again before retrying."
-                    )
-                return sha256.hexdigest(), exact
+                if transcoded and length:
+                    expected = length
+
+        try:
+            download = http_pool.download_file(
+                url,
+                path,
+                expected_size=expected if ranged else None,
+                max_size=None if transcoded else expected,
+                timeout=(15, 90),
+                cancelled=cancelled,
+                session_getter=self._media_session,
+                validate_response=validate,
+                compute_sha1=True,
+                write_lock=write_lock,
+            )
         except GooglePhotosWebError:
             raise
+        except InterruptedError as exc:
+            raise GooglePhotosWebError("Download cancelled") from exc
+        except http_pool.SizeExceeded:
+            raise GooglePhotosWebError("Unexpected file size. Scan again before retrying.") from None
         except Exception as exc:
             # Transport errors can include a signed URL. Keep it out of task results.
             raise GooglePhotosWebError(
                 "Download interrupted. Check the connection and library drive, then retry."
             ) from exc
+        size = download.size
+        length = length or int(download.headers.get("content-length") or 0)
+        if size > expected:
+            raise GooglePhotosWebError("Unexpected file size. Scan again before retrying.")
+        if not size or (length and size != length):
+            raise GooglePhotosWebError("Incomplete download. Retry this item.")
+        if motion:
+            return download.sha256, False
+        if not item.get("live") and size != expected:
+            raise GooglePhotosWebError("Incomplete download. Retry this item.")
+        exact = base64.urlsafe_b64encode(download.sha1 or b"").decode().rstrip("=") == item["dedup_key"]
+        if transcoded and not exact:
+            self._check_video(path)
+        # Storage saver may retain the upload hash after recompression.
+        if item["original_quality"] and not exact:
+            raise GooglePhotosWebError("The downloaded file did not match the original. Scan again before retrying.")
+        return download.sha256, exact
 
     @staticmethod
     def _check_video(path: Path) -> None:
@@ -785,20 +896,23 @@ class GooglePhotosWebService:
         return response.content
 
     def _media_session(self) -> object:
-        """A plain cookie session for media downloads and previews, rebuilt whenever the saved sign-in changes.
+        """A thread-local pooled cookie session for media downloads and previews, rebuilt when sign-in changes.
 
         The full web client loads the Photos home page on every start, far too slow for a grid
         of thumbnails; image links need only the cookies.
         """
-        with self._thumbnail_lock:
-            try:
-                stamp = self.session_path.stat().st_mtime_ns
-            except OSError as exc:
-                raise GooglePhotosWebError("Sign in to Photos web to see Google Photos thumbnails") from exc
-            if self._thumbnail_session is None or self._thumbnail_session[0] != stamp:
+        try:
+            stamp = self.session_path.stat().st_mtime_ns
+        except OSError as exc:
+            raise GooglePhotosWebError("Sign in to Photos web to see Google Photos thumbnails") from exc
+        cached = getattr(self._media_local, "session", None)
+        if cached is None or cached[0] != stamp:
+            with self._thumbnail_lock:
                 raw, _ = self._load_session()
-                self._thumbnail_session = (stamp, self._cookie_session(raw))
-            return self._thumbnail_session[1]
+            session = self._cookie_session(raw)
+            self._media_local.session = (stamp, session)
+            return session
+        return cached[1]
 
     def ensure_album(self, album_title: str) -> dict:
         """Resolve one exact album once, creating it when it does not exist."""
@@ -972,7 +1086,7 @@ class GooglePhotosWebService:
         with self._temporary_cookie_file(raw) as cookies_path:
             client = None
             try:
-                client = client_factory(cookies_path, account_index=account_index)
+                client = self._new_client(client_factory, cookies_path, account_index)
                 self._session_expired = False
                 yield client, payloads
                 self._save_cookies(getattr(getattr(client, "session", None), "cookies", []))
@@ -980,11 +1094,34 @@ class GooglePhotosWebService:
                 raise
             except IndexError as exc:
                 self._session_expired = True
+                self._wiz_cache = None
                 raise GooglePhotosWebError("Google Photos web session expired; click Sign in to Photos web") from exc
             except Exception as exc:
                 raise GooglePhotosWebError(f"Google Photos web session failed: {exc}") from exc
             finally:
                 self._close_client(client)
+
+    def _new_client(self, client_factory, cookies_path: Path, account_index: int) -> object:
+        """Build a gpwc client, reusing the account's page data while the saved sign-in is unchanged.
+
+        gpwc's constructor loads the whole Photos home page only to read WIZ_global_data, which
+        changes with the sign-in, not between requests. Later clients get the cached copy instead.
+        """
+        try:
+            key = (self.session_path.stat().st_mtime_ns, account_index)
+        except OSError:
+            key = (-1, account_index)
+        reusable = hasattr(client_factory, "get_global_data")
+        cached = self._wiz_cache if reusable else None
+        if cached is not None and cached[0] == key:
+            client = client_factory.__new__(client_factory)
+            client.get_global_data = lambda: dict(cached[1])  # skips the page load for this instance only
+            client.__init__(cookies_path, account_index=account_index)
+            return client
+        client = client_factory(cookies_path, account_index=account_index)
+        if reusable and isinstance(getattr(client, "global_data", None), dict):
+            self._wiz_cache = (key, dict(client.global_data))
+        return client
 
     @staticmethod
     def _close_client(client: object | None) -> None:
