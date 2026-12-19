@@ -38,6 +38,7 @@ from datetime import datetime
 from functools import partial
 from http import HTTPStatus
 from io import BytesIO
+from itertools import groupby
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -293,12 +294,16 @@ class Library:
                 return record
         raise KiraError(HTTPStatus.NOT_FOUND, "File not found")
 
-    def file_path(self, shoot: dict, photo: dict, record: dict) -> Path:
-        if record["role"] == "copy":
-            return shoot["path"] / COPIES_DIR / record["name"]
+    @staticmethod
+    def _folder_for(shoot: dict, photo: dict, role: str) -> Path:
+        if role == "copy":
+            return shoot["path"] / COPIES_DIR
         if photo.get("rejected"):
-            return shoot["path"] / REJECTS_DIR / record["name"]
-        return shoot["path"] / record["name"]
+            return shoot["path"] / REJECTS_DIR
+        return shoot["path"]
+
+    def file_path(self, shoot: dict, photo: dict, record: dict) -> Path:
+        return self._folder_for(shoot, photo, record["role"]) / record["name"]
 
     def relative_path(self, shoot: dict, photo: dict, record: dict) -> str:
         return self.file_path(shoot, photo, record).relative_to(self.root).as_posix()
@@ -334,8 +339,8 @@ class Library:
     def _shoot_stems(self, shoot: dict) -> set[str]:
         return {photo["stem"].casefold() for photo in shoot["photos"].values()}
 
-    def _unique_stem(self, shoot: dict, wanted: str) -> str:
-        taken = self._shoot_stems(shoot)
+    @staticmethod
+    def _unique_stem(taken: set[str], wanted: str) -> str:
         stem = wanted
         index = 2
         while stem.casefold() in taken:
@@ -401,6 +406,81 @@ class Library:
             self._save(shoot)
             return shoot
 
+    def move_photos(self, shoot_id: str, photo_ids: list[str], dest_shoot_id: str) -> dict:
+        """Move photos to another shoot, keeping versions, tags, rejects and Live Photo pairs."""
+        self._require_online()
+        ids = dict.fromkeys(str(photo_id).strip() for photo_id in photo_ids)
+        ids.pop("", None)
+        if not ids:
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose photos to move")
+        if str(shoot_id) == str(dest_shoot_id):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose a different shoot")
+        with self.lock:
+            source = self.shoot(shoot_id)
+            dest = self.shoot(dest_shoot_id)
+            taken = self._shoot_stems(dest)
+            transfers = []
+            plan = []
+            for photo_id in ids:
+                _, photo = self.photo(shoot_id, photo_id)
+                new_stem = self._unique_stem(taken, photo["stem"])
+                taken.add(new_stem.casefold())
+                transfers.append((photo, new_stem))
+                for record in photo["files"]:
+                    new_name = self._renamed_for_stem(record["name"], photo["stem"], new_stem)
+                    dest_path = self._folder_for(dest, photo, record["role"]) / new_name
+                    if dest_path.exists():
+                        raise KiraError(HTTPStatus.CONFLICT, f"{new_name} already exists in {dest['name']}")
+                    if record.get("missing"):
+                        continue
+                    source_path = self.file_path(source, photo, record)
+                    if not source_path.exists():
+                        raise KiraError(HTTPStatus.CONFLICT, f"{record['name']} is not on disk")
+                    plan.append((source_path, dest_path, record["role"] in READ_ONLY_ROLES))
+            self._move_group(plan, "photos")
+            for photo, new_stem in transfers:
+                self._transfer_photo(source, dest, photo, new_stem)
+            self._touch(source)
+            self._touch(dest)
+            self._save(dest)
+            self._save(source)
+            return {"moved": len(transfers), "dest_shoot_id": dest["id"]}
+
+    def _transfer_photo(self, source: dict, dest: dict, photo: dict, new_stem: str) -> None:
+        """Update catalog references once the entire batch is on disk."""
+        captured = photo["capture"].get("time")
+        if captured:
+            self.by_time.get(captured, set()).discard((source["id"], photo["id"]))
+        old_stem = photo["stem"]
+        photo["stem"] = new_stem
+        if photo.get("final"):
+            photo["final"] = self._renamed_for_stem(photo["final"], old_stem, new_stem)
+        for record in photo["files"]:
+            old_name = record["name"]
+            record["name"] = self._renamed_for_stem(old_name, old_stem, new_stem)
+            known = self.by_sha.get(record["sha256"])
+            if known and known[0] == source["id"] and known[1] == photo["id"]:
+                self.by_sha[record["sha256"]] = (dest["id"], photo["id"], record["name"])
+            elif not record.get("missing"):
+                self._index_file(dest, photo, record)
+            if old_name != record["name"]:
+                self.state.execute(
+                    "UPDATE outbox SET shoot_id=?, file_name=? WHERE photo_id=? AND file_name=?",
+                    (dest["id"], record["name"], photo["id"], old_name),
+                )
+        del source["photos"][photo["id"]]
+        dest["photos"][photo["id"]] = photo
+        self._index_time(dest, photo)
+        self.state.execute(
+            "UPDATE outbox SET shoot_id=? WHERE photo_id=? AND shoot_id=?", (dest["id"], photo["id"], source["id"])
+        )
+
+    @staticmethod
+    def _renamed_for_stem(name: str, old_stem: str, new_stem: str) -> str:
+        if old_stem == new_stem or not name.casefold().startswith(old_stem.casefold()):
+            return name
+        return new_stem + name[len(old_stem) :]
+
     # -- Views ----------------------------------------------------------------------
 
     def shoot_summary(self, shoot: dict) -> dict:
@@ -410,10 +490,9 @@ class Library:
             return self._summaries[shoot["id"]].copy()
 
     def _build_summary(self, shoot: dict) -> dict:
-        photos = list(shoot["photos"].values())
+        photos = shoot["photos"].values()
         kept = [photo for photo in photos if not photo.get("rejected")]
-        times = sorted(photo["capture"]["time"] for photo in photos if photo["capture"].get("time"))
-        cover = next((photo for photo in sorted(kept, key=self._photo_order) if self._cover(photo)), None)
+        times = [photo["capture"]["time"] for photo in photos if photo["capture"].get("time")]
         return {
             "id": shoot["id"],
             "name": shoot["name"],
@@ -425,14 +504,30 @@ class Library:
             "to_edit_count": sum(
                 1 for photo in kept if any(tag.casefold() == TO_EDIT_TAG for tag in photo.get("tags", []))
             ),
-            "first_capture": times[0] if times else "",
-            "last_capture": times[-1] if times else "",
-            "cover": {"photo_id": cover["id"], "file": self._cover(cover)} if cover else None,
+            "first_capture": min(times, default=""),
+            "last_capture": max(times, default=""),
+            "cover": self._shoot_cover(kept, has_times=bool(times)),
         }
 
     @staticmethod
-    def _photo_order(photo: dict) -> tuple:
-        return (photo["capture"].get("time") or "9999", natural_key(photo["stem"]))
+    def _capture_order(photo: dict) -> str:
+        return photo["capture"].get("time") or "9999"
+
+    def _photo_order(self, photo: dict) -> tuple:
+        return (self._capture_order(photo), natural_key(photo["stem"]))
+
+    def _shoot_cover(self, kept: list[dict], *, has_times: bool) -> dict | None:
+        """Use grid order, sorting filenames only for capture times we actually visit."""
+        if has_times:
+            kept.sort(key=self._capture_order)
+            groups = (group for _, group in groupby(kept, key=self._capture_order))
+        else:
+            groups = [kept]
+        for group in groups:
+            for photo in sorted(group, key=lambda item: natural_key(item["stem"])):
+                if name := self._cover(photo):
+                    return {"photo_id": photo["id"], "file": name}
+        return None
 
     def _cover(self, photo: dict) -> str | None:
         """The file whose thumbnail represents the photo: Final, else a still original, RAW, then video."""
@@ -481,10 +576,9 @@ class Library:
     def shoot_view(self, shoot_id: str) -> dict:
         with self.lock:
             shoot = self.shoot(shoot_id)
+            ordered = sorted(shoot["photos"].values(), key=self._photo_order)
             view = self.shoot_summary(shoot)
-            view["photos"] = [
-                self.photo_view(photo) for photo in sorted(shoot["photos"].values(), key=self._photo_order)
-            ]
+            view["photos"] = [self.photo_view(photo) for photo in ordered]
             view["loose"] = [record["name"] for record in shoot.get("loose", [])]
             return view
 
@@ -1019,7 +1113,7 @@ class Library:
             owner = shoot
             photo = {
                 "id": uuid.uuid4().hex[:12],
-                "stem": self._unique_stem(shoot, base_stem(name)),
+                "stem": self._unique_stem(self._shoot_stems(shoot), base_stem(name)),
                 "kind": "video" if metadata["kind"] == "video" else "photo",
                 "origin": origin_of(metadata),
                 "capture": {},
@@ -1062,11 +1156,7 @@ class Library:
                 number = max((int(item.get("edit", 0)) for item in photo["files"]), default=0) + 1
                 file_name = f"{photo['stem']}_edit{number}{extension.lower()}"
 
-        folder = owner["path"]
-        if role == "copy":
-            folder = folder / COPIES_DIR
-        elif photo.get("rejected"):
-            folder = folder / REJECTS_DIR
+        folder = self._folder_for(owner, photo, role)
         target = folder / file_name
         if target.exists() and target != staged:
             target = self._free_path(folder, file_name)
@@ -1147,6 +1237,31 @@ class Library:
             if target.exists():
                 raise KiraError(HTTPStatus.CONFLICT, f"{target.name} already exists") from exc
             shutil.move(str(source), str(target))
+
+    def _move_group(self, plan: list[tuple[Path, Path, bool]], label: str) -> None:
+        """Undo completed renames if any file in the group cannot move."""
+
+        def move(source: Path, target: Path, read_only: bool) -> None:
+            if read_only:
+                _set_read_only(source, False)
+            try:
+                self._move(source, target)
+            except (OSError, KiraError):
+                if read_only:
+                    _set_read_only(source, True)
+                raise
+            if read_only:
+                _set_read_only(target, True)
+
+        done = []
+        try:
+            for source, target, read_only in plan:
+                move(source, target, read_only)
+                done.append((source, target, read_only))
+        except (OSError, KiraError) as exc:
+            for source, target, read_only in reversed(done):
+                move(target, source, read_only)
+            raise KiraError(HTTPStatus.CONFLICT, f"Could not move {label}: {exc}") from exc
 
     def _touch(self, shoot: dict) -> None:
         self._invalidate_views(shoot["id"])
@@ -1638,16 +1753,9 @@ class Library:
                     folder = shoot["path"] / REJECTS_DIR if rejected else shoot["path"]
                     if (folder / record["name"]).exists():
                         raise KiraError(HTTPStatus.CONFLICT, f"{record['name']} already exists in the destination")
-                    plan.append((source, folder / record["name"]))
-                done: list[tuple[Path, Path]] = []
-                try:
-                    for source, target in plan:
-                        self._move(source, target)
-                        done.append((source, target))
-                except (OSError, KiraError) as exc:
-                    for source, target in reversed(done):
-                        self._move(target, source)
-                    raise KiraError(HTTPStatus.CONFLICT, f"Could not move {photo['stem']}: {exc}") from exc
+                    # Renames within a shoot preserve file permissions.
+                    plan.append((source, folder / record["name"], False))
+                self._move_group(plan, photo["stem"])
                 photo["rejected"] = bool(rejected)
                 self._touch(shoot)
                 moved += 1
@@ -1919,8 +2027,6 @@ class Library:
                     with Image.open(base) as opened:
                         edited = quick_edit.apply_quick_edit(opened, adjustments)
                     edited.thumbnail((size, size), Image.Resampling.LANCZOS)
-                    if edited.mode != "RGB":
-                        edited = edited.convert("RGB")
                     edited.save(temporary, format="JPEG", quality=84)
                     os.replace(temporary, destination)
                 except KiraError:

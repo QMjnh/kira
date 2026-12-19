@@ -49,16 +49,8 @@
 
     x = clamp(x, 0, 1 - MIN_CROP_SIZE);
     y = clamp(y, 0, 1 - MIN_CROP_SIZE);
-    w = clamp(w, MIN_CROP_SIZE, 1);
-    h = clamp(h, MIN_CROP_SIZE, 1);
-    if (x + w > 1) {
-      w = Math.max(MIN_CROP_SIZE, 1 - x);
-      if (x + w > 1) x = Math.max(0, 1 - w);
-    }
-    if (y + h > 1) {
-      h = Math.max(MIN_CROP_SIZE, 1 - y);
-      if (y + h > 1) y = Math.max(0, 1 - h);
-    }
+    w = clamp(w, MIN_CROP_SIZE, 1 - x);
+    h = clamp(h, MIN_CROP_SIZE, 1 - y);
     return {
       x: roundTo(x, 5),
       y: roundTo(y, 5),

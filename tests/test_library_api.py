@@ -378,6 +378,41 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.request("POST", f"/api/shoots/{shoot_id}/final", {"photo_id": photo_id, "name": "IMG_0001.JPG"})
         self.assertEqual(self.app.photos.pending_finals()[0], [])
 
+    def test_move_photos_keeps_live_pairs_and_renames_on_stem_collision(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        make_photo(self.card / "IMG_5085.JPG", taken="2026:02:11 17:44:18", make="Apple", model="iPhone 15 Pro", seed=1)
+        make_photo(self.card / "IMG_5102.JPG", taken="2026:02:19 13:25:43", make="Apple", model="iPhone 15 Pro", seed=2)
+        (self.card / "IMG_5085.MOV").write_bytes(b"live-clip")
+        london_id = self.import_card("London")["shoot_id"]
+        dest = self.request("POST", "/api/shoots", {"name": "Nott", "year": "2026"})
+        make_photo(self.temp / "existing.JPG", taken="2026:01:01 10:00:00", make="Apple", model="iPhone 15 Pro", seed=3)
+        self.app.library.ingest_file(
+            self.temp / "existing.JPG", dest["id"], source_kind="upload", original_name="IMG_5085.JPG"
+        )
+
+        london = self.request("GET", f"/api/shoots/{london_id}")
+        photo_ids = [photo["id"] for photo in london["photos"] if photo["stem"] in {"IMG_5085", "IMG_5102"}]
+        self.assertEqual(len(photo_ids), 2)
+        result = self.request(
+            "POST", f"/api/shoots/{london_id}/move", {"photo_ids": photo_ids, "dest_shoot_id": dest["id"]}
+        )
+        self.assertEqual(result["moved"], 2)
+        self.assertEqual(result["dest_shoot_id"], dest["id"])
+
+        london = self.request("GET", f"/api/shoots/{london_id}")
+        nott = self.request("GET", f"/api/shoots/{dest['id']}")
+        self.assertEqual(london["photo_count"], 0)
+        self.assertEqual({photo["stem"] for photo in nott["photos"]}, {"IMG_5085", "IMG_5085-2", "IMG_5102"})
+        moved = next(photo for photo in nott["photos"] if photo["stem"] == "IMG_5085-2")
+        self.assertEqual({record["role"] for record in moved["files"]}, {"original", "live"})
+        self.assertEqual(moved["origin"], "phone")
+        folder = self.library_root / "2026"
+        self.assertFalse((folder / "London" / "IMG_5085.JPG").exists())
+        self.assertFalse((folder / "London" / "IMG_5085.MOV").exists())
+        self.assertTrue((folder / "Nott" / "IMG_5085-2.JPG").exists())
+        self.assertTrue((folder / "Nott" / "IMG_5085-2.MOV").exists())
+        self.assertTrue((folder / "Nott" / "IMG_5102.JPG").exists())
+
     def test_google_photos_repairs_legacy_offsets_without_rescanning(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         make_photo(self.card / "DSC07549.JPG", taken="2026:12:05 07:02:12")
@@ -1061,7 +1096,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertEqual(self.request("GET", f"/api/shoots/{shoot_id}")["to_edit_count"], 0)
 
     def test_static_web_assets_include_compare(self) -> None:
-        for path in ("/", "/compare.js", "/app.js", "/styles.css"):
+        for path in ("/", "/shoot.js", "/compare.js", "/app.js", "/styles.css"):
             with urllib.request.urlopen(f"{self.base}{path}") as response:
                 self.assertEqual(response.status, 200)
                 body = response.read().decode("utf-8")
@@ -1069,6 +1104,7 @@ class LibraryWorkflowTest(unittest.TestCase):
                     self.assertIn('id="compare-dialog"', body)
                     self.assertIn('id="compare-selected"', body)
                     self.assertIn('src="/compare.js"', body)
+                    self.assertIn('src="/shoot.js"', body)
                 elif path == "/compare.js":
                     self.assertIn("KiraCompare", body)
 

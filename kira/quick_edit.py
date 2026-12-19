@@ -27,15 +27,6 @@ MIN_CROP_SIZE = 0.05
 EPSILON = 1e-4
 
 DEFAULT_CROP = {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
-DEFAULT_QUICK_EDIT = {
-    "brightness": 0.0,
-    "contrast": 0.0,
-    "rotate90": 0,
-    "angle": 0.0,
-    "shear_x": 0.0,
-    "shear_y": 0.0,
-    "crop": dict(DEFAULT_CROP),
-}
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -71,12 +62,7 @@ def normalize_quick_edit(raw: object) -> dict | None:
 
     brightness = _clamp(_number(raw.get("brightness", 0), "brightness"), BRIGHTNESS_MIN, BRIGHTNESS_MAX)
     contrast = _clamp(_number(raw.get("contrast", 0), "contrast"), CONTRAST_MIN, CONTRAST_MAX)
-
-    raw_rot = raw.get("rotate90", 0)
-    if isinstance(raw_rot, bool) or not isinstance(raw_rot, (int, float)) or not math.isfinite(float(raw_rot)):
-        raise KiraError(HTTPStatus.BAD_REQUEST, "rotate90 must be 0, 90, 180, or 270")
-    rotate90 = (round(float(raw_rot) / 90.0) * 90) % 360
-
+    rotate90 = (round(_number(raw.get("rotate90", 0), "rotate90") / 90.0) * 90) % 360
     angle = _clamp(_number(raw.get("angle", 0), "angle"), ANGLE_MIN, ANGLE_MAX)
     shear_x = _clamp(_number(raw.get("shear_x", 0), "shear_x"), SHEAR_MIN, SHEAR_MAX)
     shear_y = _clamp(_number(raw.get("shear_y", 0), "shear_y"), SHEAR_MIN, SHEAR_MAX)
@@ -89,16 +75,8 @@ def normalize_quick_edit(raw: object) -> dict | None:
             raise KiraError(HTTPStatus.BAD_REQUEST, "crop must be an object")
         cx = _clamp(_number(raw_crop.get("x", 0.0), "crop.x"), 0.0, 1.0 - MIN_CROP_SIZE)
         cy = _clamp(_number(raw_crop.get("y", 0.0), "crop.y"), 0.0, 1.0 - MIN_CROP_SIZE)
-        cw = _clamp(_number(raw_crop.get("w", 1.0), "crop.w", 1.0), MIN_CROP_SIZE, 1.0)
-        ch = _clamp(_number(raw_crop.get("h", 1.0), "crop.h", 1.0), MIN_CROP_SIZE, 1.0)
-        if cx + cw > 1.0:
-            cw = max(MIN_CROP_SIZE, 1.0 - cx)
-            if cx + cw > 1.0:
-                cx = max(0.0, 1.0 - cw)
-        if cy + ch > 1.0:
-            ch = max(MIN_CROP_SIZE, 1.0 - cy)
-            if cy + ch > 1.0:
-                cy = max(0.0, 1.0 - ch)
+        cw = _clamp(_number(raw_crop.get("w", 1.0), "crop.w", 1.0), MIN_CROP_SIZE, 1.0 - cx)
+        ch = _clamp(_number(raw_crop.get("h", 1.0), "crop.h", 1.0), MIN_CROP_SIZE, 1.0 - cy)
 
     normalized = {
         "brightness": _clean_float(brightness, 1),
@@ -114,10 +92,19 @@ def normalize_quick_edit(raw: object) -> dict | None:
     return normalized
 
 
+def _is_identity_crop(crop: dict | None) -> bool:
+    c = crop or DEFAULT_CROP
+    return (
+        abs(float(c.get("x", 0))) < EPSILON
+        and abs(float(c.get("y", 0))) < EPSILON
+        and abs(float(c.get("w", 1)) - 1.0) < EPSILON
+        and abs(float(c.get("h", 1)) - 1.0) < EPSILON
+    )
+
+
 def is_identity(qe: dict | None) -> bool:
     if not qe:
         return True
-    crop = qe.get("crop") or DEFAULT_CROP
     return (
         abs(float(qe.get("brightness", 0))) < EPSILON
         and abs(float(qe.get("contrast", 0))) < EPSILON
@@ -125,10 +112,7 @@ def is_identity(qe: dict | None) -> bool:
         and abs(float(qe.get("angle", 0))) < EPSILON
         and abs(float(qe.get("shear_x", 0))) < EPSILON
         and abs(float(qe.get("shear_y", 0))) < EPSILON
-        and abs(float(crop.get("x", 0))) < EPSILON
-        and abs(float(crop.get("y", 0))) < EPSILON
-        and abs(float(crop.get("w", 1)) - 1.0) < EPSILON
-        and abs(float(crop.get("h", 1)) - 1.0) < EPSILON
+        and _is_identity_crop(qe.get("crop"))
     )
 
 
@@ -235,12 +219,7 @@ def apply_quick_edit(image: Image.Image, qe: dict | None) -> Image.Image:
     shear_x = float(normalized["shear_x"])
     shear_y = float(normalized["shear_y"])
     has_affine = abs(angle) >= EPSILON or abs(shear_x) >= EPSILON or abs(shear_y) >= EPSILON
-    has_crop = (
-        abs(crop["x"]) >= EPSILON
-        or abs(crop["y"]) >= EPSILON
-        or abs(crop["w"] - 1.0) >= EPSILON
-        or abs(crop["h"] - 1.0) >= EPSILON
-    )
+    has_crop = not _is_identity_crop(crop)
 
     if has_affine:
         a, b, c, d = inverse_geometry_matrix(angle, shear_x, shear_y)

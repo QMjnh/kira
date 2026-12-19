@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -96,6 +97,45 @@ class LocalFileIOTest(unittest.TestCase):
             self.lib._move(source, target)
         self.assertEqual(source.read_bytes(), b"first")
         self.assertFalse(target.exists())
+
+    def test_failed_move_restores_files_and_read_only_flags(self):
+        source = self.lib.create_shoot("Source")
+        dest = self.lib.create_shoot("Destination")
+        for i in (1, 2):
+            make_photo(self.card / f"IMG_{i}.JPG", taken=f"2026:02:01 12:00:0{i}", seed=i)
+        self.lib.import_folder(self.card, source["id"])
+        ids = list(source["photos"])
+        before = self.lib.shoot_view_json(source["id"])
+        move = self.lib._move
+
+        def fail_second(path, target):
+            if target == dest["path"] / "IMG_2.JPG":
+                raise PermissionError("locked")
+            move(path, target)
+
+        with patch.object(self.lib, "_move", side_effect=fail_second), self.assertRaisesRegex(KiraError, "locked"):
+            self.lib.move_photos(source["id"], ids, dest["id"])
+        self.assertEqual(self.lib.shoot_view(source["id"]), json.loads(before))
+        self.assertFalse(dest["photos"])
+        for original in self.card.iterdir():
+            restored = source["path"] / original.name
+            self.assertEqual(restored.read_bytes(), original.read_bytes())
+            self.assertFalse(restored.stat().st_mode & stat.S_IWRITE)
+            self.assertFalse((dest["path"] / original.name).exists())
+
+    def test_summary_cover_follows_grid_order_and_skips_unavailable_photos(self):
+        shoot = self.lib.create_shoot("Album")
+        for stem, time in [("IMG_1", ""), ("IMG_10", "03"), ("IMG_2", "03"), ("missing", "02"), ("reject", "01")]:
+            shoot["photos"][stem] = {
+                "id": stem,
+                "stem": stem,
+                "capture": {"time": time},
+                "rejected": stem == "reject",
+                "files": [{"name": stem + ".jpg", "role": "original", "missing": stem == "missing"}],
+            }
+        summary = self.lib.shoot_summary(shoot)
+        self.assertEqual(summary["cover"], {"photo_id": "IMG_2", "file": "IMG_2.jpg"})
+        self.assertEqual((summary["first_capture"], summary["last_capture"]), ("01", "03"))
 
     def test_summary_and_offline_catalog_follow_updates_and_trash(self):
         sid = self.lib.create_shoot("Album", "2026")["id"]
