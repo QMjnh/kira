@@ -48,6 +48,8 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "shoots", "{shoot_id}", "reject"), ("POST",), "_h_shoot_reject", False),
     (("api", "shoots", "{shoot_id}", "final"), ("POST",), "_h_shoot_final", False),
     (("api", "shoots", "{shoot_id}", "tags"), ("POST",), "_h_shoot_tags", False),
+    (("api", "shoots", "{shoot_id}", "quick-edit"), ("POST",), "_h_shoot_quick_edit", False),
+    (("api", "shoots", "{shoot_id}", "quick-edit", "save"), ("POST",), "_h_shoot_quick_edit_save", False),
     (("api", "shoots", "{shoot_id}", "delete"), ("POST",), "_h_shoot_delete", True),
     (("api", "shoots", "{shoot_id}", "upload"), ("POST",), "_h_shoot_upload", False),
     (
@@ -104,7 +106,7 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "photos", "picker", "{session_id}", "import"), ("POST",), "_h_gphotos_import", True),
 ]
 
-STATIC_PATHS = {"/", "/index.html", "/app.js", "/compare.js", "/sha256.js", "/styles.css"}
+STATIC_PATHS = {"/", "/index.html", "/app.js", "/compare.js", "/quick_edit.js", "/sha256.js", "/styles.css"}
 MEDIA_ROOT = APP_ROOT / "media"
 MEDIA_FILES = {"/media/kira_light.png", "/media/kira_k_light.png"}
 
@@ -397,6 +399,24 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             )
         )
 
+    def _h_shoot_quick_edit(self, params: dict, query: dict) -> None:
+        body = self._read_json()
+        self._send_json(
+            self.app.library.set_quick_edit(params["shoot_id"], str(body.get("photo_id", "")), body.get("quick_edit"))
+        )
+
+    def _h_shoot_quick_edit_save(self, params: dict, query: dict) -> None:
+        body = self._read_json()
+        source = body.get("source")
+        self._send_json(
+            self.app.library.save_quick_edit(
+                params["shoot_id"],
+                str(body.get("photo_id", "")),
+                body.get("quick_edit"),
+                str(source) if source else None,
+            )
+        )
+
     def _h_shoot_delete(self, params: dict, query: dict) -> None:
         body = self._read_json()
         name = body.get("name")
@@ -420,7 +440,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def _h_preview(self, params: dict, query: dict) -> None:
         size = int(_query(query, "size", "480") or 480)
-        path = self.app.library.preview(params["shoot_id"], params["photo_id"], params["name"], size)
+        qe = _query(query, "qe")
+        path = self.app.library.preview(params["shoot_id"], params["photo_id"], params["name"], size, qe=qe)
         self._serve_file(
             path,
             f"{Path(params['name']).stem}.jpg",

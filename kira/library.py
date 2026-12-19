@@ -42,7 +42,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-from . import visual
+from . import quick_edit, visual
 from .errors import KiraError
 from .media import (
     EDIT_SUFFIX,
@@ -453,6 +453,7 @@ class Library:
         return None
 
     def photo_view(self, photo: dict) -> dict:
+        qe = photo.get("quick_edit")
         return {
             "id": photo["id"],
             "stem": photo["stem"],
@@ -465,6 +466,8 @@ class Library:
             "final": self.effective_final(photo),
             "final_pinned": bool(photo.get("final")),
             "cover": self._cover(photo),
+            "quick_edit": qe,
+            "quick_edit_hash": quick_edit.quick_edit_hash(qe),
             "files": [
                 {
                     key: record.get(key)
@@ -1665,6 +1668,96 @@ class Library:
                 self._save(shoot)
             return self.photo_view(photo)
 
+    def set_quick_edit(self, shoot_id: str, photo_id: str, adjustments: object) -> dict:
+        """Save or clear non-destructive quick-edit parameters on a still photo."""
+        self._require_online()
+        normalized = quick_edit.normalize_quick_edit(adjustments)
+        with self.lock:
+            shoot, photo = self.photo(shoot_id, photo_id)
+            if photo.get("kind", "photo") == "video":
+                raise KiraError(HTTPStatus.BAD_REQUEST, "Quick edit is only available for photos")
+            current = photo.get("quick_edit")
+            if current != normalized or shoot.get("dirty"):
+                if normalized is None:
+                    photo.pop("quick_edit", None)
+                else:
+                    photo["quick_edit"] = normalized
+                self._save(shoot)
+            return self.photo_view(photo)
+
+    def save_quick_edit(
+        self, shoot_id: str, photo_id: str, adjustments: object, source_name: str | None = None
+    ) -> dict:
+        """Render the quick-edit adjustments into a new read-only ``_editN.jpg`` version."""
+        self._require_online()
+        normalized = quick_edit.normalize_quick_edit(adjustments)
+        if normalized is None:
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Make an adjustment before saving as an edit")
+        with self.lock:
+            shoot, photo = self.photo(shoot_id, photo_id)
+            if photo.get("kind", "photo") == "video":
+                raise KiraError(HTTPStatus.BAD_REQUEST, "Quick edit is only available for photos")
+            chosen = source_name or self._cover(photo)
+            if not chosen:
+                raise KiraError(HTTPStatus.NOT_FOUND, "No image file available to edit")
+            record = self.file_record(photo, chosen)
+            if format_group(record["name"]) == "video":
+                raise KiraError(HTTPStatus.BAD_REQUEST, "Quick edit is only available for photos")
+            source_path = self.file_path(shoot, photo, record)
+            if not source_path.is_file():
+                raise KiraError(HTTPStatus.SERVICE_UNAVAILABLE, "The source file is not available on disk")
+            is_raw = format_group(record["name"]) == "raw"
+            capture = dict(photo.get("capture", {}))
+            stem = photo["stem"]
+
+        jpeg_bytes = quick_edit.render_quick_edit_jpeg(
+            source_path, normalized, is_raw=is_raw, raw_preview_fn=self._raw_preview, capture=capture
+        )
+        digest = hashlib.sha256(jpeg_bytes).hexdigest()
+        staged = self.staging_path(f"{stem}.jpg")
+        placed = False
+        try:
+            with staged.open("xb") as output:
+                output.write(jpeg_bytes)
+                output.flush()
+                os.fsync(output.fileno())
+            metadata = read_metadata(staged)
+            metadata["kind"] = "photo"
+            with self.lock:
+                shoot, photo = self.photo(shoot_id, photo_id)
+                known = self.by_sha.get(digest)
+                if known:
+                    known_shoot, known_photo = self.photo(known[0], known[1])
+                    photo.pop("quick_edit", None)
+                    self._save(shoot)
+                    return {
+                        "status": "duplicate",
+                        "shoot_id": known_shoot["id"],
+                        "photo_id": known_photo["id"],
+                        "file": known[2],
+                        "photo": self.photo_view(photo),
+                    }
+                decision = self._attach((shoot, photo), "edit", "quick edit in Kira")
+                result = self._apply(
+                    decision,
+                    staged,
+                    f"{photo['stem']}_quick.jpg",
+                    digest,
+                    len(jpeg_bytes),
+                    metadata,
+                    shoot,
+                    "kira",
+                    bool(photo.get("rejected")),
+                    False,
+                )
+                placed = True
+                photo.pop("quick_edit", None)
+                self._save(shoot)
+                return {**result, "photo": self.photo_view(photo)}
+        finally:
+            if not placed:
+                staged.unlink(missing_ok=True)
+
     def update_tags(self, shoot_id: str, photo_ids: list[str], add: list[str], remove: list[str]) -> dict:
         self._require_online()
         adds = [re.sub(r"\s+", " ", str(tag).strip())[:40] for tag in add if str(tag).strip()]
@@ -1798,11 +1891,46 @@ class Library:
 
     # -- Previews -------------------------------------------------------------------
 
-    def preview(self, shoot_id: str, photo_id: str, name: str, requested_size: int) -> Path:
+    def preview(self, shoot_id: str, photo_id: str, name: str, requested_size: int, *, qe: str = "") -> Path:
         """A cached JPEG preview. Cached previews keep working while the drive is unplugged."""
         shoot, photo = self.photo(shoot_id, photo_id)
         record = self.file_record(photo, name)
-        return self._preview_of(self.file_path(shoot, photo, record), record["sha256"], requested_size)
+        source = self.file_path(shoot, photo, record)
+        digest = record["sha256"]
+        size = 1600 if requested_size > 640 else 480
+        adjustments = photo.get("quick_edit") if qe and photo.get("kind", "photo") != "video" else None
+        qe_hash = quick_edit.quick_edit_hash(adjustments) if adjustments else ""
+        if adjustments and qe_hash and qe in {"1", qe_hash}:
+            destination = self.thumbnails_root / f"{digest}-{size}-qe-{qe_hash}.jpg"
+            if destination.exists():
+                return destination
+            # Prefer the 1600px base when available so tight crops stay sharp in 480px grid tiles.
+            high_res = self.thumbnails_root / f"{digest}-1600.jpg"
+            base = (
+                self._preview_of(source, digest, 1600)
+                if (high_res.exists() or source.is_file())
+                else self._preview_of(source, digest, size)
+            )
+            with self.thumbnail_slots:
+                if destination.exists():
+                    return destination
+                temporary = destination.with_name(f"{destination.stem}-{threading.get_ident()}.tmp")
+                try:
+                    with Image.open(base) as opened:
+                        edited = quick_edit.apply_quick_edit(opened, adjustments)
+                    edited.thumbnail((size, size), Image.Resampling.LANCZOS)
+                    if edited.mode != "RGB":
+                        edited = edited.convert("RGB")
+                    edited.save(temporary, format="JPEG", quality=84)
+                    os.replace(temporary, destination)
+                except KiraError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    raise KiraError(HTTPStatus.NOT_FOUND, f"No preview for {source.name}") from exc
+                finally:
+                    temporary.unlink(missing_ok=True)
+            return destination
+        return self._preview_of(source, digest, requested_size)
 
     def review_preview(self, review_id: str, requested_size: int) -> Path:
         path = self.review_path(review_id)

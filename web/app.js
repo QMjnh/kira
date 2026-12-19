@@ -10,6 +10,7 @@
     filter: 'kept',
     selected: new Set(),
     photo: null,
+    photoShowQuickEdit: true,
     anchor: null,
     version: null,
     cleanup: [],
@@ -35,7 +36,24 @@
       activeSlot: 0,
       focus: 0,
       sync: true,
+      showQuickEdits: true,
       view: {zoom: 1, x: 0, y: 0},
+    },
+    quickEdit: {
+      shootId: null,
+      photoId: null,
+      version: null,
+      draft: null,
+      saved: null,
+      img: null,
+      loadToken: 0,
+      showOriginal: false,
+      previewCrop: false,
+      aspectMode: 'free',
+      aspectFlipped: false,
+      saveTimer: null,
+      saving: false,
+      savePromise: null,
     },
   };
 
@@ -102,7 +120,7 @@
   const post = (path, body = {}) => api(path, {method: 'POST', body: JSON.stringify(body)});
   const withToken = (path) => `${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(state.token)}`;
   const fileUrl = (shootId, photoId, name, suffix = '') => withToken(`/api/shoots/${shootId}/photos/${photoId}/${encodeURIComponent(name)}${suffix}`);
-  const previewUrl = (shootId, photoId, name, size = 480) => fileUrl(shootId, photoId, name, `/preview?size=${size}`);
+  const previewUrl = (shootId, photoId, name, size = 480, qe = '') => fileUrl(shootId, photoId, name, `/preview?size=${size}${qe ? `&qe=${encodeURIComponent(qe)}` : ''}`);
 
   async function guarded(button, work) {
     if (button) button.disabled = true;
@@ -298,9 +316,11 @@
     el('photo-grid').innerHTML = photos.map((photo) => {
       const edits = photo.files.filter((f) => f.role === 'edit').length;
       const formats = [...new Set(photo.files.filter((f) => f.role === 'original').map((f) => f.name.split('.').pop().toUpperCase()))].join('+');
-      const image = photo.cover ? `<img loading="lazy" src="${previewUrl(shoot.id, photo.id, photo.cover)}" alt="">` : `<div class="no-cover">${escapeHtml(formats || photo.kind)}</div>`;
+      const qeHash = photo.kind !== 'video' ? (photo.quick_edit_hash || '') : '';
+      const image = photo.cover ? `<img loading="lazy" src="${previewUrl(shoot.id, photo.id, photo.cover, 480, qeHash)}" alt="">` : `<div class="no-cover">${escapeHtml(formats || photo.kind)}</div>`;
       const badges = [
         isToEdit(photo) ? '<span class="pill to-edit">To edit</span>' : '',
+        qeHash ? '<span class="pill quick-edit">Quick edit</span>' : '',
         edits ? `<span class="pill edited">${edits === 1 ? 'Edited' : `${edits} edits`}</span>` : '',
         photo.kind === 'video' ? '<span class="pill">Video</span>' : '',
       ].join('');
@@ -552,6 +572,7 @@
 
   function showPhoto(photoId) {
     state.photo = state.shoot.photos.find((p) => p.id === photoId);
+    state.photoShowQuickEdit = true;
     state.version = state.photo.final || state.photo.cover || state.photo.files[0]?.name;
     renderPhoto();
   }
@@ -561,10 +582,10 @@
     el('photo-dialog').showModal();
   }
 
-  // Left/right arrows step through the photos the grid is showing; E, X, U and F mark To edit,
+  // Left/right arrows step through the photos the grid is showing; Q quick-edits; E, X, U and F mark To edit,
   // reject, restore and toggle Final. Clicking the buttons keeps their disabled state and error handling.
   document.addEventListener('keydown', (event) => {
-    if (!el('photo-dialog').open || el('compare-dialog').open || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (!el('photo-dialog').open || el('compare-dialog').open || el('quick-edit-dialog').open || event.ctrlKey || event.metaKey || event.altKey) return;
     const step = {ArrowLeft: -1, ArrowRight: 1}[event.key];
     if (step) {
       // A visible video player keeps the arrows for seeking; the hidden one can still hold focus.
@@ -580,6 +601,7 @@
     if (event.repeat) return;
     const key = event.key.toLowerCase();
     if ((key === 'x' && !state.photo.rejected) || (key === 'u' && state.photo.rejected)) el('toggle-reject').click();
+    else if (key === 'q') el('open-quick-edit').click();
     else if (key === 'e') el('toggle-to-edit').click();
     else if (key === 'f') el('make-final').click();
   });
@@ -587,8 +609,10 @@
   function renderPhoto() {
     const photo = state.photo;
     const toEdit = isToEdit(photo);
+    const hasQe = Boolean(photo.quick_edit_hash && photo.kind !== 'video');
     el('photo-title').textContent = photo.stem;
     el('photo-to-edit-badge').classList.toggle('hidden', !toEdit);
+    el('photo-qe-badge').classList.toggle('hidden', !hasQe);
     el('photo-meta').textContent = [captureLabel(photo.capture_time) ?? '', photo.model, photo.origin !== 'other' ? photo.origin : ''].filter(Boolean).join(' · ');
     const order = {original: 0, live: 1, edit: 2, project: 3, sidecar: 4, copy: 5};
     const files = [...photo.files].sort((a, b) => order[a.role] - order[b.role] || (a.edit || 0) - (b.edit || 0));
@@ -599,9 +623,14 @@
         <span class="muted">${bytes(file.size)}${file.source ? ` · from ${escapeHtml(file.source)}` : ''}${file.missing ? ' · missing' : ''}</span>
       </li>`).join('');
     const file = photo.files.find((f) => f.name === state.version);
-    const still = previewUrl(state.shoot.id, photo.id, state.version, 1600);
     const playable = file && !file.missing && isVideoName(file.name);
+    const canQuickEdit = Boolean(file && !file.missing && photo.kind !== 'video' && !isVideoName(file.name));
+    const qeParam = hasQe && state.photoShowQuickEdit && canQuickEdit ? photo.quick_edit_hash : '';
+    const still = previewUrl(state.shoot.id, photo.id, state.version, 1600, qeParam);
     setViewer(el('photo-viewer'), still, playable ? fileUrl(state.shoot.id, photo.id, state.version, '?inline=1') : '');
+    el('open-quick-edit').disabled = !canQuickEdit;
+    el('toggle-qe-preview').classList.toggle('hidden', !hasQe || !canQuickEdit);
+    el('toggle-qe-preview').textContent = state.photoShowQuickEdit ? 'Show original' : 'Show quick edit';
     const finalable = file && ['original', 'edit'].includes(file.role) && photo.kind !== 'video';
     const isPinnedFinal = Boolean(file && photo.final === file.name && photo.final_pinned);
     const hasEdits = photo.files.some((f) => f.role === 'edit' && !f.missing);
@@ -615,6 +644,16 @@
     el('toggle-to-edit').textContent = toEdit ? 'Remove from To edit' : 'To edit';
     el('toggle-reject').textContent = photo.rejected ? 'Restore' : 'Reject';
   }
+
+  el('open-quick-edit').addEventListener('click', () => {
+    if (!state.photo || !state.version) return;
+    openQuickEdit(state.photo.id, state.version);
+  });
+
+  el('toggle-qe-preview').addEventListener('click', () => {
+    state.photoShowQuickEdit = !state.photoShowQuickEdit;
+    renderPhoto();
+  });
 
   el('version-list').addEventListener('click', (event) => {
     const item = event.target.closest('[data-version]');
@@ -700,6 +739,7 @@
       activeSlot: 0,
       focus: Math.max(0, Math.min(focus, Math.max(0, items.length - 1))),
       sync: true,
+      showQuickEdits: true,
       view: {zoom: 1, x: 0, y: 0},
     };
   }
@@ -821,6 +861,13 @@
     const customZoom = z > 1 && ![2, 4].some((preset) => Math.abs(z - preset) < 0.05);
     readout.classList.toggle('hidden', !customZoom);
     if (customZoom) readout.textContent = `${z.toFixed(1)}×`;
+    const hasAnyQe = cmp.source === 'shoot' && cmp.items.some((item) => {
+      const p = state.shoot?.photos.find((photo) => photo.id === item.photoId);
+      return Boolean(p && p.kind !== 'video' && p.quick_edit_hash);
+    });
+    el('compare-qe-toggle').classList.toggle('hidden', !hasAnyQe);
+    el('compare-qe-toggle').classList.toggle('active', Boolean(cmp.showQuickEdits));
+    el('compare-qe-toggle').setAttribute('aria-pressed', String(Boolean(cmp.showQuickEdits)));
     el('compare-sync').classList.toggle('active', cmp.sync);
     el('compare-sync').setAttribute('aria-pressed', String(cmp.sync));
   }
@@ -922,7 +969,8 @@
       const file = photo.files.find((f) => f.name === item.version) || files[0] || photo.files[0];
       if (file) item.version = file.name;
       const toEdit = isToEdit(photo);
-      still = file ? previewUrl(state.shoot.id, photo.id, file.name, 1600) : '';
+      const hasQe = Boolean(cmp.source === 'shoot' && photo.quick_edit_hash && photo.kind !== 'video');
+      still = file ? previewUrl(state.shoot.id, photo.id, file.name, 1600, hasQe && cmp.showQuickEdits ? photo.quick_edit_hash : '') : '';
       video = file && !file.missing && isVideoName(file.name)
         ? fileUrl(state.shoot.id, photo.id, file.name, '?inline=1') : '';
 
@@ -945,6 +993,7 @@
         title = photo.stem;
         pills = [
           toEdit ? '<span class="pill to-edit">To edit</span>' : '',
+          hasQe ? '<span class="pill quick-edit">Quick edit</span>' : '',
           photo.rejected ? '<span class="pill warn">Rejected</span>' : '',
           photo.kind === 'video' ? '<span class="pill">Video</span>' : '',
         ].join('');
@@ -953,7 +1002,11 @@
         const versionSelect = files.length > 1
           ? `<select class="compare-version" data-compare-version="${index}" aria-label="Version for ${escapeHtml(photo.stem)}">${files.map((f) => `<option value="${escapeHtml(f.name)}" ${f.name === item.version ? 'selected' : ''}>${escapeHtml(roleLabel(f))}${f.name === photo.final ? ' (Final)' : ''}</option>`).join('')}</select>`
           : '';
-        actions = `${stepControls}${versionSelect}<button type="button" class="quiet-button small compare-sync ${toEdit ? 'active' : ''}" data-compare-to-edit="${index}" aria-pressed="${toEdit}" ${photo.rejected ? 'disabled' : ''}>To edit</button><button type="button" class="quiet-button small" data-compare-reject="${index}">${photo.rejected ? 'Restore' : 'Reject'}</button>${removeBtn}`;
+        const canQuickEdit = Boolean(file && !file.missing && photo.kind !== 'video' && !isVideoName(file.name));
+        const quickEditBtn = canQuickEdit
+          ? `<button type="button" class="quiet-button small" data-compare-quick-edit="${index}" title="Quick edit this photo (Q)">Edit</button>`
+          : '';
+        actions = `${stepControls}${versionSelect}${quickEditBtn}<button type="button" class="quiet-button small compare-sync ${toEdit ? 'active' : ''}" data-compare-to-edit="${index}" aria-pressed="${toEdit}" ${photo.rejected ? 'disabled' : ''}>To edit</button><button type="button" class="quiet-button small" data-compare-reject="${index}">${photo.rejected ? 'Restore' : 'Reject'}</button>${removeBtn}`;
       }
     }
 
@@ -1040,7 +1093,8 @@
           label = item.gpItem.file_name || 'Item';
         } else {
           const photo = state.shoot?.photos.find((p) => p.id === item.photoId);
-          thumbUrl = photo && item.version ? previewUrl(state.shoot.id, photo.id, item.version, 480) : '';
+          const qeParam = cmp.source === 'shoot' && cmp.showQuickEdits && photo?.kind !== 'video' ? (photo?.quick_edit_hash || '') : '';
+          thumbUrl = photo && item.version ? previewUrl(state.shoot.id, photo.id, item.version, 480, qeParam) : '';
           label = cmp.source === 'versions' ? (photo?.files.find((f) => f.name === item.version)?.name || item.version) : (photo?.stem || '');
         }
         const badge = cmp.slots[0] === idx ? '<span class="compare-thumb-badge">L</span>' : cmp.slots[1] === idx ? '<span class="compare-thumb-badge">R</span>' : '';
@@ -1053,7 +1107,7 @@
 
     const keys = [];
     keys.push(layout === 'pair' ? '← → step pane · 1/2 switch pane' : '← → focus');
-    if (cmp.source === 'shoot') keys.push('E to edit · X reject · U restore');
+    if (cmp.source === 'shoot') keys.push('Q quick edit · E to edit · X reject · U restore');
     else if (cmp.source === 'versions') keys.push('F toggle Final');
     keys.push('Z zoom · +/− step · 0 fit · S sync · double-click to zoom');
     el('compare-keys').textContent = `Keys: ${keys.join(' · ')}`;
@@ -1082,6 +1136,11 @@
   document.querySelectorAll('[data-compare-zoom]').forEach((button) => button.addEventListener('click', () => {
     setCompareZoom(Number(button.dataset.compareZoom));
   }));
+
+  el('compare-qe-toggle').addEventListener('click', () => {
+    state.compare.showQuickEdits = !state.compare.showQuickEdits;
+    renderCompare();
+  });
 
   el('compare-sync').addEventListener('click', () => {
     const cmp = state.compare;
@@ -1154,6 +1213,15 @@
       gpChosen.delete(item.gpItem.media_key);
       updateGPSelection();
       removeCompareItem(idx);
+      return;
+    }
+
+    const qeBtn = event.target.closest('[data-compare-quick-edit]');
+    if (qeBtn) {
+      const idx = Number(qeBtn.dataset.compareQuickEdit);
+      const entry = state.compare.items[idx];
+      if (!entry) return;
+      openQuickEdit(entry.photoId, entry.version);
       return;
     }
 
@@ -1353,6 +1421,7 @@
   document.addEventListener('keydown', (event) => {
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.target.closest('input, select, textarea')) return;
+    if (el('quick-edit-dialog').open) return;
 
     if (!el('compare-dialog').open) {
       if (event.repeat || document.querySelector('dialog[open]')) return;
@@ -1416,9 +1485,683 @@
       const photo = state.shoot?.photos.find((p) => p.id === cmp.items[focused]?.photoId);
       if (!photo) return;
       if ((key === 'x' && !photo.rejected) || (key === 'u' && photo.rejected)) pane.querySelector('[data-compare-reject]')?.click();
+      else if (key === 'q') pane.querySelector('[data-compare-quick-edit]')?.click();
       else if (key === 'e') pane.querySelector('[data-compare-to-edit]')?.click();
     } else if (cmp.source === 'versions' && key === 'f') {
       pane.querySelector('[data-compare-final]')?.click();
+    }
+  });
+
+  // -- Quick Edit -----------------------------------------------------------------------------
+
+  const QE_ASPECT_MAP = {'1:1': 1, '4:3': 4 / 3, '3:2': 3 / 2, '16:9': 16 / 9};
+  let qeRenderRaf = 0;
+  let qeCropDrag = null;
+  let qeHoldOriginal = false;
+
+  const qeEditablePhotos = () => (state.shoot ? visiblePhotos().filter((p) => p.kind !== 'video') : []);
+
+  function qeCurrentPhoto() {
+    return state.shoot?.photos.find((p) => p.id === state.quickEdit.photoId) || null;
+  }
+
+  function qeOrientedDimensions() {
+    const img = state.quickEdit.img;
+    if (!img || !img.naturalWidth || !img.naturalHeight) return {width: 0, height: 0};
+    return KiraQuickEdit.orientedSize(img.naturalWidth, img.naturalHeight, state.quickEdit.draft?.rotate90 || 0);
+  }
+
+  function qeTargetAspect() {
+    const qe = state.quickEdit;
+    if (qe.aspectMode === 'free') return null;
+    const {width, height} = qeOrientedDimensions();
+    if (!width || !height) return null;
+    if (qe.aspectMode === 'original') {
+      const base = width / height;
+      return qe.aspectFlipped ? 1 / base : base;
+    }
+    const base = QE_ASPECT_MAP[qe.aspectMode];
+    if (!base) return null;
+    if (base === 1) return 1;
+    // Match the photo's natural orientation by default, inverted when flipped.
+    const natural = width >= height ? base : 1 / base;
+    return qe.aspectFlipped ? 1 / natural : natural;
+  }
+
+  function qeFormatSigned(value, unit = '') {
+    const n = Number(value) || 0;
+    if (Math.abs(n) < 0.05) return `0${unit}`;
+    const text = Number.isInteger(n) ? String(n) : n.toFixed(1);
+    return `${n > 0 ? '+' : ''}${text}${unit}`;
+  }
+
+  function qeFormatBrightness(value) {
+    const n = Number(value) || 0;
+    if (Math.abs(n) < 0.05) return '0';
+    const ev = (n / 50).toFixed(2).replace(/\.?0+$/, '');
+    return `${n > 0 ? '+' : ''}${Math.round(n)} (${n > 0 ? '+' : ''}${ev} EV)`;
+  }
+
+  function updateQuickEditControls() {
+    const qe = state.quickEdit;
+    const photo = qeCurrentPhoto();
+    const draft = qe.draft || KiraQuickEdit.defaultQuickEdit();
+    const photos = qeEditablePhotos();
+    const idx = photos.findIndex((p) => p.id === qe.photoId);
+
+    el('qe-prev').disabled = idx <= 0;
+    el('qe-next').disabled = idx < 0 || idx >= photos.length - 1;
+    el('qe-title').textContent = photo ? photo.stem : 'Quick edit';
+    const toEdit = photo ? isToEdit(photo) : false;
+    el('qe-to-edit-badge').classList.toggle('hidden', !toEdit);
+    el('qe-to-edit').disabled = !photo || photo.rejected;
+    el('qe-to-edit').classList.toggle('active', toEdit);
+    el('qe-to-edit').setAttribute('aria-pressed', String(toEdit));
+    el('qe-reject').disabled = !photo;
+    el('qe-reject').textContent = photo?.rejected ? 'Restore' : 'Reject';
+
+    const showingOriginal = qe.showOriginal || qeHoldOriginal;
+    el('qe-original').classList.toggle('active', showingOriginal);
+    el('qe-original').setAttribute('aria-pressed', String(showingOriginal));
+    el('qe-preview-crop').classList.toggle('active', qe.previewCrop);
+    el('qe-preview-crop').setAttribute('aria-pressed', String(qe.previewCrop));
+
+    el('qe-brightness').value = String(draft.brightness);
+    el('qe-brightness-val').textContent = qeFormatBrightness(draft.brightness);
+    el('qe-contrast').value = String(draft.contrast);
+    el('qe-contrast-val').textContent = qeFormatSigned(draft.contrast);
+    el('qe-angle').value = String(draft.angle);
+    el('qe-angle-val').textContent = qeFormatSigned(draft.angle, '°');
+    el('qe-shear-x').value = String(draft.shear_x);
+    el('qe-shear-x-val').textContent = qeFormatSigned(draft.shear_x, '°');
+    el('qe-shear-y').value = String(draft.shear_y);
+    el('qe-shear-y-val').textContent = qeFormatSigned(draft.shear_y, '°');
+
+    const hasAffine = Math.abs(draft.angle) >= KiraQuickEdit.EPSILON
+      || Math.abs(draft.shear_x) >= KiraQuickEdit.EPSILON
+      || Math.abs(draft.shear_y) >= KiraQuickEdit.EPSILON;
+    el('qe-trim-corners').disabled = !hasAffine;
+
+    const cropPctW = Math.round(draft.crop.w * 100);
+    const cropPctH = Math.round(draft.crop.h * 100);
+    el('qe-crop-val').textContent = (cropPctW === 100 && cropPctH === 100) ? '100%' : `${cropPctW}% × ${cropPctH}%`;
+    document.querySelectorAll('[data-qe-aspect]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.qeAspect === qe.aspectMode);
+    });
+    el('qe-aspect-flip').disabled = qe.aspectMode === 'free' || qe.aspectMode === '1:1';
+    el('qe-crop-reset').disabled = KiraQuickEdit.isIdentityCrop(draft.crop) && qe.aspectMode === 'free';
+
+    const isIdentity = KiraQuickEdit.isIdentityQuickEdit(draft);
+    el('qe-reset-all').disabled = isIdentity;
+    el('qe-save-edit').disabled = isIdentity || !state.library?.online;
+  }
+
+  function updateQuickEditCropBox() {
+    const qe = state.quickEdit;
+    const overlay = el('qe-crop-overlay');
+    const canvas = el('qe-canvas');
+    const draft = qe.draft;
+    const showingOriginal = qe.showOriginal || qeHoldOriginal;
+    if (!qe.img || !draft || showingOriginal || qe.previewCrop) {
+      overlay.classList.add('hidden');
+      return;
+    }
+    overlay.style.left = `${canvas.offsetLeft}px`;
+    overlay.style.top = `${canvas.offsetTop}px`;
+    overlay.style.width = `${canvas.offsetWidth}px`;
+    overlay.style.height = `${canvas.offsetHeight}px`;
+    overlay.classList.remove('hidden');
+    const box = overlay.querySelector('.qe-crop-box');
+    box.style.left = `${(draft.crop.x * 100).toFixed(4)}%`;
+    box.style.top = `${(draft.crop.y * 100).toFixed(4)}%`;
+    box.style.width = `${(draft.crop.w * 100).toFixed(4)}%`;
+    box.style.height = `${(draft.crop.h * 100).toFixed(4)}%`;
+  }
+
+  function applyQuickEditTone() {
+    const qe = state.quickEdit;
+    const canvas = el('qe-canvas');
+    const showingOriginal = qe.showOriginal || qeHoldOriginal;
+    canvas.style.filter = showingOriginal ? '' : KiraQuickEdit.cssToneFilter(qe.draft);
+  }
+
+  function renderQuickEditCanvas() {
+    qeRenderRaf = 0;
+    const qe = state.quickEdit;
+    const stage = el('qe-stage');
+    const canvas = el('qe-canvas');
+    const note = el('qe-stage-note');
+    const img = qe.img;
+    if (!img || !img.naturalWidth || !img.naturalHeight || !qe.draft) {
+      el('qe-crop-overlay').classList.add('hidden');
+      return;
+    }
+
+    const stageRect = stage.getBoundingClientRect();
+    const pad = 40;
+    const availW = Math.max(80, stageRect.width - pad);
+    const availH = Math.max(80, stageRect.height - pad);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    const w0 = img.naturalWidth;
+    const h0 = img.naturalHeight;
+    const draft = qe.draft;
+    const showingOriginal = qe.showOriginal || qeHoldOriginal;
+    const {width: ow, height: oh} = KiraQuickEdit.orientedSize(w0, h0, draft.rotate90);
+
+    let targetAspect;
+    if (showingOriginal) targetAspect = w0 / h0;
+    else if (qe.previewCrop) targetAspect = (draft.crop.w * ow) / (draft.crop.h * oh);
+    else targetAspect = ow / oh;
+
+    let dispW;
+    let dispH;
+    if (availW / availH > targetAspect) {
+      dispH = availH;
+      dispW = dispH * targetAspect;
+    } else {
+      dispW = availW;
+      dispH = dispW / targetAspect;
+    }
+    dispW = Math.max(1, Math.round(dispW));
+    dispH = Math.max(1, Math.round(dispH));
+
+    const pixelW = Math.max(1, Math.round(dispW * dpr));
+    const pixelH = Math.max(1, Math.round(dispH * dpr));
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW;
+      canvas.height = pixelH;
+    }
+    canvas.style.width = `${dispW}px`;
+    canvas.style.height = `${dispH}px`;
+
+    const ctx = canvas.getContext('2d');
+    ctx.save();
+    ctx.fillStyle = '#101512';
+    ctx.fillRect(0, 0, pixelW, pixelH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    if (showingOriginal) {
+      ctx.drawImage(img, 0, 0, pixelW, pixelH);
+      note.textContent = 'Original';
+      note.classList.remove('hidden');
+    } else {
+      const totalRad = ((draft.rotate90 + draft.angle) * Math.PI) / 180;
+      const sx = Math.tan((draft.shear_x * Math.PI) / 180);
+      const sy = Math.tan((draft.shear_y * Math.PI) / 180);
+      if (qe.previewCrop) {
+        const scaleX = pixelW / (draft.crop.w * ow);
+        const scaleY = pixelH / (draft.crop.h * oh);
+        ctx.translate((0.5 - draft.crop.x) * ow * scaleX, (0.5 - draft.crop.y) * oh * scaleY);
+        ctx.scale(scaleX, scaleY);
+        ctx.transform(1, sy, sx, 1, 0, 0);
+        ctx.rotate(totalRad);
+        ctx.drawImage(img, -w0 / 2, -h0 / 2, w0, h0);
+        note.textContent = 'Cropped preview';
+        note.classList.remove('hidden');
+      } else {
+        const scale = pixelW / ow;
+        ctx.translate(pixelW / 2, pixelH / 2);
+        ctx.scale(scale, scale);
+        ctx.transform(1, sy, sx, 1, 0, 0);
+        ctx.rotate(totalRad);
+        ctx.drawImage(img, -w0 / 2, -h0 / 2, w0, h0);
+        note.classList.add('hidden');
+      }
+    }
+    ctx.restore();
+
+    applyQuickEditTone();
+    updateQuickEditCropBox();
+  }
+
+  function scheduleQuickEditRender() {
+    if (!qeRenderRaf) qeRenderRaf = requestAnimationFrame(renderQuickEditCanvas);
+  }
+
+  function syncPhotoInState(updated) {
+    if (!state.shoot || !updated) return;
+    const target = state.shoot.photos.find((p) => p.id === updated.id);
+    if (target) Object.assign(target, updated);
+    if (state.photo?.id === updated.id) Object.assign(state.photo, updated);
+  }
+
+  async function persistQuickEditNow(shootId, photoId, draftSnapshot) {
+    const payload = KiraQuickEdit.isIdentityQuickEdit(draftSnapshot) ? null : draftSnapshot;
+    const qe = state.quickEdit;
+    if (qe.shootId === shootId && qe.photoId === photoId) {
+      el('qe-status').textContent = 'Saving…';
+    }
+    try {
+      const updated = await post(`/api/shoots/${shootId}/quick-edit`, {photo_id: photoId, quick_edit: payload});
+      syncPhotoInState(updated);
+      if (qe.shootId === shootId && qe.photoId === photoId) {
+        qe.saved = KiraQuickEdit.normalizeQuickEdit(updated.quick_edit);
+        el('qe-status').textContent = KiraQuickEdit.quickEditsEqual(qe.draft, qe.saved)
+          ? (updated.quick_edit ? 'Saved' : '')
+          : 'Unsaved';
+      }
+      return updated;
+    } catch (error) {
+      if (qe.shootId === shootId && qe.photoId === photoId) el('qe-status').textContent = 'Not saved';
+      toast(error.message, true);
+      return null;
+    }
+  }
+
+  function scheduleQuickEditSave() {
+    const qe = state.quickEdit;
+    clearTimeout(qe.saveTimer);
+    if (!qe.shootId || !qe.photoId || !qe.draft) return;
+    if (KiraQuickEdit.quickEditsEqual(qe.draft, qe.saved)) {
+      el('qe-status').textContent = qe.saved && !KiraQuickEdit.isIdentityQuickEdit(qe.saved) ? 'Saved' : '';
+      return;
+    }
+    el('qe-status').textContent = 'Unsaved';
+    const shootId = qe.shootId;
+    const photoId = qe.photoId;
+    qe.saveTimer = setTimeout(() => {
+      qe.saveTimer = null;
+      if (qe.shootId !== shootId || qe.photoId !== photoId) return;
+      const snap = KiraQuickEdit.normalizeQuickEdit(qe.draft);
+      qe.savePromise = persistQuickEditNow(shootId, photoId, snap);
+    }, 450);
+  }
+
+  async function flushQuickEditSave() {
+    const qe = state.quickEdit;
+    if (qe.saveTimer) {
+      clearTimeout(qe.saveTimer);
+      qe.saveTimer = null;
+    }
+    if (qe.shootId && qe.photoId && qe.draft && !KiraQuickEdit.quickEditsEqual(qe.draft, qe.saved)) {
+      const snap = KiraQuickEdit.normalizeQuickEdit(qe.draft);
+      qe.savePromise = persistQuickEditNow(qe.shootId, qe.photoId, snap);
+    }
+    if (qe.savePromise) {
+      try { await qe.savePromise; } finally { qe.savePromise = null; }
+    }
+  }
+
+  function loadQuickEditPhoto(photoId, version = null) {
+    const photo = state.shoot?.photos.find((p) => p.id === photoId);
+    if (!photo || photo.kind === 'video') return;
+    const chosen = version || defaultPhotoVersion(photo);
+    const file = photo.files.find((f) => f.name === chosen) || viewablePhotoFiles(photo)[0];
+    if (!file || file.missing || isVideoName(file.name)) return;
+
+    const qe = state.quickEdit;
+    qe.shootId = state.shoot.id;
+    qe.photoId = photo.id;
+    qe.version = file.name;
+    qe.draft = KiraQuickEdit.normalizeQuickEdit(photo.quick_edit);
+    qe.saved = KiraQuickEdit.normalizeQuickEdit(photo.quick_edit);
+    qe.showOriginal = false;
+    qe.previewCrop = false;
+    qe.aspectMode = 'free';
+    qe.aspectFlipped = false;
+    qe.img = null;
+    qeHoldOriginal = false;
+    const token = ++qe.loadToken;
+
+    el('qe-status').textContent = photo.quick_edit ? 'Saved' : '';
+    el('qe-crop-overlay').classList.add('hidden');
+    el('qe-stage-note').textContent = 'Loading…';
+    el('qe-stage-note').classList.remove('hidden');
+    updateQuickEditControls();
+
+    const img = new Image();
+    img.onload = () => {
+      if (qe.loadToken !== token) return;
+      qe.img = img;
+      renderQuickEditCanvas();
+      updateQuickEditControls();
+    };
+    img.onerror = () => {
+      if (qe.loadToken !== token) return;
+      el('qe-stage-note').textContent = 'No preview available for this file.';
+      el('qe-stage-note').classList.remove('hidden');
+    };
+    // Always load the untouched 1600px base preview so all edits happen live in canvas.
+    img.src = previewUrl(state.shoot.id, photo.id, file.name, 1600);
+  }
+
+  function openQuickEdit(photoId, version = null) {
+    loadQuickEditPhoto(photoId, version);
+    if (!el('quick-edit-dialog').open) el('quick-edit-dialog').showModal();
+    requestAnimationFrame(renderQuickEditCanvas);
+  }
+
+  async function stepQuickEdit(delta) {
+    await flushQuickEditSave();
+    const photos = qeEditablePhotos();
+    const idx = photos.findIndex((p) => p.id === state.quickEdit.photoId);
+    const next = photos[idx + delta];
+    if (!next) return;
+    if (el('photo-dialog').open) showPhoto(next.id);
+    loadQuickEditPhoto(next.id);
+  }
+
+  el('qe-prev').addEventListener('click', () => stepQuickEdit(-1));
+  el('qe-next').addEventListener('click', () => stepQuickEdit(1));
+
+  el('qe-done').addEventListener('click', async () => {
+    await flushQuickEditSave();
+    el('quick-edit-dialog').close();
+  });
+
+  el('quick-edit-dialog').addEventListener('close', async () => {
+    qeCropDrag = null;
+    qeHoldOriginal = false;
+    el('qe-stage').classList.remove('aligning');
+    await flushQuickEditSave();
+    if (state.shoot) renderShoot();
+    if (el('photo-dialog').open && state.photo) renderPhoto();
+    if (el('compare-dialog').open) renderCompare();
+  });
+
+  // Tone sliders: GPU-accelerated filter update without canvas redraw.
+  ['brightness', 'contrast'].forEach((field) => {
+    const input = el(`qe-${field}`);
+    input.addEventListener('input', () => {
+      if (!state.quickEdit.draft) return;
+      state.quickEdit.draft[field] = Number(input.value);
+      applyQuickEditTone();
+      updateQuickEditControls();
+      scheduleQuickEditSave();
+    });
+    input.addEventListener('dblclick', () => {
+      if (!state.quickEdit.draft) return;
+      state.quickEdit.draft[field] = 0;
+      applyQuickEditTone();
+      updateQuickEditControls();
+      scheduleQuickEditSave();
+    });
+  });
+
+  // Geometry sliders: live canvas redraw + alignment grid while dragging.
+  [['angle', 'qe-angle'], ['shear_x', 'qe-shear-x'], ['shear_y', 'qe-shear-y']].forEach(([field, id]) => {
+    const input = el(id);
+    input.addEventListener('input', () => {
+      if (!state.quickEdit.draft) return;
+      el('qe-stage').classList.add('aligning');
+      state.quickEdit.draft[field] = Number(input.value);
+      scheduleQuickEditRender();
+      updateQuickEditControls();
+      scheduleQuickEditSave();
+    });
+    const finishAlign = () => el('qe-stage').classList.remove('aligning');
+    input.addEventListener('change', finishAlign);
+    input.addEventListener('pointerup', finishAlign);
+    input.addEventListener('blur', finishAlign);
+    input.addEventListener('dblclick', () => {
+      if (!state.quickEdit.draft) return;
+      state.quickEdit.draft[field] = 0;
+      scheduleQuickEditRender();
+      updateQuickEditControls();
+      scheduleQuickEditSave();
+    });
+  });
+
+  // Double-click any slider label to reset that control to 0.
+  el('quick-edit-dialog').addEventListener('dblclick', (event) => {
+    const label = event.target.closest('[data-qe-reset]');
+    if (!label || !state.quickEdit.draft) return;
+    const field = label.dataset.qeReset;
+    state.quickEdit.draft[field] = 0;
+    if (field === 'brightness' || field === 'contrast') applyQuickEditTone();
+    else scheduleQuickEditRender();
+    updateQuickEditControls();
+    scheduleQuickEditSave();
+  });
+
+  // 90° rotation buttons (rotates existing crop along with the image).
+  function rotateQuickEdit90(direction) {
+    const draft = state.quickEdit.draft;
+    if (!draft) return;
+    draft.rotate90 = (draft.rotate90 + (direction > 0 ? 90 : 270)) % 360;
+    draft.crop = KiraQuickEdit.rotateCrop90(draft.crop, direction);
+    renderQuickEditCanvas();
+    updateQuickEditControls();
+    scheduleQuickEditSave();
+  }
+  el('qe-rot-ccw').addEventListener('click', () => rotateQuickEdit90(-1));
+  el('qe-rot-cw').addEventListener('click', () => rotateQuickEdit90(1));
+
+  // Trim corners: largest inscribed rectangle inside rotated/sheared image.
+  el('qe-trim-corners').addEventListener('click', () => {
+    const draft = state.quickEdit.draft;
+    const {width, height} = qeOrientedDimensions();
+    if (!draft || !width || !height) return;
+    const target = qeTargetAspect() || ((draft.crop.w * width) / (draft.crop.h * height));
+    draft.crop = KiraQuickEdit.inscribedCrop(width, height, draft.angle, draft.shear_x, draft.shear_y, target);
+    renderQuickEditCanvas();
+    updateQuickEditControls();
+    scheduleQuickEditSave();
+  });
+
+  // Aspect ratio presets and flip.
+  document.querySelectorAll('[data-qe-aspect]').forEach((btn) => btn.addEventListener('click', () => {
+    const qe = state.quickEdit;
+    if (!qe.draft) return;
+    qe.aspectMode = btn.dataset.qeAspect;
+    qe.aspectFlipped = false;
+    const {width, height} = qeOrientedDimensions();
+    const target = qeTargetAspect();
+    if (target && width && height) {
+      qe.draft.crop = KiraQuickEdit.applyAspectToCrop(qe.draft.crop, target, width / height);
+    }
+    if (qe.previewCrop) renderQuickEditCanvas();
+    else updateQuickEditCropBox();
+    updateQuickEditControls();
+    scheduleQuickEditSave();
+  }));
+
+  el('qe-aspect-flip').addEventListener('click', () => {
+    const qe = state.quickEdit;
+    if (!qe.draft || qe.aspectMode === 'free' || qe.aspectMode === '1:1') return;
+    qe.aspectFlipped = !qe.aspectFlipped;
+    const {width, height} = qeOrientedDimensions();
+    const target = qeTargetAspect();
+    if (target && width && height) {
+      qe.draft.crop = KiraQuickEdit.applyAspectToCrop(qe.draft.crop, target, width / height);
+    }
+    if (qe.previewCrop) renderQuickEditCanvas();
+    else updateQuickEditCropBox();
+    updateQuickEditControls();
+    scheduleQuickEditSave();
+  });
+
+  el('qe-crop-reset').addEventListener('click', () => {
+    const qe = state.quickEdit;
+    if (!qe.draft) return;
+    qe.aspectMode = 'free';
+    qe.aspectFlipped = false;
+    qe.draft.crop = KiraQuickEdit.defaultCrop();
+    if (qe.previewCrop) renderQuickEditCanvas();
+    else updateQuickEditCropBox();
+    updateQuickEditControls();
+    scheduleQuickEditSave();
+  });
+
+  el('qe-original').addEventListener('click', () => {
+    state.quickEdit.showOriginal = !state.quickEdit.showOriginal;
+    renderQuickEditCanvas();
+    updateQuickEditControls();
+  });
+
+  el('qe-preview-crop').addEventListener('click', () => {
+    state.quickEdit.previewCrop = !state.quickEdit.previewCrop;
+    renderQuickEditCanvas();
+    updateQuickEditControls();
+  });
+
+  el('qe-reset-all').addEventListener('click', () => {
+    const qe = state.quickEdit;
+    if (!qe.draft) return;
+    qe.draft = KiraQuickEdit.defaultQuickEdit();
+    qe.aspectMode = 'free';
+    qe.aspectFlipped = false;
+    qe.showOriginal = false;
+    renderQuickEditCanvas();
+    updateQuickEditControls();
+    scheduleQuickEditSave();
+  });
+
+  // Triage actions directly inside Quick Edit: To edit & Reject/Restore.
+  el('qe-to-edit').addEventListener('click', () => guarded(el('qe-to-edit'), async () => {
+    const photo = qeCurrentPhoto();
+    if (!photo || photo.rejected) return;
+    await flushQuickEditSave();
+    const mark = !isToEdit(photo);
+    const leavesFilter = state.filter === 'to-edit' && !mark;
+    const photos = qeEditablePhotos();
+    const index = photos.findIndex((p) => p.id === photo.id);
+    const next = photos[index + 1] || photos[index - 1];
+    await setToEdit([photo.id], mark, () => {
+      if (el('quick-edit-dialog').open) updateQuickEditControls();
+    });
+    await openShoot(state.shoot.id, true);
+    if (!el('quick-edit-dialog').open) return;
+    if (leavesFilter) {
+      if (next) loadQuickEditPhoto(next.id);
+      else el('quick-edit-dialog').close();
+    } else {
+      updateQuickEditControls();
+    }
+  }));
+
+  el('qe-reject').addEventListener('click', () => guarded(el('qe-reject'), async () => {
+    const photo = qeCurrentPhoto();
+    if (!photo) return;
+    await flushQuickEditSave();
+    const photos = qeEditablePhotos();
+    const index = photos.findIndex((p) => p.id === photo.id);
+    const next = photos[index + 1] || photos[index - 1];
+    await setRejected([photo.id], !photo.rejected, () => {
+      if (el('quick-edit-dialog').open) updateQuickEditControls();
+    });
+    await openShoot(state.shoot.id, true);
+    if (!el('quick-edit-dialog').open) return;
+    if (next) loadQuickEditPhoto(next.id);
+    else el('quick-edit-dialog').close();
+  }));
+
+  // Optional: bake adjustments into a real read-only _editN.jpg file in the shoot.
+  el('qe-save-edit').addEventListener('click', () => guarded(el('qe-save-edit'), async () => {
+    const qe = state.quickEdit;
+    const photo = qeCurrentPhoto();
+    if (!photo || !qe.draft || KiraQuickEdit.isIdentityQuickEdit(qe.draft)) return;
+    if (qe.saveTimer) { clearTimeout(qe.saveTimer); qe.saveTimer = null; }
+    const result = await post(`/api/shoots/${qe.shootId}/quick-edit/save`, {
+      photo_id: photo.id,
+      quick_edit: qe.draft,
+      source: qe.version,
+    });
+    qe.draft = KiraQuickEdit.defaultQuickEdit();
+    qe.saved = KiraQuickEdit.defaultQuickEdit();
+    await openShoot(qe.shootId, true);
+    const refreshed = state.shoot?.photos.find((p) => p.id === photo.id);
+    if (refreshed && state.photo?.id === photo.id) {
+      state.photo = refreshed;
+      if (result.file) state.version = result.file;
+    }
+    toast(result.file ? `Saved as ${result.file}` : 'Saved edit');
+    el('quick-edit-dialog').close();
+  }));
+
+  // Interactive pointer drag on the crop box and 8 handles.
+  el('qe-crop-overlay').addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const target = event.target.closest('[data-qe-handle]');
+    if (!target || !state.quickEdit.draft) return;
+    const rect = el('qe-crop-overlay').getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    event.preventDefault();
+    target.setPointerCapture(event.pointerId);
+    qeCropDrag = {
+      pointerId: event.pointerId,
+      target,
+      handle: target.dataset.qeHandle,
+      startX: event.clientX,
+      startY: event.clientY,
+      startCrop: {...state.quickEdit.draft.crop},
+      rect,
+    };
+  });
+
+  el('qe-crop-overlay').addEventListener('pointermove', (event) => {
+    if (!qeCropDrag || event.pointerId !== qeCropDrag.pointerId || !state.quickEdit.draft) return;
+    const dx = (event.clientX - qeCropDrag.startX) / qeCropDrag.rect.width;
+    const dy = (event.clientY - qeCropDrag.startY) / qeCropDrag.rect.height;
+    const {width, height} = qeOrientedDimensions();
+    const imgAspect = width && height ? width / height : 1;
+    state.quickEdit.draft.crop = KiraQuickEdit.resizeCrop(
+      qeCropDrag.startCrop,
+      qeCropDrag.handle,
+      dx,
+      dy,
+      qeTargetAspect(),
+      imgAspect,
+    );
+    updateQuickEditCropBox();
+    updateQuickEditControls();
+    scheduleQuickEditSave();
+  });
+
+  const endQuickEditDrag = (event) => {
+    if (!qeCropDrag || (event && event.pointerId !== qeCropDrag.pointerId)) return;
+    if (event && qeCropDrag.target.hasPointerCapture?.(event.pointerId)) {
+      qeCropDrag.target.releasePointerCapture(event.pointerId);
+    }
+    qeCropDrag = null;
+  };
+  el('qe-crop-overlay').addEventListener('pointerup', endQuickEditDrag);
+  el('qe-crop-overlay').addEventListener('pointercancel', endQuickEditDrag);
+
+  window.addEventListener('resize', () => {
+    if (el('quick-edit-dialog').open) scheduleQuickEditRender();
+  });
+
+  // Keyboard shortcuts inside Quick Edit.
+  document.addEventListener('keydown', (event) => {
+    if (!el('quick-edit-dialog').open || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === '\\') {
+      if (!qeHoldOriginal) {
+        qeHoldOriginal = true;
+        renderQuickEditCanvas();
+        updateQuickEditControls();
+      }
+      return;
+    }
+    const inInput = Boolean(event.target.closest('input, select, textarea'));
+    const step = {ArrowLeft: -1, ArrowRight: 1}[event.key];
+    if (step) {
+      if (inInput) return;
+      event.preventDefault();
+      stepQuickEdit(step);
+      return;
+    }
+    if (event.repeat || inInput) return;
+    const key = event.key.toLowerCase();
+    if (key === 'p') { event.preventDefault(); el('qe-preview-crop').click(); }
+    else if (key === '[') { event.preventDefault(); rotateQuickEdit90(-1); }
+    else if (key === ']') { event.preventDefault(); rotateQuickEdit90(1); }
+    else if (key === 'e') { event.preventDefault(); el('qe-to-edit').click(); }
+    else if ((key === 'x' && !qeCurrentPhoto()?.rejected) || (key === 'u' && qeCurrentPhoto()?.rejected)) {
+      event.preventDefault();
+      el('qe-reject').click();
+    }
+  });
+
+  document.addEventListener('keyup', (event) => {
+    if (event.key === '\\' && qeHoldOriginal) {
+      qeHoldOriginal = false;
+      if (el('quick-edit-dialog').open) {
+        renderQuickEditCanvas();
+        updateQuickEditControls();
+      }
     }
   });
 
