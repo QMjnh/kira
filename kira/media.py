@@ -47,7 +47,7 @@ RAW_EXTENSIONS = {
     ".srw",
 }
 JPEG_EXTENSIONS = {".jpg", ".jpeg"}
-PREVIEW_EXTENSIONS = JPEG_EXTENSIONS | {".png", ".webp", ".avif"}
+PREVIEW_EXTENSIONS = JPEG_EXTENSIONS | {".gif", ".png", ".webp", ".avif"}
 PHOTO_EXTENSIONS = RAW_EXTENSIONS | PREVIEW_EXTENSIONS | {".tif", ".tiff", ".jxl", ".heic", ".heif"}
 VIDEO_EXTENSIONS = {
     ".3g2",

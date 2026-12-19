@@ -96,8 +96,19 @@ class TaskRunner:
         self.lock = threading.Lock()
         self.tasks: dict[str, Task] = {}
 
-    def start(self, kind: str, title: str, work: Callable[[Task], object], *, exclusive: bool = True) -> dict:
+    def start(
+        self,
+        kind: str,
+        title: str,
+        work: Callable[[Task], object],
+        *,
+        exclusive: bool = True,
+        conflicts: tuple[str, ...] = (),
+    ) -> dict:
         with self.lock:
+            for existing in self.tasks.values():
+                if existing.kind in conflicts and existing.state == "running":
+                    raise KiraError(HTTPStatus.CONFLICT, f"Already running: {existing.title}. Wait for it to finish.")
             if exclusive:
                 for task in self.tasks.values():
                     if task.kind == kind and task.state == "running":

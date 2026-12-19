@@ -34,8 +34,8 @@ Style is enforced with [Ruff](https://docs.astral.sh/ruff/) (configured in `pypr
 | `kira/statedb.py` | SQLite for rebuildable state: import receipts, review items, outbox, trash log, Drive and Photos replica records. |
 | `kira/ipad.py` | iPad outbox and receiving edits. |
 | `kira/drive.py` | Never-overwriting Drive mirror, move detection, restore. |
-| `kira/gphotos.py` | Google Photos: presence check, Final uploads, clean-up plan and apply, picker import (then album + Archive, matched by hash or filename and capture time). |
-| `kira/gpindex.py` | What Google Photos holds that the library doesn't: scans metadata only (no downloads), matches by Kira's own links, then exact bytes (hashing only same-size library files, with Google confirming hashes), then same name and capture time. |
+| `kira/gphotos.py` | Google Photos: presence check, Final uploads, clean-up plan and apply, picker sessions and streaming downloads. Optional album filing and Archive run after local filing, using web keys, exact hashes or a unique name and capture time match within two seconds. |
+| `kira/gpindex.py` | What Google Photos holds that the library doesn't: scans metadata only (no downloads), matches by Kira's own links, then exact bytes (hashing only same-size library files, with Google confirming hashes), then same name and capture time. The desktop grid imports standalone videos and photos in one bounded download pool with parallel hashing and metadata reads. Playback starts on demand through a desktop-only streaming endpoint. The older picker API remains for compatibility. Live Photo stills and motion clips use separate transfer slots. Both must match the combined size before filing. Ordered ingestion preserves version history. |
 | `kira/sources.py` | Browsing a card or folder outside the library: hashes, duplicates across the drive, shortcuts to duplicates, moving library copies to trash. |
 | `kira/google_auth.py` | One OAuth consent (Drive `drive.file`, Photos append-only, app-created read, picker), DPAPI-encrypted tokens. |
 | `kira/google_photos_web.py`, `kira/google_signin.py` | Unofficial web client (library listing, file details, hash lookup, Archive) and its browser sign-in. |
@@ -45,7 +45,7 @@ Style is enforced with [Ruff](https://docs.astral.sh/ruff/) (configured in `pypr
 
 ## How a file is classified
 
-Every route (card import, browser drop, iPad upload, Google picker, rescan) calls `Library.ingest_file`:
+Every route (card import, browser drop, iPad upload, Google Photos grid and picker, rescan) calls `Library.ingest_file` for incoming files:
 
 1. **Same bytes** (SHA-256) as a library file: recorded as a duplicate, no new copy.
 2. **Same capture** (time, camera model, sub-seconds when present): an editor's file becomes the next `_editN`; an unedited file with the same name is another original (RAW + JPEG), a higher-resolution original (the old one is demoted), or a recompressed copy in `_copies`.

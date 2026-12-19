@@ -39,20 +39,31 @@ Versions are never overwritten or renamed. One version per photo is the **Final*
 
 ## A shoot, end to end
 
-1. **Import.** Plug in the card, open **Import**, pick the card folder and name the shoot. Kira copies only new files and verifies every byte. Phone photos that synced to Google Photos can be added with **Pick from Google Photos**; once they're safely in Kira, they go into the shoot's album in Google Photos and are archived, so the picker doesn't offer them again (this step needs **Sign in to Photos web**).
+1. **Import.** Plug in the card, open **Import** and choose **Folder or card**, pick the card folder and name the shoot. Kira copies only new files and verifies every byte. For photos and videos already in Google Photos, choose **Google Photos** under **Import**.
 2. **Cull.** Select misses and click **Reject**.
 3. **Send to iPad.** Select keepers and click **Send to iPad**. The "Get from Kira" Shortcut pulls them into Lightroom (setup steps are on the iPad page).
 4. **Edit and send back.** In Lightroom: select the edits, then **Share → Share to… → Send to Kira**. Each edit lands next to its original as the next version. Edits that Photoshop or other desktop apps save into the shoot folder are picked up with **Rescan folder**; files dropped onto a shoot are sorted the same way.
-5. **Back up and share.** On **Cloud**, **Back up now** copies everything to Google Drive and **Upload Finals** puts each Final in a per-shoot Google Photos album.
+5. **Back up and share.** On **Cloud**, use **Back up to Drive** for file backups. **Upload Finals** separately publishes eligible Finals to Google Photos albums.
 6. **Wipe the card** once **Is it safe to wipe?** says every file is in the library and backed up.
+
+## Import from Google Photos
+
+On the desktop, open **Import**. The source defaults to **Google Photos**. Scan if the grid is empty. Open a month or **Every item**, then use **Not in library** for new shots or **Same shot, other file** for alternate versions. Tick the top-left boxes, Shift-click a range, or use **Select all** for every eligible photo and video in the filtered view, including those below **Show more**. Selections carry across months until you clear them or reload.
+
+Use **Videos only** to find clips or **Photos & videos** to select both together. Click a video thumbnail and press Play to stream it before importing. Playback depends on your browser’s codec support. You can still download videos that the browser cannot play. Google may convert Storage saver videos, so the final file size can differ from the estimate. Live Photos keep their still and motion clip together.
+
+Select **Review import** to check the combined list and choose a new or existing shoot. The download starts when you press **Download to Kira**. Kira downloads up to ten files at once. It skips identical files and may file edits with their originals. Failed or stopped downloads stay selected for retry while the page stays open.
+
+By default, importing leaves Google Photos unchanged. To file imported items in a private Google Photos album named after the shoot and hide them from the main timeline, check the album and Archive option. This needs a Photos web sign-in. Items waiting in Review, uncertain matches and shared or ambiguous album names are skipped.
 
 ## Google Drive and Google Photos
 
-- **Drive** gets exact copies of camera originals, edits, sidecars and project files. Kira never deletes or overwrites anything there: a changed file is added beside the old one, and a file deleted on the library drive stays on Drive and can be put back with **Restore missing files**.
-- **Phone photos** keep Google Photos as their cloud home. They skip Drive only after **Check phone photos** confirms Google Photos holds the exact file.
+- **Google Drive** backs up the files in your shoots, including RAW originals, videos, edits, sidecars and project files. Kira preserves previous versions and keeps backed-up files when you delete local copies. Use **Restore missing files** to recover tracked files from Drive.
+- **Google Photos** lets you import photos and videos into Kira and publish supported Finals to shoot albums. A Final is your pinned version or the latest edit. Kira skips RAW files, videos and phone originals when publishing.
+- **Check for exact copies** compares phone photos, edits and Google Photos imports with Google Photos. Drive backup skips a phone original or Live Photo clip only if Kira has verified an exact match. A similar or compressed copy does not qualify.
 - **Clean up** hides copies that duplicate a Final (other edits, phone originals you edited) by moving them to Google Photos' Archive. It runs only when you click **Hide**, shows the list first, and never deletes anything.
 
-Setup: create a Desktop-app OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the Drive, Photos Library and Photos Picker APIs enabled, and save its JSON as `google-oauth-client.json` beside `server.py`. Checking, clean-up and filing picked photos also need **Sign in to Photos web**, which uses Google Photos' unofficial web interface; if that ever breaks, uploads and backup keep working.
+Setup: create a Desktop-app OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the Drive, Photos Library and Photos Picker APIs enabled, and save its JSON as `google-oauth-client.json` beside `server.py`. Scanning, grid downloads, checking, clean-up and optional album filing also need **Sign in to Photos web**, which uses Google Photos' unofficial web interface; if that ever breaks, uploads and backup keep working.
 
 ## Start Kira
 

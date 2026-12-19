@@ -123,7 +123,8 @@ def stem_key(name: str) -> str:
 
 def _capture_seconds(value: str) -> float | None:
     try:
-        return time.mktime(time.strptime(value, "%Y:%m:%d %H:%M:%S"))
+        # Camera times are wall-clock values. The desktop's DST rules do not apply.
+        return (datetime.strptime(value, "%Y:%m:%d %H:%M:%S") - datetime(1970, 1, 1)).total_seconds()
     except (ValueError, OverflowError):
         return None
 
@@ -501,6 +502,7 @@ class Library:
         batch: dict | None = None,
         provenance: dict | None = None,
         digest: str | None = None,
+        prepared_metadata: dict | None = None,
     ) -> dict:
         """File one incoming file. Returns what it was and where it went.
 
@@ -541,10 +543,19 @@ class Library:
                         "file": known[2],
                         "detail": f"already in the library as {known[2]}",
                     }
-                metadata = read_metadata(staged) if kind in {"photo", "video"} else {"kind": kind}
+                metadata = (
+                    prepared_metadata
+                    if prepared_metadata is not None
+                    else (read_metadata(staged) if kind in {"photo", "video"} else {"kind": kind})
+                )
                 metadata["kind"] = kind
+                if not metadata.get("capture_time") and provenance and provenance.get("capture_time"):
+                    metadata["capture_time"] = provenance["capture_time"]
                 if kind in {"sidecar", "project"}:
                     decision = self._classify_component(name, source, shoot, batch)
+                elif kind == "video" and provenance and provenance.get("standalone_video"):
+                    # Google lists this video separately, even if a still shares its name and time.
+                    decision = {"action": "new", "role": "original"}
                 elif kind == "video":
                     decision = self._classify_video(name, source, metadata, shoot, batch)
                 else:
@@ -562,6 +573,28 @@ class Library:
             # A file handed over with ``consume`` stays put if filing it failed, so it can be retried.
             if not placed and discard:
                 staged.unlink(missing_ok=True)
+
+    def file_live_video(self, still: dict, path: Path, digest: str, metadata: dict) -> None:
+        """Keep a provider-paired clip with its exact still, even if the still needs review."""
+        with self.lock:
+            if digest in self.by_sha:
+                return
+            if still.get("review_id"):
+                review_id = still["review_id"]
+                target = self.review_path(review_id).with_suffix(".MOV")
+                self._move(path, target)
+                self.state.execute(
+                    "UPDATE review SET payload=json_set(payload, '$.live_sha256', ?) WHERE id=?", (digest, review_id)
+                )
+                return
+            owner, photo = self.photo(still["shoot_id"], still["photo_id"])
+            name = Path(still["name"]).with_suffix(".MOV").name
+            if any(record["role"] == "live" for record in photo["files"]):
+                # Never replace a different clip already attached to this photo.
+                decision = {"action": "new", "role": "original"}
+            else:
+                decision = self._attach((owner, photo), "live", "Google Live Photo video")
+            self._apply(decision, path, name, digest, path.stat().st_size, metadata, owner, "gphotos", False, False)
 
     def _record_provenance(self, digest: str, provenance: dict) -> None:
         if provenance.get("gphotos_media_key"):
@@ -1100,6 +1133,9 @@ class Library:
                 self.state.execute("UPDATE review SET status='lost' WHERE id=?", (review_id,))
                 raise KiraError(HTTPStatus.NOT_FOUND, "The waiting file is no longer on disk")
             name, digest = payload["name"], payload["sha256"]
+            video = path.with_suffix(".MOV") if payload.get("live_sha256") else None
+            if video and not video.is_file():
+                raise KiraError(HTTPStatus.NOT_FOUND, "The waiting Live Photo video is no longer on disk")
             metadata = read_metadata(path)
             if action in {"edit", "copy"}:
                 owner, photo = self.photo(str(shoot_id), str(photo_id))
@@ -1110,6 +1146,8 @@ class Library:
                 decision = {"action": "new", "role": "edit" if payload.get("edited") else "original"}
             elif action == "discard":
                 shoot = self.shoot(payload["shoot_id"]) if payload["shoot_id"] in self.shoots else None
+                if video:
+                    self._to_trash(shoot or {"id": "", "name": "review"}, video, payload["live_sha256"])
                 self._to_trash(shoot or {"id": "", "name": "review"}, path, digest)
                 self.state.execute("UPDATE review SET status='discarded' WHERE id=?", (review_id,))
                 return {"status": "discarded"}
@@ -1118,6 +1156,9 @@ class Library:
             result = self._apply(
                 decision, path, name, digest, path.stat().st_size, metadata, shoot, payload["source"], False, False
             )
+            if video:
+                self.file_live_video(result, video, payload["live_sha256"], read_metadata(video))
+                video.unlink(missing_ok=True)
             self.state.execute("UPDATE review SET status='resolved' WHERE id=?", (review_id,))
             self._save(self.shoot(result["shoot_id"]))
             return result

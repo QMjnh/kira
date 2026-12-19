@@ -8,8 +8,8 @@
 * **Clean up** hides (Archives) copies that duplicate a Final: non-Final edits
   and phone originals that were edited. It only runs on an explicit click,
   never deletes anything, and uses the unofficial web client.
-* **Pick from Google Photos** imports chosen phone photos into a shoot, then adds them to
-  the shoot's album and Archives them, so the picker stops offering photos already in Kira.
+* **Google Photos import** combines picker and grid selections in GooglePhotosIndex.
+  Only an explicit request adds filed items to an album and archives them.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import time
 from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
@@ -80,15 +79,21 @@ class PhotosSync:
     def _lookup(self, entries: list[tuple[Path, str]], task=None, label: str = "") -> dict[str, dict]:
         """sha256 -> Google media item, for those of ``entries`` that Google Photos holds."""
         hashes: dict[str, str] = {}
-        for index, (path, digest) in enumerate(entries, start=1):
-            if task and task.cancelled.is_set():
-                break
+        cancelled = task.cancelled if task else None
+        for index, ((path, digest), google_hash, error) in enumerate(
+            ordered_parallel(entries, lambda pair: self._google_hash(*pair), workers=4, cancelled=cancelled), start=1
+        ):
+            if cancelled and cancelled.is_set():
+                return {}
+            if error:
+                if isinstance(error, OSError):
+                    raise KiraError(HTTPStatus.CONFLICT, f"Could not check {path.name}: {error}") from error
+                raise error
+            hashes[google_hash] = digest
             if task:
-                task.progress(index - 1, len(entries), f"{label}{path.name}")
-            try:
-                hashes[self._google_hash(path, digest)] = digest
-            except OSError:
-                continue
+                task.progress(index, len(entries), f"{label}{path.name}")
+        if task and task.cancelled.is_set():
+            return {}
         found = self.web.lookup_hashes(list(hashes))
         return {hashes[value]: item for value, item in found.items()}
 
@@ -114,6 +119,8 @@ class PhotosSync:
         self.library._require_online()
         entries = self._checkable()
         found = self._lookup(entries, task, "Checking ")
+        if task and task.cancelled.is_set():
+            return {"cancelled": True}
         now = utc_now()
         rows = []
         for _, digest in entries:
@@ -289,6 +296,8 @@ class PhotosSync:
                                 }
                             )
         found = self._lookup([(item["path"], item["sha256"]) for item in candidates], task, "Looking up ")
+        if task and task.cancelled.is_set():
+            return {"cancelled": True}
         items = []
         for item in candidates:
             match = found.get(item["sha256"])
@@ -310,6 +319,8 @@ class PhotosSync:
             raise KiraError(HTTPStatus.BAD_REQUEST, "Nothing selected; review the clean-up list again")
         archived: list[str] = []
         for start in range(0, len(chosen), GooglePhotosWebService.MAX_MEDIA_ITEMS):
+            if task and task.cancelled.is_set():
+                break
             batch = chosen[start : start + GooglePhotosWebService.MAX_MEDIA_ITEMS]
             if task:
                 task.progress(start, len(chosen), f"Archiving {len(batch)} items")
@@ -333,116 +344,113 @@ class PhotosSync:
     def picker_start(self) -> dict:
         token = self.auth.access_token(PICKER_SCOPE)
         session = request_json(f"{PICKER_API}/sessions", method="POST", token=token, payload={})
-        return {"id": session["id"], "picker_uri": session["pickerUri"], "ready": False}
+        return {
+            "id": session["id"],
+            "picker_uri": session["pickerUri"],
+            "ready": False,
+            "polling": session.get("pollingConfig", {}),
+        }
 
     def picker_status(self, session_id: str) -> dict:
         token = self.auth.access_token(PICKER_SCOPE)
-        session = request_json(f"{PICKER_API}/sessions/{quote(session_id)}", token=token)
-        return {
+        session = request_json(f"{PICKER_API}/sessions/{quote(session_id, safe='')}", token=token)
+        ready = bool(session.get("mediaItemsSet"))
+        result = {
             "id": session_id,
             "picker_uri": session.get("pickerUri", ""),
-            "ready": bool(session.get("mediaItemsSet")),
+            "ready": ready,
+            "polling": session.get("pollingConfig", {}),
         }
+        if ready:
+            # Keep the authenticated media URLs server-side. Refresh them at import time.
+            result["items"] = [
+                {k: item[k] for k in ("picker_id", "file_name", "video", "time_ms")}
+                for item in self.picker_items(session_id)
+            ]
+        return result
 
-    def picker_import(self, session_id: str, shoot_id: str, task=None) -> dict:
-        self.library._require_online()
-        self.library.shoot(shoot_id)
+    def picker_items(self, session_id: str, ids: list[str] | None = None) -> list[dict]:
         token = self.auth.access_token(PICKER_SCOPE)
-        items, page = [], ""
+        items, page, seen = {}, "", set()
         while True:
             query = urlencode({"sessionId": session_id, "pageSize": 100, **({"pageToken": page} if page else {})})
             response = request_json(f"{PICKER_API}/mediaItems?{query}", token=token)
-            items += response.get("mediaItems", [])
+            for raw in response.get("mediaItems", []):
+                key = raw["id"]
+                items[key] = {
+                    "picker_id": key,
+                    "file_name": _picked_name(raw),
+                    "video": raw.get("type") == "VIDEO",
+                    "time_ms": _rfc3339_ms(raw.get("createTime")),
+                    "base_url": raw["mediaFile"].get("baseUrl", ""),
+                    "video_status": raw["mediaFile"]
+                    .get("mediaFileMetadata", {})
+                    .get("videoMetadata", {})
+                    .get("processingStatus"),
+                }
             page = response.get("nextPageToken", "")
             if not page:
                 break
-        report = {"total": len(items), "counts": {}, "failed": [], "shoot_id": shoot_id}
-        imported: list[dict] = []
+            if page in seen:
+                raise GoogleError("Google repeated a picker page. Please select again.")
+            seen.add(page)
+        if ids is None:
+            return list(items.values())
+        if any(key not in items for key in ids):
+            raise KiraError(HTTPStatus.CONFLICT, "The picker selection has changed. Please choose again.")
+        return [items[key] for key in dict.fromkeys(ids)]
 
-        def fetch(item: dict) -> tuple[Path, str]:
-            """Download one picked item and hash it; runs on a worker thread."""
-            media = item["mediaFile"]
-            suffix = "=dv" if item.get("type") == "VIDEO" else "=d"
-            staged = self.library.staging_path(_picked_name(item))
-            try:
-                _download(f"{media['baseUrl']}{suffix}", self.auth.access_token(PICKER_SCOPE), staged)
-                return staged, google_hash_of(staged)
-            except BaseException:
-                staged.unlink(missing_ok=True)
-                raise
-
-        cancelled = task.cancelled if task else None
-        downloads = ordered_parallel(
-            items, fetch, cancelled=cancelled, discard=lambda done: done[0].unlink(missing_ok=True)
-        )
-        for index, (item, fetched, error) in enumerate(downloads, start=1):
-            name = _picked_name(item)
-            if task:
-                task.progress(index - 1, len(items), name)
-            if error is not None:
-                report["failed"].append({"name": name, "error": getattr(error, "message", str(error))})
-                continue
-            staged, google_hash = fetched
-            try:
-                result = self.library.ingest_file(
-                    staged, shoot_id, source_kind="gphotos", original_name=name, consume=True
-                )
-                report["counts"][result["status"]] = report["counts"].get(result["status"], 0) + 1
-                if result["status"] != "ignored":
-                    imported.append({"name": name, "time_ms": _rfc3339_ms(item.get("createTime")), "hash": google_hash})
-            except (KiraError, OSError) as exc:
-                report["failed"].append({"name": name, "error": getattr(exc, "message", str(exc))})
-            finally:
-                staged.unlink(missing_ok=True)
-            if cancelled and cancelled.is_set():
-                downloads.close()
-                break
-        self.library.flush()
+    def finish_picker(self, session_id: str) -> None:
         try:
-            request_json(f"{PICKER_API}/sessions/{quote(session_id)}", method="DELETE", token=token)
+            request_json(
+                f"{PICKER_API}/sessions/{quote(session_id, safe='')}",
+                method="DELETE",
+                token=self.auth.access_token(PICKER_SCOPE),
+            )
         except GoogleError:
             pass
-        if imported:
-            if task:
-                task.progress(len(items), len(items), "Adding to the album and archiving in Google Photos")
-            report["google"] = self._file_away_picked(imported, self.library.shoot(shoot_id)["name"])
-        return report
 
-    def _file_away_picked(self, imported: list[dict], album_title: str) -> dict:
-        """Put imported photos in the shoot's album and Archive them, so the picker stops offering them.
+    def download_picked(self, item: dict, staged: Path, cancelled) -> tuple[str, str]:
+        if item["video"] and item.get("video_status") not in (None, "READY"):
+            raise GoogleError("Google has not finished processing this video. Retry later.")
+        if not item["base_url"]:
+            raise GoogleError("Google did not provide a download link. Retry this item.")
+        suffix = "=dv" if item["video"] else "=d"
+        return _download(item["base_url"] + suffix, self.auth.access_token(PICKER_SCOPE), staged, cancelled)
 
-        Picker IDs are not web media keys, so items are found by exact hash first, then by original
-        filename and capture time (picker downloads lose location data, which changes the hash).
-        Nothing is deleted; anything not found confidently is left alone and listed.
-        """
+    def organize_import(self, keys: list[str], picked: list[dict], album_title: str, cancelled) -> dict:
+        """Grid items already have web IDs. Resolve picker IDs only for opt-in album filing."""
         outcome = {"album": album_title, "archived": 0, "not_found": [], "error": None}
-        if not self.web.status().get("connected"):
-            outcome["error"] = "Sign in to Photos web (Cloud page) so imports are filed into albums and archived."
-            return outcome
         try:
-            by_hash = self.web.lookup_hashes([entry["hash"] for entry in imported])
-            matched, remaining = {}, []
-            for entry in imported:
-                hit = by_hash.get(entry["hash"])
-                if hit:
-                    matched[hit["media_key"]] = hit
-                elif entry["time_ms"] is not None:
-                    remaining.append(entry)
-                else:
-                    outcome["not_found"].append(entry["name"])
-            by_name = self.web.find_by_name_and_time(remaining)
-            for index, entry in enumerate(remaining):
-                if index in by_name:
-                    matched[by_name[index]["media_key"]] = by_name[index]
-                else:
-                    outcome["not_found"].append(entry["name"])
-            keys = list(matched)
+            if picked:
+                by_hash = self.web.lookup_hashes([entry["hash"] for entry in picked])
+                remaining = []
+                for entry in picked:
+                    hit = by_hash.get(entry["hash"])
+                    if hit:
+                        keys.append(hit["media_key"])
+                    elif entry["time_ms"] is not None:
+                        remaining.append(entry)
+                    else:
+                        outcome["not_found"].append(entry["name"])
+                if remaining and not cancelled.is_set():
+                    by_name = self.web.find_by_name_and_time(remaining)
+                    for index, entry in enumerate(remaining):
+                        if index in by_name:
+                            keys.append(by_name[index]["media_key"])
+                        else:
+                            outcome["not_found"].append(entry["name"])
+            keys = list(dict.fromkeys(keys))
             for start in range(0, len(keys), GooglePhotosWebService.MAX_MEDIA_ITEMS):
+                if cancelled.is_set():
+                    break
                 batch = keys[start : start + GooglePhotosWebService.MAX_MEDIA_ITEMS]
                 self.web.organize(batch, album_title, archive=True)
                 outcome["archived"] += len(batch)
+                self.state.executemany("UPDATE gp_items SET archived=1 WHERE media_key=?", [(key,) for key in batch])
+                self.state.executemany("UPDATE gphotos SET archived=1 WHERE media_key=?", [(key,) for key in batch])
         except GoogleError as exc:
-            outcome["error"] = getattr(exc, "message", str(exc))
+            outcome["error"] = str(exc)
         return outcome
 
     # -- Status -----------------------------------------------------------------------
@@ -466,7 +474,8 @@ class PhotosSync:
 
 
 def _picked_name(item: dict) -> str:
-    return item.get("mediaFile", {}).get("filename") or f"{item.get('id', 'photo')}.jpg"
+    fallback = "mp4" if item.get("type") == "VIDEO" else "jpg"
+    return item.get("mediaFile", {}).get("filename") or f"{item.get('id', 'photo')}.{fallback}"
 
 
 def _rfc3339_ms(value: object) -> int | None:
@@ -492,18 +501,31 @@ def _mime(path: Path) -> str:
     }.get(suffix, "application/octet-stream")
 
 
-def _download(url: str, token: str, destination: Path, attempts: int = 3) -> None:
+def _download(url: str, token: str, destination: Path, cancelled, attempts: int = 3) -> tuple[str, str]:
     for attempt in range(attempts):
         try:
             request = Request(url, headers={"Authorization": f"Bearer {token}"})
-            with urlopen(request, timeout=300) as response, destination.open("wb") as output:
+            sha256, sha1 = hashlib.sha256(), hashlib.sha1()
+            with urlopen(request, timeout=90) as response, destination.open("wb") as output:
+                mime = response.headers.get_content_type()
+                if not (mime.startswith(("image/", "video/")) or mime == "application/octet-stream"):
+                    raise GoogleError("Google did not return a media file.")
                 while chunk := response.read(CHUNK_COPY_SIZE):
+                    if cancelled.is_set():
+                        raise GoogleError("Download cancelled")
                     output.write(chunk)
-            return
+                    sha256.update(chunk)
+                    sha1.update(chunk)
+                length = response.headers.get("Content-Length")
+                if not output.tell() or (length and output.tell() != int(length)):
+                    raise GoogleError("Incomplete picker download. Retry this item.")
+            return sha256.hexdigest(), base64.b64encode(sha1.digest()).decode("ascii")
         except HTTPError as exc:
-            if exc.code < 500 or attempt == attempts - 1:
+            if (exc.code < 500 and exc.code != 429) or attempt == attempts - 1:
                 raise GoogleError(error_message(exc.read(), exc.code)) from exc
         except URLError as exc:
             if attempt == attempts - 1:
                 raise GoogleError(f"Could not download from Google Photos: {exc}") from exc
-        time.sleep(1 + attempt)
+        if cancelled.wait(1 + attempt):
+            raise GoogleError("Download cancelled")
+    raise GoogleError("Download failed")
