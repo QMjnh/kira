@@ -163,9 +163,10 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 dialog { border: 0; border-radius: 18px; padding: 0; box-shadow: var(--shadow); }
 dialog::backdrop { background: rgba(14, 24, 19, .55); }
 .photo-dialog { width: min(1280px, 96vw); height: min(860px, 92vh); }
-.dialog-body { display: grid; grid-template-columns: 1fr 340px; height: 100%; }
-.viewer { background: #101512; display: grid; place-items: center; min-height: 0; overflow: hidden; }
-.viewer img, .viewer video { max-width: 100%; max-height: 100%; object-fit: contain; }
+.dialog-body { display: grid; grid-template-columns: minmax(0, 1fr) 340px; grid-template-rows: minmax(0, 1fr); height: 100%; }
+/* The image fills the viewer and letterboxes inside it, so the whole photo always shows. */
+.viewer { background: #101512; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 0; overflow: hidden; }
+.viewer img, .viewer video { flex: 1 1 0; min-height: 0; width: 100%; object-fit: contain; }
 .viewer p { color: #c9d2cc; }
 .versions { padding: 20px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
 .version-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
@@ -220,6 +221,7 @@ details summary { cursor: pointer; }
 .bar span { display: block; height: 100%; background: var(--forest); transition: width .3s; }
 .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); background: var(--ink); color: white; padding: 10px 16px; border-radius: 10px; font-size: 14px; z-index: 40; max-width: min(640px, 92vw); box-shadow: var(--shadow); }
 .toast.error { background: var(--danger); }
+.toast-action { margin-left: 14px; background: none; border: 0; padding: 0; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
 
 @media (max-width: 760px) {
   main { width: calc(100% - 24px); }

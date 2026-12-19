@@ -45,6 +45,8 @@ Style is enforced with [Ruff](https://docs.astral.sh/ruff/) (configured in `pypr
 
 ## How a file is classified
 
+Card imports and Drives scans reuse full SHA-256 hashes when a file's path, byte size and modification time match. Reusing a scan still requires a matching hash in the current library to skip a file. Older receipts based on byte samples are ignored, including scans that may have inherited them. On a cache miss, a matching name and size trigger a full hash of the source against the manifest. New files are staged and verified in parallel, then filed in order so RAW/JPEG pairs and their sidecars stay together.
+
 Every route (card import, browser drop, iPad upload, Google Photos grid and picker, rescan) calls `Library.ingest_file` for incoming files:
 
 1. **Same bytes** (SHA-256) as a library file: recorded as a duplicate, no new copy.

@@ -21,6 +21,7 @@ and survives the loss of Kira's working data. Folders stay usable without Kira::
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -30,8 +31,11 @@ import stat
 import threading
 import time
 import uuid
+import zlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import partial
 from http import HTTPStatus
 from io import BytesIO
 from pathlib import Path
@@ -41,13 +45,12 @@ from PIL import Image, ImageOps
 from . import visual
 from .errors import KiraError
 from .media import (
-    CHUNK_COPY_SIZE,
     EDIT_SUFFIX,
     INVALID_FILENAME,
     MEDIA_EXTENSIONS,
     RAW_EXTENSIONS,
     VIDEO_EXTENSIONS,
-    atomic_json_write,
+    atomic_write_bytes,
     clean_folder_name,
     match_key,
     media_identity,
@@ -58,6 +61,7 @@ from .media import (
 )
 from .metadata import embedded_preview, file_kind, origin_of, read_metadata
 from .statedb import StateDB
+from .tasks import ordered_parallel
 
 try:  # Optional: PyAV pulls a frame out of videos for their thumbnails.
     import av
@@ -88,14 +92,20 @@ SKIPPED_SOURCE_DIRS = {
 }
 TEMPORARY_SUFFIXES = {".tmp", ".part", ".crdownload", ".download", ".kira-download"}
 SETTLE_SECONDS = 2.0
-SAVE_EVERY = 25
+SAVE_EVERY = 100
+HASH_WORKERS = 4
+# Copying new files: 4 workers overlap source reads, hashing, and verification around 1 sequential writer.
+STAGE_WORKERS = 4
+# A second thread helps a single large stream. Small photos already overlap across files.
+PIPELINE_MIN_BYTES = 32 * 1024 * 1024
+LARGE_STREAM_CHUNK = 8 * 1024 * 1024
 MAX_VISUAL_POOL = 4000
 LOOSE_NAME_MATCH = 20
 LIVE_PAIR_SECONDS = 5
 
 
 def format_group(name: str) -> str:
-    suffix = Path(name).suffix.casefold()
+    suffix = os.path.splitext(name)[1].casefold()
     if suffix in RAW_EXTENSIONS:
         return "raw"
     if suffix in VIDEO_EXTENSIONS:
@@ -145,9 +155,12 @@ class Library:
         self.cache_root.mkdir(parents=True, exist_ok=True)
         self.state = StateDB(self.data_root / "kira.sqlite3")
         self.lock = threading.RLock()
+        self._stage_write_lock = threading.Lock()
         self.thumbnail_slots = threading.Semaphore(2)
         self.root: Path | None = None
         self.shoots: dict[str, dict] = {}
+        self._summaries: dict[str, dict] = {}
+        self._last_view: tuple[str, bytes] | None = None
         self.by_sha: dict[str, tuple[str, str, str]] = {}
         self.by_time: dict[str, set[tuple[str, str]]] = {}
         self._signatures: dict[str, tuple[int, int] | None] = {}
@@ -162,6 +175,8 @@ class Library:
         with self.lock:
             self.root = Path(root)
             self.shoots.clear()
+            self._summaries.clear()
+            self._last_view = None
             self.by_sha.clear()
             self.by_time.clear()
             self.online = self.root.is_dir()
@@ -181,7 +196,10 @@ class Library:
                     seen.add(shoot["id"])
                     shoot["path"] = path.parent
                     self._adopt(shoot)
-                    self._write_cache(shoot)
+                    cache = self.cache_root / f"{shoot['id']}.json"
+                    data = self._manifest_bytes(shoot)
+                    if not cache.is_file() or cache.read_bytes() != data:
+                        atomic_write_bytes(cache, data)
                 for cached in self.cache_root.glob("*.json"):
                     if cached.stem not in seen:
                         cached.unlink(missing_ok=True)
@@ -222,21 +240,25 @@ class Library:
         if captured:
             self.by_time.setdefault(captured, set()).add((shoot["id"], photo["id"]))
 
-    def _manifest_payload(self, shoot: dict) -> dict:
+    def _manifest_bytes(self, shoot: dict) -> bytes:
+        """Both copies use the same portable, library-relative path and photo order."""
         payload = {key: value for key, value in shoot.items() if key not in {"path", "photos", "dirty"}}
         payload["schema"] = MANIFEST_SCHEMA
         payload["photos"] = sorted(shoot["photos"].values(), key=lambda photo: natural_key(photo["stem"]))
-        return payload
-
-    def _write_cache(self, shoot: dict) -> None:
-        payload = self._manifest_payload(shoot)
         payload["relative_path"] = shoot["path"].relative_to(self.root).as_posix()
-        atomic_json_write(self.cache_root / f"{shoot['id']}.json", payload)
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    def _invalidate_views(self, shoot_id: str) -> None:
+        self._summaries.pop(shoot_id, None)
+        if self._last_view and self._last_view[0] == shoot_id:
+            self._last_view = None
 
     def _save(self, shoot: dict) -> None:
+        self._invalidate_views(shoot["id"])
         shoot["updated_at"] = utc_now()
-        atomic_json_write(shoot["path"] / MANIFEST_NAME, self._manifest_payload(shoot))
-        self._write_cache(shoot)
+        data = self._manifest_bytes(shoot)
+        atomic_write_bytes(shoot["path"] / MANIFEST_NAME, data)
+        atomic_write_bytes(self.cache_root / f"{shoot['id']}.json", data)
         shoot["dirty"] = 0
 
     def _require_online(self) -> Path:
@@ -291,13 +313,15 @@ class Library:
     @staticmethod
     def effective_final(photo: dict) -> str | None:
         """The pinned Final, otherwise the newest edit; unedited photos have none."""
-        names = {record["name"] for record in photo["files"] if record["role"] in {"original", "edit"}}
-        if photo.get("final") in names:
-            return photo["final"]
-        edits = [record for record in photo["files"] if record["role"] == "edit" and not record.get("missing")]
-        if edits:
-            return max(edits, key=lambda record: record.get("edit", 0))["name"]
-        return None
+        pinned = photo.get("final")
+        latest = None
+        for record in photo["files"]:
+            if pinned and record["name"] == pinned and record["role"] in {"original", "edit"}:
+                return pinned
+            if record["role"] == "edit" and not record.get("missing"):
+                if latest is None or record.get("edit", 0) > latest.get("edit", 0):
+                    latest = record
+        return latest["name"] if latest else None
 
     def _stem_keys(self, photo: dict) -> set[str]:
         keys = {stem_key(photo["stem"] + ".x")}
@@ -320,7 +344,8 @@ class Library:
 
     # -- Shoots ---------------------------------------------------------------------
 
-    def create_shoot(self, name: str, year: str | None = None) -> dict:
+    def create_shoot(self, name: str, year: str | None = None, *, adopt: bool = False) -> dict:
+        """``adopt`` turns an existing folder without a manifest (copied in by hand) into the shoot."""
         root = self._require_online()
         clean = clean_folder_name(name)
         if clean.startswith(("_", ".")):
@@ -330,9 +355,9 @@ class Library:
             if not re.fullmatch(r"\d{4}", folder_year):
                 raise KiraError(HTTPStatus.BAD_REQUEST, "Year must have four digits")
             folder = root / folder_year / clean
-            if folder.exists():
+            if folder.exists() and not (adopt and folder.is_dir() and not (folder / MANIFEST_NAME).exists()):
                 raise KiraError(HTTPStatus.CONFLICT, f"A shoot named {clean} already exists in {folder_year}")
-            folder.mkdir(parents=True)
+            folder.mkdir(parents=True, exist_ok=True)
             shoot = {
                 "id": uuid.uuid4().hex[:12],
                 "name": clean,
@@ -360,6 +385,8 @@ class Library:
             clean = clean_folder_name(name)
             if clean.startswith(("_", ".")):
                 raise KiraError(HTTPStatus.BAD_REQUEST, "Shoot names cannot start with _ or .")
+            if shoot["name"] == clean and not shoot.get("dirty"):
+                return shoot
             target = shoot["path"].parent / clean
             if target != shoot["path"]:
                 if target.exists():
@@ -376,6 +403,12 @@ class Library:
     # -- Views ----------------------------------------------------------------------
 
     def shoot_summary(self, shoot: dict) -> dict:
+        with self.lock:
+            if shoot["id"] not in self._summaries:
+                self._summaries[shoot["id"]] = self._build_summary(shoot)
+            return self._summaries[shoot["id"]].copy()
+
+    def _build_summary(self, shoot: dict) -> dict:
         photos = list(shoot["photos"].values())
         kept = [photo for photo in photos if not photo.get("rejected")]
         times = sorted(photo["capture"]["time"] for photo in photos if photo["capture"].get("time"))
@@ -400,7 +433,7 @@ class Library:
     def _cover(self, photo: dict) -> str | None:
         """The file whose thumbnail represents the photo: Final, else a still original, RAW, then video."""
         final = self.effective_final(photo)
-        if final and Path(final).suffix.casefold() not in RAW_EXTENSIONS | VIDEO_EXTENSIONS:
+        if final and format_group(final) == "still":
             return final
         present = [record for record in photo["files"] if not record.get("missing")]
         for group in ("still", "raw"):
@@ -448,6 +481,15 @@ class Library:
             view["loose"] = [record["name"] for record in shoot.get("loose", [])]
             return view
 
+    def shoot_view_json(self, shoot_id: str) -> bytes:
+        """Keep at most one encoded response for clients reopening the same shoot."""
+        with self.lock:
+            if self._last_view and self._last_view[0] == shoot_id:
+                return self._last_view[1]
+            data = json.dumps(self.shoot_view(shoot_id), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self._last_view = (shoot_id, data)
+            return data
+
     def overview(self) -> dict:
         with self.lock:
             shoots = [self.shoot_summary(shoot) for shoot in self.shoots.values()]
@@ -468,22 +510,59 @@ class Library:
         return self._require_online() / STAGING_DIR / f"{uuid.uuid4().hex}{Path(name).suffix}"
 
     def _stage(self, source: Path, name: str) -> tuple[Path, str, int]:
-        """Copy a file onto the library drive, hashing the stream and verifying the copy."""
+        """Copy a file onto the library drive, hashing the stream and verifying the copy.
+
+        Destination writes are serialized so concurrent workers overlap source reads,
+        hashing, and verification without thrashing a mechanical external library drive.
+        """
         staged = self.staging_path(name)
         digest = hashlib.sha256()
         size = 0
         try:
-            with source.open("rb") as incoming, staged.open("xb") as outgoing:
-                while chunk := incoming.read(CHUNK_COPY_SIZE):
-                    digest.update(chunk)
-                    size += len(chunk)
-                    outgoing.write(chunk)
-                outgoing.flush()
-                os.fsync(outgoing.fileno())
-            value = digest.hexdigest()
-            if sha256_file(staged) != value:
+            with source.open("rb") as incoming:
+                large = os.fstat(incoming.fileno()).st_size >= PIPELINE_MIN_BYTES
+                if large:
+                    # Stream large files one at a time on the destination. Reading, hashing and writing
+                    # each keep one chunk in flight, so the slowest of card, CPU and drive sets the pace.
+                    checks: list[int] = []
+
+                    def absorb(chunk: bytes) -> None:
+                        digest.update(chunk)
+                        checks.append(zlib.crc32(chunk))
+
+                    with self._stage_write_lock, staged.open("xb") as outgoing:
+                        # Join both stages before flushing or closing either file.
+                        with ThreadPoolExecutor(2, thread_name_prefix="kira-write") as stages:
+                            pending = ()
+                            while chunk := incoming.read(LARGE_STREAM_CHUNK):
+                                for future in pending:
+                                    future.result()
+                                pending = (stages.submit(outgoing.write, chunk), stages.submit(absorb, chunk))
+                                size += len(chunk)
+                            for future in pending:
+                                future.result()
+                        outgoing.flush()
+                        os.fsync(outgoing.fileno())
+                    # A checksum per chunk verifies the copy without a second SHA-256 pass over the clip.
+                    with staged.open("rb") as check:
+                        copied = [zlib.crc32(chunk) for chunk in iter(partial(check.read, LARGE_STREAM_CHUNK), b"")]
+                    verified = copied == checks
+                else:
+                    # Read and hash smaller files (JPEG/RAW) in parallel, then write contiguously.
+                    data = incoming.read()
+                    digest.update(data)
+                    size = len(data)
+                    with self._stage_write_lock, staged.open("xb") as outgoing:
+                        outgoing.write(data)
+                        outgoing.flush()
+                        os.fsync(outgoing.fileno())
+                    # The source bytes are still in memory: comparing them catches the same faults as
+                    # hashing the copy again, at a fraction of the CPU on a slow laptop.
+                    with staged.open("rb") as check:
+                        verified = check.read() == data
+            if not verified:
                 raise KiraError(HTTPStatus.CONFLICT, f"The copy of {source.name} could not be verified")
-            return staged, value, size
+            return staged, digest.hexdigest(), size
         except BaseException:
             staged.unlink(missing_ok=True)
             raise
@@ -502,6 +581,7 @@ class Library:
         batch: dict | None = None,
         provenance: dict | None = None,
         digest: str | None = None,
+        prestaged: tuple[Path, str, int] | None = None,
         prepared_metadata: dict | None = None,
     ) -> dict:
         """File one incoming file. Returns what it was and where it went.
@@ -509,14 +589,20 @@ class Library:
         ``consume`` takes ownership of a file already staged on the library drive.
         ``in_place`` adopts an untracked file that already sits in the shoot folder.
         ``digest`` is the file's SHA-256 when the caller already hashed it.
+        ``prestaged`` is what ``_stage`` returned for ``source``, copied ahead of time; it is
+        discarded afterwards just like a copy made here.
         """
         self._require_online()
         name = safe_filename(original_name or source.name)
         kind = file_kind(name)
         if kind == "other":
+            if prestaged:
+                prestaged[0].unlink(missing_ok=True)
             return {"name": name, "status": "ignored", "detail": "not a photo, video, sidecar or project file"}
         if consume or in_place:
             staged, digest, size = source, digest or sha256_file(source), source.stat().st_size
+        elif prestaged:
+            staged, digest, size = prestaged
         else:
             staged, digest, size = self._stage(source, name)
         placed = False
@@ -727,15 +813,22 @@ class Library:
 
     def _pixel_identical(self, path: Path, shoot: dict, photo: dict) -> dict | None:
         """An original of the photo holding exactly the same decoded pixels, if any."""
+        if format_group(path.name) != "still":
+            return None
+        still_originals = [
+            record
+            for record in photo["files"]
+            if record["role"] == "original" and not record.get("missing") and format_group(record["name"]) == "still"
+        ]
+        if not still_originals:
+            return None
         try:
             incoming = media_identity(path)
         except OSError:
             return None
         if incoming[0] != "pixels":
             return None
-        for record in photo["files"]:
-            if record["role"] != "original" or record.get("missing") or format_group(record["name"]) != "still":
-                continue
+        for record in still_originals:
             try:
                 if media_identity(self.file_path(shoot, photo, record)) == incoming:
                     return record
@@ -777,7 +870,8 @@ class Library:
                 if self._pixel_identical(path, *pair):
                     return self._attach(pair, "copy", "same pixels, different metadata")
             smaller = [pair for pair in candidates if pixels and pixels < self._original_pixels(pair[1])]
-            closest = self._closest(signature(), smaller)
+            # Burst frames in the same second are never smaller; skip decoding a preview for nothing.
+            closest = self._closest(signature(), smaller) if smaller else None
             if closest:
                 role = "copy" if metadata.get("shared") or visual.same_pixels(closest[0]) else "edit"
                 return self._attach(closest[1:], role, "smaller rendition of the same capture")
@@ -966,7 +1060,6 @@ class Library:
             folder = folder / COPIES_DIR
         elif photo.get("rejected"):
             folder = folder / REJECTS_DIR
-        folder.mkdir(parents=True, exist_ok=True)
         target = folder / file_name
         if target.exists() and target != staged:
             target = self._free_path(folder, file_name)
@@ -1028,15 +1121,28 @@ class Library:
     @staticmethod
     def _move(source: Path, target: Path) -> None:
         """Rename without ever replacing an existing file."""
-        if target.exists():
+        # Windows rename already rejects collisions. On other platforms it can overwrite.
+        if os.name != "nt" and target.exists():
             raise KiraError(HTTPStatus.CONFLICT, f"{target.name} already exists")
-        target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            os.rename(source, target)
-        except OSError:
+            try:
+                os.rename(source, target)
+            except FileNotFoundError:
+                if target.parent.is_dir():
+                    raise
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(source, target)
+        except FileExistsError as exc:
+            raise KiraError(HTTPStatus.CONFLICT, f"{target.name} already exists") from exc
+        except OSError as exc:
+            if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
+                raise
+            if target.exists():
+                raise KiraError(HTTPStatus.CONFLICT, f"{target.name} already exists") from exc
             shutil.move(str(source), str(target))
 
     def _touch(self, shoot: dict) -> None:
+        self._invalidate_views(shoot["id"])
         shoot["dirty"] = shoot.get("dirty", 0) + 1
 
     def _demote(self, shoot: dict, photo: dict, name: str) -> None:
@@ -1166,34 +1272,115 @@ class Library:
     # -- Importing a folder or card ---------------------------------------------------
 
     @staticmethod
-    def _source_key(path: Path) -> str:
-        info = path.stat()
-        return f"{path}|{info.st_size}|{info.st_mtime_ns}"
+    def _source_order(path: Path) -> tuple:
+        order = {"photo": 0, "video": 1, "project": 2, "sidecar": 3}
+        return (
+            order[file_kind(path)],
+            str(path.parent).casefold(),
+            natural_key(path.stem),
+            format_group(path.name) != "raw",
+        )
+
+    @staticmethod
+    def _source_entries(source: Path) -> dict[str, tuple[int, int]]:
+        """One directory pass. On Windows DirEntry already carries both size and write time."""
+        files = {}
+        stack = [str(source)]
+        while stack:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_dir():
+                        if not entry.is_symlink() and entry.name.casefold() not in SKIPPED_SOURCE_DIRS:
+                            stack.append(entry.path)
+                    elif not entry.name.startswith("~") and file_kind(entry.name) != "other" and entry.is_file():
+                        info = entry.stat()
+                        files[entry.path] = (info.st_size, info.st_mtime_ns)
+        return files
 
     def _source_files(self, source: Path) -> list[Path]:
-        files: list[Path] = []
-        for folder, directories, names in os.walk(source):
-            directories[:] = [
-                name for name in directories if name.casefold() not in SKIPPED_SOURCE_DIRS and not name.startswith(".")
-            ]
-            for name in names:
-                if file_kind(name) != "other" and not name.startswith((".", "~")):
-                    files.append(Path(folder) / name)
-        order = {"photo": 0, "video": 1, "project": 2, "sidecar": 3}
-        files.sort(
-            key=lambda path: (
-                order[file_kind(path)],
-                str(path.parent).casefold(),
-                natural_key(path.stem),
-                format_group(path.name) != "raw",
-            )
-        )
-        return files
+        return sorted(map(Path, self._source_entries(source)), key=self._source_order)
+
+    def _recognise(
+        self, source: Path, files: dict[str, tuple[int, int]], progress: Callable | None = None
+    ) -> dict[str, tuple[str, str, str]]:
+        """Match a previous scan or import by path, size and time, then look up the digest in this library."""
+        receipts = self.state.import_receipts(source)
+        scans = self.state.scanned_hashes(source)
+        found = {}
+        unknown = []
+        components = {}
+        loose_names = set()
+        # Components belong to a particular photo. Two unrelated sidecars can have identical bytes.
+        with self.lock:
+            for shoot, photo, record in self.all_files():
+                if record["role"] in {"sidecar", "project"}:
+                    for name in (record["name"], record.get("original_name") or record["name"]):
+                        components[name.casefold(), record["sha256"]] = (shoot["id"], photo["id"])
+            for shoot in self.shoots.values():
+                for record in shoot.get("loose", []):
+                    if not record.get("missing"):
+                        for name in (record["name"], record.get("original_name") or record["name"]):
+                            components[name.casefold(), record["sha256"]] = (shoot["id"], "")
+                            loose_names.add((name.casefold(), record["size"]))
+
+        def match(path: str, digest: str) -> bool:
+            known = self.by_sha.get(digest)
+            if not known:
+                known = components.get((os.path.basename(path).casefold(), digest))
+            if known:
+                found[path] = (known[0], known[1], digest)
+                return True
+            return False
+
+        for path, (size, mtime) in files.items():
+            scan = scans.get(path)
+            digest = receipts.get(self.state.receipt_key(path, size, mtime))
+            if not digest and scan and scan[:2] == (size, mtime):
+                digest = scan[2]
+            if digest:
+                match(path, digest)
+            else:
+                unknown.append(path)
+        if not unknown:
+            return found
+
+        # A matching name and size are only a hint. Read the card once for candidates and
+        # compare with the manifest hash, without seeking through the destination disk.
+        with self.lock:
+            names = {
+                (name.casefold(), record["size"])
+                for _, _, record in self.all_files()
+                for name in (record["name"], record.get("original_name") or record["name"])
+            }
+        names.update(loose_names)
+        candidates = [p for p in unknown if (os.path.basename(p).casefold(), files[p][0]) in names]
+        matched = []
+        for index, (path, digest, error) in enumerate(
+            ordered_parallel(candidates, lambda p: sha256_file(Path(p)), HASH_WORKERS), 1
+        ):
+            if error is None and match(path, digest):
+                size, mtime = files[path]
+                matched.append((self.state.receipt_key(path, size, mtime), digest, utc_now()))
+                if len(matched) >= 256:
+                    self.state.executemany("INSERT OR REPLACE INTO receipts VALUES (?,?,?)", matched)
+                    matched.clear()
+            if progress and index % SAVE_EVERY == 0:
+                progress(len(found), len(files), f"Checking existing files ({index}/{len(candidates)})")
+        if matched:
+            self.state.executemany("INSERT OR REPLACE INTO receipts VALUES (?,?,?)", matched)
+        return found
 
     def import_folder(
         self, source: Path, shoot_id: str, *, source_kind: str = "folder", progress: Callable | None = None
     ) -> dict:
-        """Copy everything new from a card or folder into a shoot. The source is never changed."""
+        """Copy everything new from a card or folder into a shoot. The source is never changed.
+
+        Files the library already holds are recognised first without copying them (see
+        ``_recognise``). The rest are copied a couple of files ahead of filing, so the card keeps
+        reading while Kira hashes and files the previous one.
+        """
         root = self._require_online()
         source = source.resolve()
         if not source.is_dir():
@@ -1201,28 +1388,59 @@ class Library:
         if source == root or source.is_relative_to(root) or root.is_relative_to(source):
             raise KiraError(HTTPStatus.BAD_REQUEST, "Choose a folder outside the Kira library")
         self.shoot(shoot_id)
-        files = self._source_files(source)
-        report = {"total": len(files), "counts": {}, "failed": [], "review": 0, "shoot_id": shoot_id}
-        batch: dict = {}
+        files = self._source_entries(source)
+        if progress:
+            progress(0, len(files), "Looking for files the library already has")
+        known = self._recognise(source, files, progress)
+        report = {
+            "total": len(files),
+            "counts": {"duplicate": len(known)} if known else {},
+            "failed": [],
+            "review": 0,
+            "shoot_id": shoot_id,
+            "recognised": len(known),
+        }
+        todo = sorted((Path(path) for path in files if path not in known), key=self._source_order)
+        if not todo:
+            if progress:
+                progress(len(files), len(files), "All files already in library")
+            return report
+        batch = {}
+        if any(file_kind(path) != "photo" for path in todo):
+            for path, found in known.items():
+                folder, name = os.path.split(path)
+                if file_kind(name) in {"photo", "video"}:
+                    batch[folder, stem_key(name)] = found[:2]
         touched: set[str] = {shoot_id}
-        for index, path in enumerate(files, start=1):
+        receipts = []
+
+        def checkpoint() -> None:
+            self._flush(touched)
+            if receipts:
+                self.state.executemany("INSERT OR REPLACE INTO receipts VALUES (?,?,?)", receipts)
+                receipts.clear()
+
+        for index, (path, staged, error) in enumerate(
+            ordered_parallel(
+                todo,
+                lambda path: self._stage(path, path.name),
+                STAGE_WORKERS,
+                discard=lambda staged: staged[0].unlink(missing_ok=True),
+            ),
+            start=1,
+        ):
             try:
-                key = self._source_key(path)
-                receipt = self.state.execute("SELECT sha256 FROM receipts WHERE source_key=?", (key,))
-                known = self.by_sha.get(receipt[0]["sha256"]) if receipt else None
-                if known:
-                    batch[(str(path.parent), stem_key(path.name))] = (known[0], known[1])
-                    result = {"status": "duplicate"}
-                else:
-                    rejected = any(
-                        part.casefold() in REJECT_SOURCE_DIRS for part in path.relative_to(source).parts[:-1]
-                    )
-                    result = self.ingest_file(path, shoot_id, source_kind=source_kind, rejected=rejected, batch=batch)
-                    digest = self._digest_of(result)
-                    if digest:
-                        self.state.execute("INSERT OR REPLACE INTO receipts VALUES (?,?,?)", (key, digest, utc_now()))
-                    if result.get("shoot_id"):
-                        touched.add(result["shoot_id"])
+                if error is not None:
+                    raise error
+                rejected = any(part.casefold() in REJECT_SOURCE_DIRS for part in path.relative_to(source).parts[:-1])
+                result = self.ingest_file(
+                    path, shoot_id, source_kind=source_kind, rejected=rejected, batch=batch, prestaged=staged
+                )
+                if result.get("file"):
+                    size, mtime = files[str(path)]
+                    receipts.append((self.state.receipt_key(path, size, mtime), staged[1], utc_now()))
+                if result.get("shoot_id"):
+                    touched.add(result["shoot_id"])
                 status = result["status"]
                 report["counts"][status] = report["counts"].get(status, 0) + 1
                 if status == "review":
@@ -1230,20 +1448,11 @@ class Library:
             except (KiraError, OSError) as exc:
                 report["failed"].append({"name": path.name, "error": getattr(exc, "message", str(exc))})
             if progress:
-                progress(index, len(files), path.name)
+                progress(len(known) + index, len(files), path.name)
             if index % SAVE_EVERY == 0:
-                self._flush(touched)
-        self._flush(touched)
+                checkpoint()
+        checkpoint()
         return report
-
-    def _digest_of(self, result: dict) -> str | None:
-        if result.get("photo_id") and result.get("file") and result["status"] != "loose":
-            try:
-                _, photo = self.photo(result["shoot_id"], result["photo_id"])
-                return self.file_record(photo, result["file"])["sha256"]
-            except KiraError:
-                return None
-        return None
 
     def _flush(self, shoot_ids: set[str]) -> None:
         with self.lock:
@@ -1260,20 +1469,16 @@ class Library:
         source = source.resolve()
         if not source.is_dir():
             raise KiraError(HTTPStatus.NOT_FOUND, "Folder not found")
-        files = self._source_files(source)
-        imported = 0
-        missing: list[str] = []
-        digests: list[str] = []
-        for path in files:
-            receipt = self.state.execute("SELECT sha256 FROM receipts WHERE source_key=?", (self._source_key(path),))
-            if receipt and receipt[0]["sha256"] in self.by_sha:
-                imported += 1
-                digests.append(receipt[0]["sha256"])
-            elif file_kind(path) in {"photo", "video"}:
-                missing.append(path.name)
-            else:
-                imported += 1
-        return {"total": len(files), "imported": imported, "not_imported": missing[:50], "sha256": digests}
+        self._require_online()
+        files = self._source_entries(source)
+        known = self._recognise(source, files)
+        missing = [os.path.basename(path) for path in files if path not in known]
+        return {
+            "total": len(files),
+            "imported": len(known),
+            "not_imported": missing[:50],
+            "sha256": [match[2] for match in known.values()],
+        }
 
     # -- Rescanning a shoot folder ----------------------------------------------------
 
@@ -1290,12 +1495,26 @@ class Library:
             for record in shoot.get("loose", []):
                 tracked[shoot["path"] / record["name"]] = (None, record)
 
-            for path, (photo, record) in list(tracked.items()):
+            # Windows directory listings include file size and write time. Snapshot each
+            # folder once, before an overwritten original can be renamed into a new edit.
+            listed = {}
+            for folder in (shoot["path"], shoot["path"] / REJECTS_DIR, shoot["path"] / COPIES_DIR):
                 try:
-                    info = path.stat()
-                except OSError:
+                    with os.scandir(folder) as entries:
+                        for entry in entries:
+                            if entry.is_file():
+                                listed[Path(entry.path)] = entry.stat()
+                except FileNotFoundError:
+                    if folder == shoot["path"] or folder.exists():
+                        raise
+
+            for path, (photo, record) in tracked.items():
+                info = listed.get(path)
+                if info is None:
                     if not record.get("missing"):
                         record["missing"] = True
+                        if photo and self.by_sha.get(record["sha256"]) == (shoot_id, photo["id"], record["name"]):
+                            self.by_sha.pop(record["sha256"])
                         report["missing"].append(record["name"])
                         self._touch(shoot)
                     continue
@@ -1322,21 +1541,16 @@ class Library:
                     record.update(sha256=digest, size=info.st_size, mtime_ns=info.st_mtime_ns)
                 self._touch(shoot)
 
-            known = {path for path in tracked}
-            untracked: list[Path] = []
-            for folder in (shoot["path"], shoot["path"] / REJECTS_DIR):
-                if not folder.is_dir():
-                    continue
-                for path in folder.iterdir():
-                    if (
-                        path.is_file()
-                        and path not in known
-                        and path.name != MANIFEST_NAME
-                        and not path.name.startswith((".", "~"))
-                        and path.suffix.casefold() not in TEMPORARY_SUFFIXES
-                        and file_kind(path) != "other"
-                    ):
-                        untracked.append(path)
+            untracked = [
+                path
+                for path in listed
+                if path not in tracked
+                and path.parent.name != COPIES_DIR
+                and path.name != MANIFEST_NAME
+                and not path.name.startswith((".", "~"))
+                and path.suffix.casefold() not in TEMPORARY_SUFFIXES
+                and file_kind(path) != "other"
+            ]
             order = {"photo": 0, "video": 1, "project": 2, "sidecar": 3}
             untracked.sort(key=lambda path: (order[file_kind(path)], natural_key(path.name)))
         for path in untracked:
@@ -1418,8 +1632,10 @@ class Library:
                         self._move(target, source)
                     raise KiraError(HTTPStatus.CONFLICT, f"Could not move {photo['stem']}: {exc}") from exc
                 photo["rejected"] = bool(rejected)
+                self._touch(shoot)
                 moved += 1
-            self._save(shoot)
+            if shoot.get("dirty"):
+                self._save(shoot)
             return {"moved": moved}
 
     def set_final(self, shoot_id: str, photo_id: str, name: str | None) -> dict:
@@ -1430,8 +1646,9 @@ class Library:
                 record = self.file_record(photo, name)
                 if record["role"] not in {"original", "edit"} or format_group(name) == "video":
                     raise KiraError(HTTPStatus.BAD_REQUEST, "Only an original or an edit can be the Final")
-            photo["final"] = name
-            self._save(shoot)
+            if photo.get("final") != name or shoot.get("dirty"):
+                photo["final"] = name
+                self._save(shoot)
             return self.photo_view(photo)
 
     def update_tags(self, shoot_id: str, photo_ids: list[str], add: list[str], remove: list[str]) -> dict:
@@ -1448,8 +1665,11 @@ class Library:
                 for tag in adds:
                     if tag.casefold() not in {existing.casefold() for existing in tags}:
                         tags.append(tag)
-                photo["tags"] = tags[:32]
-            self._save(shoot)
+                if photo.get("tags", []) != tags[:32]:
+                    photo["tags"] = tags[:32]
+                    self._touch(shoot)
+            if shoot.get("dirty"):
+                self._save(shoot)
             return {"updated": len(photo_ids)}
 
     def delete_file(self, shoot_id: str, photo_id: str, name: str | None = None) -> dict:
@@ -1487,8 +1707,18 @@ class Library:
             folder = shoot["path"]
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             target = self._free_path(root / TRASH_DIR / stamp, f"{shoot['year']} {shoot['name']}")
-            files = [path for path in folder.rglob("*") if path.is_file()] if folder.is_dir() else []
+            files = []
+
+            def fail_listing(error: OSError) -> None:
+                raise error
+
             if folder.is_dir():
+                # Compute the two directory prefixes once per folder, not per file.
+                for parent, _, names in os.walk(folder, onerror=fail_listing):
+                    directory = Path(parent)
+                    original = directory.relative_to(root).as_posix()
+                    destination = str(target / directory.relative_to(folder))
+                    files.extend((f"{original}/{name}", os.path.join(destination, name)) for name in names)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     folder.rename(target)
@@ -1502,20 +1732,10 @@ class Library:
                 for record in photo["files"]
             }
             now = utc_now()
-            self.state.executemany(
-                "INSERT INTO trash VALUES (?,?,?,?,?,?)",
-                [
-                    (
-                        uuid.uuid4().hex[:12],
-                        shoot_id,
-                        path.relative_to(root).as_posix(),
-                        str(target / path.relative_to(folder)),
-                        digests.get(path.relative_to(root).as_posix(), ""),
-                        now,
-                    )
-                    for path in files
-                ],
-            )
+            rows = []
+            for relative, destination in files:
+                rows.append((uuid.uuid4().hex[:12], shoot_id, relative, destination, digests.get(relative, ""), now))
+            self.state.executemany("INSERT INTO trash VALUES (?,?,?,?,?,?)", rows)
             self.state.execute("DELETE FROM outbox WHERE shoot_id=? AND state='waiting'", (shoot_id,))
             for digest, (owner, _, _) in list(self.by_sha.items()):
                 if owner == shoot_id:
@@ -1523,6 +1743,7 @@ class Library:
             for keys in self.by_time.values():
                 keys.difference_update({key for key in keys if key[0] == shoot_id})
             del self.shoots[shoot_id]
+            self._invalidate_views(shoot_id)
             for other in self.shoots.values():  # another shoot may hold a file the deleted one indexed first
                 for photo in other["photos"].values():
                     for record in photo["files"]:

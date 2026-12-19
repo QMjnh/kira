@@ -24,6 +24,7 @@ from kira.errors import KiraError
 from kira.google_photos_web import GooglePhotosWebError
 from kira.gphotos import google_hash_of
 from kira.gpindex import dedup_key_of
+from kira.library import Library
 from kira.main import STATIC_ROOT
 from kira.tasks import Task
 
@@ -144,6 +145,102 @@ class LibraryWorkflowTest(unittest.TestCase):
         done = self.wait(task)
         self.assertEqual(done["state"], "done", done.get("error"))
         return done["result"]
+
+    def test_import_recognises_files_already_in_library_without_copying(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        first = make_photo(self.card / "DSC00001.JPG", taken="2026:07:01 10:00:00", seed=1)
+        second = make_photo(self.card / "DSC00002.JPG", taken="2026:07:01 10:05:00", seed=2)
+        # A different photo with the same name and size as a library file (JPEG ignores trailing bytes).
+        stranger = make_photo(self.temp / "stranger" / "DSC00002.JPG", taken="2026:07:02 09:00:00", seed=5)
+        smaller, larger = sorted((second, stranger), key=lambda path: path.stat().st_size)
+        with smaller.open("ab") as handle:
+            handle.write(b"\0" * (larger.stat().st_size - smaller.stat().st_size))
+        shoot_id = self.import_card()["shoot_id"]
+
+        # The same files reached by another path have no receipts, yet nothing is copied for them.
+        moved_card = self.temp / "card-again" / "DCIM"
+        shutil.copytree(self.card, moved_card)
+        shutil.copy(stranger, (moved_card / "other").mkdir() or moved_card / "other" / "DSC00002.JPG")
+        with patch.object(Library, "_stage", autospec=True, side_effect=Library._stage) as stage:
+            task = self.request("POST", "/api/import", {"source": str(moved_card), "shoot_id": shoot_id})
+            report = self.wait(task)["result"]
+        self.assertEqual(report["recognised"], 2)
+        self.assertEqual(report["counts"].get("duplicate"), 2)
+        self.assertEqual([call.args[1] for call in stage.call_args_list], [moved_card / "other" / "DSC00002.JPG"])
+        self.assertEqual(report["failed"], [])
+        self.assertEqual(sum(report["counts"].values()), 3)
+
+        # Recognised files got receipts: the card checks as imported, and a second import recognises all.
+        check = self.request("POST", "/api/import/check", {"source": str(moved_card)})
+        self.assertEqual(check["imported"], 3)
+        with patch.object(Library, "_stage", autospec=True, side_effect=Library._stage) as stage:
+            task = self.request("POST", "/api/import", {"source": str(moved_card), "shoot_id": shoot_id})
+            again = self.wait(task)["result"]
+        self.assertEqual(again["counts"], {"duplicate": 3})
+        self.assertEqual(stage.call_count, 0)
+        self.assertEqual(first.read_bytes(), (self.library_root / "2026" / "2026-07 NYC" / first.name).read_bytes())
+
+    def test_import_uses_scan_for_renamed_files_and_rechecks_changed_files(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        first = make_photo(self.card / "one.JPG", taken="2026:07:01 10:00:00")
+        shoot_id = self.import_card()["shoot_id"]
+        renamed = first.rename(self.card / "renamed.JPG")
+        self.assertEqual(self.app.sources.scan(self.card)["hashed"], 1)
+
+        with (
+            patch.object(Library, "_stage", side_effect=AssertionError("recopied a scanned file")),
+            patch("kira.library.sha256_file", side_effect=AssertionError("rehashed a scanned file")),
+        ):
+            report = self.app.library.import_folder(self.card, shoot_id)
+        self.assertEqual(report["recognised"], 1)
+        make_photo(renamed, taken="2026:07:02 11:30:00", seed=3)
+        report = self.app.library.import_folder(self.card, shoot_id)
+        self.assertEqual(report["counts"], {"new": 1})
+        scan = self.app.sources.scan(self.card)
+        self.assertEqual((scan["reused"], scan["hashed"]), (1, 0))
+
+    def test_sampled_receipt_cannot_hide_a_change_outside_the_middle(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        first = make_photo(self.card / "same.JPG", taken="2026:07:01 10:00:00")
+        first.write_bytes(first.read_bytes() + bytes(256 * 1024))
+        original_hash = hashlib.sha256(first.read_bytes()).hexdigest()
+        shoot_id = self.import_card()["shoot_id"]
+        second = self.temp / "next-card" / first.name
+        second.parent.mkdir()
+        second.write_bytes(first.read_bytes()[:-1] + b"x")
+        info = second.stat()
+        # Simulate a partial match already propagated to Drives by an older Kira.
+        db = self.app.library.state
+        db.execute(
+            "INSERT INTO receipts VALUES (?,?,?)",
+            (f"{second}|{info.st_size}|{info.st_mtime_ns}", original_hash, "2026-01-01"),
+        )
+        db.execute(
+            "INSERT INTO source_hashes VALUES (?,?,?,?,?,?)",
+            (str(second), str(second.parent), info.st_size, info.st_mtime_ns, original_hash, "2026-01-02"),
+        )
+        self.assertEqual(self.app.library.check_source(second.parent)["not_imported"], [first.name])
+        report = self.app.library.import_folder(second.parent, shoot_id)
+        self.assertEqual(report["recognised"], 0)
+        self.assertEqual(report["failed"], [])
+        self.assertIn(hashlib.sha256(second.read_bytes()).hexdigest(), self.app.library.by_sha)
+
+    def test_repeat_import_preserves_loose_files_and_sidecars(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        make_photo(self.card / "DSC00001.JPG", taken="2026:07:01 10:00:00")
+        (self.card / "DSC00001.xmp").write_bytes(b"first")
+        (self.card / "unrelated.psd").write_bytes(b"project")
+        report = self.import_card()
+        self.assertEqual(report["counts"], {"new": 1, "sidecar": 1, "loose": 1})
+        other = self.temp / "other-card"
+        shutil.copytree(self.card, other)
+        with patch.object(Library, "_stage", side_effect=AssertionError("staged a duplicate")):
+            repeat = self.app.library.import_folder(other, report["shoot_id"])
+        self.assertEqual(repeat["counts"], {"duplicate": 3})
+        (other / "DSC00001.xmp").write_bytes(b"second")
+        self.assertEqual(self.app.library.check_source(other)["not_imported"], ["DSC00001.xmp"])
+        changed = self.app.library.import_folder(other, report["shoot_id"])
+        self.assertEqual(changed["counts"], {"duplicate": 2, "sidecar": 1})
 
     def test_full_round_trip(self) -> None:
         overview = self.request("GET", "/api/library")

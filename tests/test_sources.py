@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -104,6 +105,36 @@ class SourceBrowserTest(unittest.TestCase):
             self.assertEqual(response.read(), b"not ")
             self.assertTrue(response.headers["Content-Disposition"].startswith("inline"))
 
+    def test_cleanup_verifies_both_copies_and_leaves_unrelated_shortcuts_alone(self) -> None:
+        source = make_photo(self.card / "DSC00001.JPG", taken="2026:12:05 07:02:12")
+        done = self.wait(self.request("POST", "/api/import", {"source": str(self.card), "shoot_name": "Demo"}))
+        self.assertEqual(done["state"], "done")
+        self.app.sources.scan(self.card)
+        kept = self.library_root / "2026" / "Demo" / source.name
+        moved = kept.with_name("renamed.jpg")
+        kept.rename(moved)
+        result = self.app.sources.trash_library_copies(str(self.card))
+        self.assertEqual((result["moved"], len(result["failed"])), (0, 1))
+        self.assertTrue(source.exists())
+        moved.rename(kept)
+        info = source.stat()
+        source.write_bytes(b"x" * info.st_size)
+        os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+        self.assertEqual(self.app.sources.trash_library_copies(str(self.card))["moved"], 0)
+        self.assertTrue(source.exists())
+
+        personal = self.card / "_trash" / "personal.lnk"
+        personal.parent.mkdir()
+        personal.write_bytes(b"unrelated shortcut")
+        self.app.sources.write_links(str(self.card))
+        self.assertEqual(personal.read_bytes(), b"unrelated shortcut")
+        note = personal.parent / "DUPLICATES.txt"
+        note.write_bytes(b"personal note")
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.request("POST", "/api/source/links", {"path": str(self.card)})
+        self.assertEqual(conflict.exception.code, 409)
+        self.assertEqual(note.read_bytes(), b"personal note")
+
     def test_browse_scan_duplicates_links_and_clean_up(self) -> None:
         dcim = self.card / "DCIM"
         make_photo(dcim / "DSC00001.JPG", taken="2026:07:01 10:00:00", seed=1)
@@ -156,6 +187,8 @@ class SourceBrowserTest(unittest.TestCase):
         moved = self.request("POST", "/api/source/trash-copies", {"path": str(dcim / "select")})
         self.assertEqual(moved["moved"], 1)
         self.assertFalse((dcim / "select" / "DSC00001.JPG").exists())
+        self.assertEqual(self.app.sources.write_links(str(self.card))["removed_stale"], 1)
+        self.assertFalse(os.path.lexists(shortcut))
         self.assertTrue((dcim / "DSC00001.JPG").exists())
         self.assertTrue((self.card / "extra" / "DSC00003.JPG").exists())
         why = (Path(moved["trash_folder"]) / "WHY.txt").read_text(encoding="utf-8")
