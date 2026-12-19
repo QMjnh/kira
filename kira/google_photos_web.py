@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib
 import json
 import os
 import tempfile
 import threading
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .google_auth import GoogleError, _windows_protect, _windows_unprotect
 from .google_signin import GoogleSignInBrowser, GoogleSignInError, find_browser
-from .media import atomic_json_write
+from .media import CHUNK_COPY_SIZE, atomic_json_write
 
 
 class GooglePhotosWebError(GoogleError):
@@ -413,27 +417,57 @@ class GooglePhotosWebService:
                         matches[(content_hash, media_key)] = {"content_hash": content_hash, "media_key": media_key}
         return list(matches.values())
 
+    def _read_batches(self, keys, size, request, progress=None, cancelled=None):
+        """Bound parallel metadata RPCs. Each worker reuses one independent web session."""
+        if not keys:
+            return {}
+        starts = iter(range(0, len(keys), size))
+        lock = threading.Lock()
+        completed = 0
+
+        def worker():
+            nonlocal completed
+            results = {}
+            with self._client() as (client, payloads):
+                while not (cancelled and cancelled.is_set()):
+                    with lock:
+                        start = next(starts, None)
+                    if start is None:
+                        break
+                    batch = keys[start : start + size]
+                    results.update(request(client, payloads, batch))
+                    if progress:
+                        with lock:
+                            completed += len(batch)
+                            progress(completed, len(keys))
+            return results
+
+        workers = min(4, (len(keys) + size - 1) // size)
+        if workers == 1:
+            return worker()
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kira-photos-info") as pool:
+            futures = [pool.submit(worker) for _ in range(workers)]
+            return {key: row for future in futures for key, row in future.result().items()}
+
     def lookup_hashes(self, hashes: list[str]) -> dict[str, dict]:
         """Which exact files Google Photos holds: content hash -> media key and dedup key."""
         requested = list(dict.fromkeys(value for value in hashes if value))
-        found: dict[str, dict] = {}
-        if not requested:
+
+        def lookup(client, payloads, batch):
+            found = {}
+            try:
+                response = client.send_api_request(payloads.GetRemoteMatchesByHash(batch))
+            except Exception as exc:
+                raise GooglePhotosWebError(f"Could not look up files in Google Photos: {exc}") from exc
+            for item in getattr(response, "data", None) or []:
+                content_hash = str(getattr(item, "hash", "") or "")
+                media_key = str(getattr(item, "media_key", "") or "")
+                dedup_key = str(getattr(item, "dedup_key", "") or "")
+                if content_hash in batch and media_key and dedup_key:
+                    found[content_hash] = {"media_key": media_key, "dedup_key": dedup_key}
             return found
-        with self._client() as (client, payloads):
-            for start in range(0, len(requested), self.HASH_BATCH_SIZE):
-                batch = requested[start : start + self.HASH_BATCH_SIZE]
-                try:
-                    response = client.send_api_request(payloads.GetRemoteMatchesByHash(batch))
-                    items = getattr(response, "data", None) or []
-                except Exception as exc:
-                    raise GooglePhotosWebError(f"Could not look up files in Google Photos: {exc}") from exc
-                for item in items:
-                    content_hash = str(getattr(item, "hash", "") or "")
-                    media_key = str(getattr(item, "media_key", "") or "")
-                    dedup_key = str(getattr(item, "dedup_key", "") or "")
-                    if content_hash in batch and media_key and dedup_key:
-                        found[content_hash] = {"media_key": media_key, "dedup_key": dedup_key}
-        return found
+
+        return self._read_batches(requested, self.HASH_BATCH_SIZE, lookup)
 
     def find_by_name_and_time(self, wanted: list[dict]) -> dict[int, dict]:
         """Find library items by original filename and capture time (UTC epoch ms).
@@ -443,8 +477,10 @@ class GooglePhotosWebService:
         """
         if not wanted:
             return {}
-        day = 24 * 60 * 60 * 1000
-        oldest = min(entry["time_ms"] for entry in wanted) - day
+        # This match can archive a file. A lone reused filename hours away is not enough.
+        tolerance_ms = 2000
+        times = sorted((entry["time_ms"], index) for index, entry in enumerate(wanted))
+        oldest = times[0][0] - tolerance_ms
         candidates: dict[int, list[dict]] = {}
         with self._client() as (client, payloads):
             page_id, timestamp, seen_pages = None, None, set()
@@ -461,51 +497,47 @@ class GooglePhotosWebService:
                     taken = self._epoch_ms(item.timestamp)
                     if not item.media_key or taken is None:
                         continue
-                    for index, entry in enumerate(wanted):
-                        if abs(taken - entry["time_ms"]) <= day:
-                            candidates.setdefault(index, []).append(
-                                {"media_key": str(item.media_key), "dedup_key": str(item.dedup_key or ""), "ms": taken}
-                            )
+                    start = bisect_left(times, (taken - tolerance_ms, 0))
+                    stop = bisect_right(times, (taken + tolerance_ms, len(wanted)))
+                    for _, index in times[start:stop]:
+                        candidates.setdefault(index, []).append(
+                            {"media_key": str(item.media_key), "dedup_key": str(item.dedup_key or "")}
+                        )
                 token = (str(page.next_page_id or ""), str(page.last_item_timestamp or ""))
                 last = self._epoch_ms(page.last_item_timestamp)
-                if not token[0] or token in seen_pages or (last is not None and last < oldest):
+                if not token[0] or (last is not None and last < oldest):
                     break
+                if token in seen_pages:
+                    raise GooglePhotosWebError("Google Photos repeated a page. Scan incomplete, please retry.")
                 seen_pages.add(token)
                 page_id, timestamp = page.next_page_id, page.last_item_timestamp
 
             keys = list(dict.fromkeys(item["media_key"] for items in candidates.values() for item in items))
-            names: dict[str, str] = {}
-            for start in range(0, len(keys), self.INFO_BATCH_SIZE):
-                try:
-                    response = client.send_api_request(
-                        payloads.GetBatchMediaInfo(keys[start : start + self.INFO_BATCH_SIZE])
-                    )
-                except Exception as exc:
-                    raise GooglePhotosWebError(f"Could not read Google Photos filenames: {exc}") from exc
-                for metadata in getattr(response, "data", None) or []:
-                    names[str(getattr(metadata, "media_key", ""))] = str(getattr(metadata, "file_name", "") or "")
+            # Reuse the timeline client for small selections. Larger sets can read batches concurrently.
+            if len(keys) <= self.INFO_BATCH_SIZE:
+                details = self._read_details(client, payloads, keys) if keys else {}
+        if len(keys) > self.INFO_BATCH_SIZE:
+            details = self.media_details(keys)
 
         found: dict[int, dict] = {}
         for index, items in candidates.items():
             name = wanted[index]["name"].casefold()
-            same_name = [item for item in items if names.get(item["media_key"], "").casefold() == name]
-            close = [item for item in same_name if abs(item["ms"] - wanted[index]["time_ms"]) <= 2000]
-            chosen = close if len(close) == 1 else same_name if len(same_name) == 1 else []
-            if chosen and chosen[0]["dedup_key"]:
-                found[index] = {"media_key": chosen[0]["media_key"], "dedup_key": chosen[0]["dedup_key"]}
+            if any(not details.get(item["media_key"], {}).get("file_name") for item in items):
+                continue
+            same_name = [item for item in items if details[item["media_key"]]["file_name"].casefold() == name]
+            if len(same_name) == 1 and same_name[0]["dedup_key"]:
+                found[index] = {"media_key": same_name[0]["media_key"], "dedup_key": same_name[0]["dedup_key"]}
         return found
 
     @staticmethod
     def _epoch_ms(value: object) -> int | None:
+        # GetLibraryPageByTakenDate uses milliseconds, including for pre-1970
+        # captures. Inferring units by magnitude breaks dates around the epoch.
         try:
-            number = float(value)
-        except (TypeError, ValueError):
+            ms = int(value)
+            return ms if -62_135_596_800_000 <= ms < 253_402_300_800_000 else None
+        except (OverflowError, TypeError, ValueError):
             return None
-        if number > 100_000_000_000_000:
-            return int(number / 1000)
-        if number > 100_000_000_000:
-            return int(number)
-        return int(number * 1000)
 
     def archive(self, items: list[dict]) -> list[str]:
         """Hide items from the Photos timeline (nothing is deleted). Returns confirmed media keys."""
@@ -521,22 +553,19 @@ class GooglePhotosWebService:
             self._verify_archive(client, payloads, keys)
             return keys
 
-    @staticmethod
-    def _remote_capture_time(timestamp: object, timezone_offset: object) -> str | None:
+    @classmethod
+    def _remote_capture_time(cls, timestamp: object, timezone_offset: object) -> str | None:
+        """Google supplies both the UTC instant and the signed offset in milliseconds."""
+        ms = cls._epoch_ms(timestamp)
+        if ms is None:
+            return None
         try:
-            value = float(timestamp)
-            if value > 100_000_000_000_000:
-                seconds = value / 1_000_000
-            elif value > 100_000_000_000:
-                seconds = value / 1_000
-            else:
-                seconds = value
             offset = int(timezone_offset or 0)
-            if abs(offset) <= 24 * 60:
-                offset *= 60
-            captured = datetime.fromtimestamp(seconds, UTC) + timedelta(seconds=offset)
+            if abs(offset) > 14 * 3_600_000:
+                return None
+            captured = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=ms + offset)
             return captured.strftime("%Y:%m:%d %H:%M:%S")
-        except (OSError, OverflowError, TypeError, ValueError):
+        except (OverflowError, TypeError, ValueError):
             return None
 
     def library_items(self, progress=None, cancelled: threading.Event | None = None) -> list[dict]:
@@ -572,8 +601,10 @@ class GooglePhotosWebService:
                 if progress:
                     progress(len(items))
                 token = (str(page.next_page_id or ""), str(page.last_item_timestamp or ""))
-                if not token[0] or token in seen_pages:
+                if not token[0]:
                     break
+                if token in seen_pages:
+                    raise GooglePhotosWebError("Google Photos repeated a page. Scan incomplete, please retry.")
                 seen_pages.add(token)
                 page_id, timestamp = page.next_page_id, page.last_item_timestamp
         return list(items.values())
@@ -582,34 +613,168 @@ class GooglePhotosWebService:
         self, media_keys: list[str], progress=None, cancelled: threading.Event | None = None
     ) -> dict[str, dict]:
         """Original file name, byte size and storage quality of each item, a batch per request."""
-        details: dict[str, dict] = {}
-        with self._client() as (client, payloads):
-            for start in range(0, len(media_keys), self.INFO_BATCH_SIZE):
-                if cancelled and cancelled.is_set():
-                    break
-                batch = media_keys[start : start + self.INFO_BATCH_SIZE]
-                try:
-                    response = client.send_api_request(payloads.GetBatchMediaInfo(batch))
-                except Exception as exc:
-                    raise GooglePhotosWebError(f"Could not read Google Photos file details: {exc}") from exc
-                for metadata in getattr(response, "data", None) or []:
-                    key = str(getattr(metadata, "media_key", "") or "")
-                    if key:
-                        details[key] = {
-                            "file_name": str(getattr(metadata, "file_name", "") or ""),
-                            "size": int(getattr(metadata, "size", 0) or 0),
-                            "original_quality": bool(getattr(metadata, "is_original_quality", False)),
-                        }
-                if progress:
-                    progress(min(start + len(batch), len(media_keys)), len(media_keys))
+
+        return self._read_batches(media_keys, self.INFO_BATCH_SIZE, self._read_details, progress, cancelled)
+
+    @staticmethod
+    def _read_details(client, payloads, batch):
+        details = {}
+        try:
+            response = client.send_api_request(payloads.GetBatchMediaInfo(batch))
+        except Exception as exc:
+            raise GooglePhotosWebError(f"Could not read Google Photos file details: {exc}") from exc
+        for metadata in getattr(response, "data", None) or []:
+            key = str(getattr(metadata, "media_key", "") or "")
+            if key:
+                details[key] = {
+                    "file_name": str(getattr(metadata, "file_name", "") or ""),
+                    "size": int(getattr(metadata, "size", 0) or 0),
+                    "original_quality": bool(getattr(metadata, "is_original_quality", False)),
+                }
         return details
+
+    def original_batches(self, items: list[dict], cancelled: threading.Event) -> Iterator[list[tuple[dict, str]]]:
+        """Resolve short-lived download URLs in bounded batches. Never use preview URLs."""
+        with self._client() as (client, payloads):
+            for start in range(0, len(items), self.INFO_BATCH_SIZE):
+                if cancelled.is_set():
+                    return
+                batch = items[start : start + self.INFO_BATCH_SIZE]
+                requests = [payloads.GetItemInfo(item["media_key"]) for item in batch]
+                try:
+                    replies = {r.response_id: r.data for r in client.send_api_request(requests)}
+                except Exception as exc:
+                    raise GooglePhotosWebError(
+                        "Could not obtain download links. Check Photos web sign-in and retry."
+                    ) from exc
+                sources = []
+                for item, request in zip(batch, requests, strict=True):
+                    info = replies.get(request.payload_id)
+                    url = ""
+                    if (
+                        info
+                        and info.media_key == item["media_key"]
+                        and info.dedup_key == item["dedup_key"]
+                        and not info.trash_timestamp
+                    ):
+                        url = info.download_original_url or info.download_url or ""
+                        # Standalone videos usually have no still-image download links. Google's
+                        # video rendition is available from the scanned media base URL.
+                        if item.get("video") and not url and item.get("thumbnail_url"):
+                            url = item["thumbnail_url"] + "=dv"
+                    # iPhone Live Photos have a combined size but separate original and motion URLs.
+                    motion = getattr(info, "live_photo_video_download_url", None) if url else None
+                    if motion and info.download_original_url and not item.get("video"):
+                        sources.append(({**item, "live": True}, url))
+                        sources.append(({**item, "motion": True}, motion))
+                    else:
+                        sources.append((item, url))
+                yield sources
+
+    @staticmethod
+    def _check_media_url(url: str) -> None:
+        parts = urlsplit(url)
+        if parts.scheme != "https" or not (parts.hostname or "").endswith((".google.com", ".googleusercontent.com")):
+            raise GooglePhotosWebError("Original unavailable or changed. Refresh the Google Photos grid.")
+
+    @contextmanager
+    def video_preview(self, base_url: str):
+        """Stream only on Play. The browser never receives Google's cookies or media URL."""
+        self._check_media_url(base_url)
+        self.refresh_session()
+        try:
+            response = self._media_session().get(base_url + "=dv", stream=True, timeout=(15, 90))
+        except Exception as exc:
+            raise GooglePhotosWebError("Could not open video preview. Refresh the Google Photos grid.") from exc
+        with response:
+            mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            if response.status_code != 200 or not mime.startswith("video/"):
+                raise GooglePhotosWebError("Google did not return a playable video.")
+            length = response.headers.get("Content-Length", "")
+            yield mime, int(length) if length.isdigit() else None, response.iter_content(128 * 1024)
+
+    def download_original(self, item: dict, url: str, path: Path, cancelled: threading.Event) -> tuple[str, bool]:
+        """Stream to staging and return SHA-256 and whether Google's upload hash matches."""
+        self._check_media_url(url)
+        session = self._media_session()
+        try:
+            with session.get(url, stream=True, timeout=(15, 90)) as response:
+                if response.status_code in (401, 403):
+                    raise GooglePhotosWebError("Google denied the download. Check Photos web sign-in.")
+                mime = response.headers.get("Content-Type", "").split(";")[0].lower()
+                motion = item.get("motion", False)
+                video = bool(item.get("video"))
+                expected_type = "video/" if motion or video else "image/"
+                if response.status_code != 200 or not (
+                    mime.startswith(expected_type) or mime == "application/octet-stream"
+                ):
+                    raise GooglePhotosWebError(
+                        f"Google did not return the requested media (HTTP {response.status_code})."
+                    )
+                # Google may transcode Storage saver videos on demand. The returned length
+                # can differ from the size on the timeline, in either direction.
+                length = int(response.headers.get("Content-Length") or 0)
+                transcoded = video and not item["original_quality"]
+                expected = length if transcoded and length else item["size"]
+                sha256, sha1 = hashlib.sha256(), hashlib.sha1()
+                size = 0
+                with path.open("xb") as output:
+                    for chunk in response.iter_content(CHUNK_COPY_SIZE):
+                        if cancelled.is_set():
+                            raise GooglePhotosWebError("Download cancelled")
+                        size += len(chunk)
+                        if size > expected:
+                            raise GooglePhotosWebError("Unexpected file size. Scan again before retrying.")
+                        sha256.update(chunk)
+                        sha1.update(chunk)
+                        output.write(chunk)
+                if not size or (length and size != length):
+                    raise GooglePhotosWebError("Incomplete download. Retry this item.")
+                if motion:
+                    return sha256.hexdigest(), False
+                if not item.get("live") and size != expected:
+                    raise GooglePhotosWebError("Incomplete download. Retry this item.")
+                exact = base64.urlsafe_b64encode(sha1.digest()).decode().rstrip("=") == item["dedup_key"]
+                if transcoded and not exact:
+                    self._check_video(path)
+                # Storage saver may retain the upload hash after recompression.
+                if item["original_quality"] and not exact:
+                    raise GooglePhotosWebError(
+                        "The downloaded file did not match the original. Scan again before retrying."
+                    )
+                return sha256.hexdigest(), exact
+        except GooglePhotosWebError:
+            raise
+        except Exception as exc:
+            # Transport errors can include a signed URL. Keep it out of task results.
+            raise GooglePhotosWebError(
+                "Download interrupted. Check the connection and library drive, then retry."
+            ) from exc
+
+    @staticmethod
+    def _check_video(path: Path) -> None:
+        """For a recompressed file the original hash cannot verify the returned media."""
+        try:
+            import av
+        except ImportError:
+            # The desktop app also supports installations without the optional decoder.
+            with path.open("rb") as source:
+                if source.read(12)[4:8] != b"ftyp":
+                    raise GooglePhotosWebError("Cannot verify this video without PyAV.") from None
+            return
+        try:
+            with av.open(str(path)) as container:
+                if not container.streams.video or not any(packet.size for packet in container.demux(video=0)):
+                    raise ValueError("missing video stream")
+        except (OSError, ValueError) as exc:
+            raise GooglePhotosWebError("Google returned an unreadable video. Retry this item.") from exc
 
     def thumbnail(self, url: str, size: int) -> bytes:
         """One of Google's own thumbnails. Google refuses them without the signed-in session."""
         crop = "-c" if size <= 480 else ""
         self.refresh_session()
         try:
-            response = self._thumbnails().get(f"{url}=w{size}-h{size}{crop}", timeout=30)
+            response = self._media_session().get(f"{url}=w{size}-h{size}{crop}", timeout=30)
         except Exception as exc:
             raise GooglePhotosWebError(f"Could not load the Google Photos thumbnail: {exc}") from exc
         if response.status_code in {401, 403}:
@@ -619,8 +784,8 @@ class GooglePhotosWebService:
             raise GooglePhotosWebError(f"Google Photos thumbnail returned HTTP {response.status_code}")
         return response.content
 
-    def _thumbnails(self) -> object:
-        """A plain cookie session for thumbnails, rebuilt whenever the saved sign-in changes.
+    def _media_session(self) -> object:
+        """A plain cookie session for media downloads and previews, rebuilt whenever the saved sign-in changes.
 
         The full web client loads the Photos home page on every start, far too slow for a grid
         of thumbnails; image links need only the cookies.
@@ -652,7 +817,11 @@ class GooglePhotosWebService:
             raise GooglePhotosWebError(f"Organize at most {self.MAX_MEDIA_ITEMS} items at once")
 
         with self._client() as (client, payloads):
-            album = dict(resolved_album) if resolved_album else self._ensure_album(client, payloads, title)
+            album = (
+                dict(resolved_album)
+                if resolved_album
+                else self._ensure_album(client, payloads, title, private_only=archive)
+            )
             return self._organize_with_client(client, payloads, keys, title, archive, album)
 
     def _organize_with_client(
@@ -705,10 +874,16 @@ class GooglePhotosWebService:
             raise GooglePhotosWebError("Album name must be 500 characters or fewer")
         return title
 
-    def _ensure_album(self, client: object, payloads: object, title: str) -> dict:
-        exact = [
-            album for album in self._list_albums(client, payloads) if album["title"].casefold() == title.casefold()
-        ]
+    def _ensure_album(self, client: object, payloads: object, title: str, *, private_only: bool = False) -> dict:
+        def matching_albums():
+            matches = [
+                album for album in self._list_albums(client, payloads) if album["title"].casefold() == title.casefold()
+            ]
+            if private_only and matches and (len(matches) != 1 or matches[0].get("shared")):
+                raise GooglePhotosWebError("The album name is shared or ambiguous. No items were added or archived.")
+            return matches
+
+        exact = matching_albums()
         if exact:
             return exact[0]
 
@@ -718,9 +893,7 @@ class GooglePhotosWebService:
             raise GooglePhotosWebError(f"Could not create the Google Photos album: {exc}") from exc
 
         for attempt in range(5):
-            exact = [
-                album for album in self._list_albums(client, payloads) if album["title"].casefold() == title.casefold()
-            ]
+            exact = matching_albums()
             if exact:
                 return exact[0]
             if attempt < 4:

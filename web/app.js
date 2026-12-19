@@ -29,7 +29,7 @@
   };
 
   const el = (id) => document.getElementById(id);
-  const views = ['pair', 'setup', 'library', 'shoot', 'import', 'drives', 'gphotos', 'review', 'ipad', 'cloud'];
+  const views = ['pair', 'setup', 'library', 'shoot', 'import', 'drives', 'review', 'ipad', 'cloud'];
   const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const plural = (count, word, many = `${word}s`) => `${count} ${count === 1 ? word : many}`;
   const bytes = (value) => {
@@ -44,9 +44,11 @@
     const match = /^(\d{4})[:-](\d\d)[:-](\d\d)[ T](\d\d):(\d\d):(\d\d)/.exec(value || '');
     if (!match) return null;
     const [, y, mo, d, h, mi, sec] = match.map(Number);
-    return new Date(y, mo - 1, d, h, mi, sec);
+    // Preserve camera wall time even during a DST gap on the viewing device.
+    return new Date(Date.UTC(y, mo - 1, d, h, mi, sec));
   };
-  const day = (value) => captureDate(value)?.toLocaleDateString() ?? '';
+  const day = (value) => captureDate(value)?.toLocaleDateString(undefined, {timeZone: 'UTC'}) ?? '';
+  const captureLabel = (value) => captureDate(value)?.toLocaleString(undefined, {timeZone: 'UTC'});
 
   // ``action`` ({label, run}) adds a button, such as Undo, and keeps the toast up longer.
   function toast(message, isError = false, action = null) {
@@ -104,14 +106,15 @@
     if (!state.token) return show('pair');
     if (!state.library) await loadLibrary();
     if (!state.library.configured) return show('setup');
+    // Keep existing Google Photos bookmarks on the unified Import page.
+    if (location.hash === '#gphotos') history.replaceState(null, '', '#import');
     const [view, arg] = (location.hash.slice(1) || 'library').split('/');
     if (view === 'shoot' && arg) { show('shoot'); return openShoot(arg); }
     if (!views.includes(view) || view === 'pair' || view === 'setup') return show('library');
     show(view);
     if (view === 'library') renderLibrary();
-    if (view === 'import') renderImport();
+    if (view === 'import') return showImport(arg);
     if (view === 'drives') loadDrive();
-    if (view === 'gphotos') loadGPhotos();
     if (view === 'review') loadReview();
     if (view === 'ipad') loadIpad();
     if (view === 'cloud') loadCloud();
@@ -301,7 +304,7 @@
     el('send-ipad').disabled = !count;
     el('reject-selected').disabled = !count;
     el('reject-selected').textContent = state.filter === 'rejected' ? 'Restore' : 'Reject';
-    document.querySelectorAll('.photo-card').forEach((card) => card.classList.toggle('selected', state.selected.has(card.dataset.id)));
+    el('photo-grid').querySelectorAll('.photo-card').forEach((card) => card.classList.toggle('selected', state.selected.has(card.dataset.id)));
   }
 
   document.querySelectorAll('[data-filter]').forEach((button) => button.addEventListener('click', () => {
@@ -521,7 +524,7 @@
   function renderPhoto() {
     const photo = state.photo;
     el('photo-title').textContent = photo.stem;
-    el('photo-meta').textContent = [captureDate(photo.capture_time)?.toLocaleString() ?? '', photo.model, photo.origin !== 'other' ? photo.origin : ''].filter(Boolean).join(' · ');
+    el('photo-meta').textContent = [captureLabel(photo.capture_time) ?? '', photo.model, photo.origin !== 'other' ? photo.origin : ''].filter(Boolean).join(' · ');
     const order = {original: 0, live: 1, edit: 2, project: 3, sidecar: 4, copy: 5};
     const files = [...photo.files].sort((a, b) => order[a.role] - order[b.role] || (a.edit || 0) - (b.edit || 0));
     el('version-list').innerHTML = files.map((file) => `
@@ -596,7 +599,7 @@
       el('browse-current').textContent = result.current || 'Choose a drive';
       el('browse-choose').disabled = !result.current;
       el('browse-crumbs').innerHTML = result.breadcrumbs.map((crumb) => `<button type="button" data-path="${escapeHtml(crumb.path)}">${escapeHtml(crumb.name)}</button>`).join('<span>›</span>');
-      const up = result.parent !== null && result.current ? `<li><button type="button" data-path="${escapeHtml(result.parent)}">↑ Up</button></li>` : (result.current ? '<li><button type="button" data-path="">↑ Drives</button></li>' : '');
+      const up = result.parent !== null && result.current ? `<li><button type="button" data-path="${escapeHtml(result.parent)}">↑ Up</button></li>` : (result.current ? '<li><button type="button" data-path="">↑ Local drives</button></li>' : '');
       el('browse-list').innerHTML = up + result.directories.map((dir) => `<li><button type="button" data-path="${escapeHtml(dir.path)}">${escapeHtml(dir.name || dir.path)}</button></li>`).join('');
     } catch (error) {
       if (path) return browse('');
@@ -616,6 +619,20 @@
 
   // -- Import ---------------------------------------------------------------------------------
 
+  el('import-from').addEventListener('change', (event) => {
+    location.hash = event.target.value === 'folder' ? 'import/folder' : 'import';
+  });
+
+  function showImport(source) {
+    const folder = source === 'folder';
+    el('import-from').value = folder ? 'folder' : 'google';
+    el('import-folder').classList.toggle('hidden', !folder);
+    el('import-google').classList.toggle('hidden', folder);
+    el('gp-source-actions').classList.toggle('hidden', folder);
+    if (folder) return renderImport();
+    return loadGPhotos();
+  }
+
   function shootOptions(select) {
     const current = select.value;
     select.innerHTML = '<option value="">New shoot…</option>' + state.library.shoots.map((shoot) => `<option value="${shoot.id}">${escapeHtml(shoot.name)}</option>`).join('');
@@ -624,12 +641,9 @@
 
   function renderImport() {
     shootOptions(el('import-shoot'));
-    shootOptions(el('picker-shoot'));
     el('import-shoot-name').classList.toggle('hidden', Boolean(el('import-shoot').value));
-    el('picker-shoot-name').classList.toggle('hidden', Boolean(el('picker-shoot').value));
   }
   el('import-shoot').addEventListener('change', renderImport);
-  el('picker-shoot').addEventListener('change', renderImport);
 
   function shootChoice(select, input) {
     return select.value ? {shoot_id: select.value} : {shoot_name: input.value.trim()};
@@ -637,7 +651,7 @@
 
   function describeImport(report) {
     const counts = report.counts || {};
-    const labels = {new: 'new photos', original: 'extra originals (RAW/JPEG pairs)', edit: 'edits filed with their originals', copy: 'lower-quality copies set aside', duplicate: 'already in the library', review: 'waiting for review', sidecar: 'sidecars', project: 'project files', loose: 'loose files', ignored: 'ignored'};
+    const labels = {new: 'new items', original: 'extra originals (RAW/JPEG pairs)', edit: 'edits filed with their originals', copy: 'lower-quality copies set aside', duplicate: 'already in the library', review: 'waiting for review', sidecar: 'sidecars', project: 'project files', loose: 'loose files', ignored: 'ignored'};
     const lines = Object.entries(counts).map(([key, value]) => `<li>${value} ${escapeHtml(labels[key] || key)}</li>`);
     if (report.failed?.length) lines.push(`<li class="error-text">${report.failed.length} failed: ${escapeHtml(report.failed.slice(0, 3).map((f) => `${f.name} (${f.error})`).join(', '))}</li>`);
     return `<ul>${lines.join('') || '<li>Nothing new.</li>'}</ul>`;
@@ -667,38 +681,6 @@
       ? '<p class="notice ok">Safe to wipe: every file is in the library and backed up.</p>'
       : `<p class="notice warn">Not yet safe to wipe.</p>`;
     el('import-result').innerHTML = `${verdict}<ul><li>${result.imported} of ${result.total} files are in the library</li><li>${result.backed_up} backed up to Drive or Google Photos</li>${result.not_imported.length ? `<li>Not imported: ${escapeHtml(result.not_imported.slice(0, 8).join(', '))}${result.not_imported.length > 8 ? '…' : ''}</li>` : ''}</ul>`;
-  }));
-
-  function describePickerFiling(google) {
-    if (!google) return '';
-    const parts = [];
-    if (google.archived) parts.push(`<p class="notice ok">${plural(google.archived, 'photo')} added to the “${escapeHtml(google.album)}” album and archived in Google Photos, so the picker won't offer them again.</p>`);
-    if (google.not_found.length) parts.push(`<p class="muted">Couldn't find these in Google Photos to archive, so they were left as they are: ${google.not_found.map(escapeHtml).join(', ')}</p>`);
-    if (google.error) parts.push(`<p class="error-text">${escapeHtml(google.error)}</p>`);
-    return parts.join('');
-  }
-
-  el('picker-start').addEventListener('click',() => guarded(el('picker-start'), async () => {
-    const choice = shootChoice(el('picker-shoot'), el('picker-shoot-name'));
-    if (!choice.shoot_id && !choice.shoot_name) throw new Error('Choose a shoot or name a new one first');
-    const session = await post('/api/photos/picker');
-    window.open(session.picker_uri, '_blank', 'noopener');
-    el('picker-result').innerHTML = '<p class="muted">Choose photos in the Google Photos tab, then press Done there. Waiting…</p>';
-    for (let attempt = 0; attempt < 360; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 5000));
-      const status = await api(`/api/photos/picker/${session.id}`);
-      if (status.ready) {
-        const task = await post(`/api/photos/picker/${session.id}/import`, choice);
-        el('picker-result').innerHTML = '<p class="muted">Downloading the chosen photos…</p>';
-        watchTask(task, async (done) => {
-          await loadLibrary();
-          renderImport();
-          el('picker-result').innerHTML = done.state === 'done' ? describeImport(done.result) + describePickerFiling(done.result.google) + `<a href="#shoot/${done.result.shoot_id}">Open the shoot →</a>` : `<p class="error-text">${escapeHtml(done.error)}</p>`;
-        });
-        return;
-      }
-    }
-    el('picker-result').innerHTML = '<p class="error-text">The picker timed out. Start again.</p>';
   }));
 
   // -- Review -----------------------------------------------------------------------------------
@@ -808,19 +790,25 @@
 
   // -- Cloud --------------------------------------------------------------------------------------
 
+  let cloudRequest = 0;
   async function loadCloud() {
-    const status = await api('/api/google/status');
+    const request = ++cloudRequest;
+    const [status, plan] = await Promise.all([
+      api('/api/google/status'),
+      api('/api/photos/cleanup').catch(() => null),
+    ]);
+    if (request !== cloudRequest) return;
     const account = status.account;
     el('google-account-state').textContent = !account.configured
       ? 'Add Google OAuth credentials (google-oauth-client.json) next to Kira to enable backup and uploads.'
-      : account.connected ? (account.needs_consent ? 'Connected, but Kira needs extra permissions. Click Connect again.' : 'Connected for Drive backup, Photos uploads and the Photos picker.') : 'Not connected.';
+      : account.connected ? (account.needs_consent ? 'Connected, but Kira needs extra permissions. Click Reconnect.' : 'Connected for Drive backup and Photos uploads.') : 'Not connected.';
     el('google-connect').textContent = account.connected ? 'Reconnect' : 'Connect Google';
     el('google-connect').disabled = !account.configured;
     el('google-disconnect').classList.toggle('hidden', !account.connected);
     const drive = status.drive;
     el('drive-facts').innerHTML = `
       <dt>Backed up</dt><dd>${drive.backed_up ?? 0} files</dd>
-      <dt>Waiting</dt><dd>${drive.pending ?? 0} files${drive.pending_bytes ? ` (${bytes(drive.pending_bytes)})` : ''}</dd>
+      <dt>Pending backup</dt><dd>${drive.pending ?? 0} files${drive.pending_bytes ? ` (${bytes(drive.pending_bytes)})` : ''}</dd>
       <dt>Last run</dt><dd>${escapeHtml(when(drive.last_run))}</dd>
       ${drive.last_error ? `<dt>Last problem</dt><dd class="error-text">${escapeHtml(drive.last_error)}</dd>` : ''}
       ${status.missing ? `<dt>Missing locally</dt><dd class="error-text">${status.missing} files</dd>` : ''}`;
@@ -828,20 +816,23 @@
     el('drive-restore').classList.toggle('hidden', !status.missing);
     const photos = status.photos;
     el('photos-facts').innerHTML = `
-      <dt>Finals to upload</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` (${photos.skipped_finals} can't be uploaded, e.g. RAW)` : ''}</dd>
+      <dt>Finals to upload</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` · ${photos.skipped_finals} unsupported` : ''}</dd>
       <dt>Web session</dt><dd>${photos.web_signed_in ? `signed in${photos.web.account ? ` as ${escapeHtml(photos.web.account)}` : ''}` : 'not signed in'}</dd>
       <dt>Last check</dt><dd>${escapeHtml(when(photos.last_check))}</dd>
-      ${photos.phone_not_in_photos ? `<dt>Phone photos not in Google Photos</dt><dd class="error-text">${photos.phone_not_in_photos} (kept on Drive instead)</dd>` : ''}`;
+      ${photos.phone_not_in_photos ? `<dt>Phone originals without an exact match</dt><dd>${photos.phone_not_in_photos} eligible for Drive backup</dd>` : ''}`;
     el('photos-upload').disabled = !photos.upload_connected || !photos.pending_finals;
     el('photos-check').disabled = !photos.web_signed_in;
     el('cleanup-plan').disabled = !photos.web_signed_in;
     el('web-signin').textContent = photos.web_signed_in ? 'Sign out of Photos web' : 'Sign in to Photos web';
     const warn = (drive.pending || 0) + (status.missing || 0);
     setBadge('cloud-badge', warn);
-    const plan = await api('/api/photos/cleanup');
-    state.cleanup = plan.items || [];
-    state.cleanupChosen = new Set(state.cleanup.map((item) => item.media_key));
+    // A backup or upload can refresh Cloud while the user is choosing what to archive.
+    const previous = new Set(state.cleanup.map((item) => item.media_key));
+    state.cleanup = plan?.items || [];
+    state.cleanupChosen = new Set(state.cleanup.map((item) => item.media_key)
+      .filter((key) => !previous.has(key) || state.cleanupChosen.has(key)));
     renderCleanup();
+    if (!plan) el('cleanup-list').textContent = 'Could not load the saved selection. Click Find copies to try again.';
   }
 
   function renderCleanup() {
@@ -921,7 +912,7 @@
   cloudTask(el('drive-backup'), '/api/backup/run', 'drive-result', (r) => `<p class="notice ok">${r.uploaded} uploaded, ${r.moved} moved on Drive.</p>${failures(r)}`);
   cloudTask(el('drive-restore'), '/api/backup/restore', 'drive-result', (r) => `<p class="notice ok">${r.restored} files restored from Drive.</p>${failures(r)}`);
   cloudTask(el('photos-upload'), '/api/photos/upload-finals', 'photos-result', (r) => `<p class="notice ok">${r.uploaded} Finals uploaded to their shoot albums.</p>${r.skipped.length ? `<p class="muted">${r.skipped.length} skipped: ${escapeHtml(r.skipped.slice(0, 3).map((s) => `${s.file} (${s.reason})`).join(', '))}</p>` : ''}${failures(r)}`);
-  cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Checked ${r.checked} files; Google Photos holds ${r.present}.</p>${r.phone_not_in_photos ? `<p class="notice warn">${r.phone_not_in_photos} phone photos aren't in Google Photos as exact copies, so Drive backup keeps them.</p>` : ''}`);
+  cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Google Photos matched ${r.present} of ${r.checked} files exactly.</p>${r.phone_not_in_photos ? `<p class="notice warn">${plural(r.phone_not_in_photos, 'phone original')} without an exact match. Drive backup includes these files.</p>` : ''}`);
 
   el('cleanup-plan').addEventListener('click', () => guarded(el('cleanup-plan'), async () => {
     const task = await post('/api/photos/cleanup/plan');
@@ -930,7 +921,7 @@
       if (done.state !== 'done') { el('cleanup-list').innerHTML = `<p class="error-text">${escapeHtml(done.error)}</p>`; return; }
       state.cleanup = done.result.items;
       state.cleanupChosen = new Set(state.cleanup.map((item) => item.media_key));
-      if (!state.cleanup.length) { el('cleanup-list').innerHTML = '<p class="notice ok">Nothing to hide. Google Photos only shows your Finals.</p>'; el('cleanup-actions').classList.add('hidden'); return; }
+      if (!state.cleanup.length) { el('cleanup-list').innerHTML = '<p class="notice ok">No matching copies found to archive.</p>'; el('cleanup-actions').classList.add('hidden'); return; }
       renderCleanup();
     });
   }));
@@ -998,7 +989,7 @@
       const roots = await api('/api/browse?path=');
       state.drive = null;
       el('drive-crumbs').innerHTML = '';
-      el('drive-title').textContent = 'Drives';
+      el('drive-title').textContent = 'Local drives';
       el('drive-summary').textContent = 'Look through a card or any folder without importing it. Kira shows which files the library already has and which repeat on the same drive. Nothing on the drive is moved.';
       el('drive-folders').innerHTML = roots.directories.map((dir) => folderCard({name: dir.name, path: dir.path})).join('');
       el('drive-grid').innerHTML = '';
@@ -1034,7 +1025,7 @@
     const drive = state.drive;
     const sum = drive.summary;
     el('drive-path').value = drive.current;
-    const parents = [{name: '← Drives', path: ''}, ...drive.breadcrumbs.slice(0, -1)];
+    const parents = [{name: '← Local drives', path: ''}, ...drive.breadcrumbs.slice(0, -1)];
     el('drive-crumbs').innerHTML = parents.map((crumb) => `<button type="button" data-drive-path="${escapeHtml(crumb.path)}">${escapeHtml(crumb.name)}</button>`).join('<span>›</span>');
     el('drive-title').textContent = drive.breadcrumbs.at(-1)?.name || drive.current;
     const unchecked = sum.files - sum.checked;
@@ -1168,7 +1159,7 @@
 
   el('drive-import').addEventListener('click', () => {
     el('import-source').value = state.drivePath;
-    location.hash = 'import';
+    location.hash = 'import/folder';
   });
 
   // -- Google Photos ----------------------------------------------------------------------------
@@ -1190,14 +1181,49 @@
     counts.library ? `${counts.library} in library` : '',
   ].filter(Boolean).join(' · ');
 
+  // Selection spans months and filters. Only the explicit selection goes to the server.
+  const gpChosen = new Map();
+
+  function describeGoogleFiling(google) {
+    if (!google) return '';
+    const parts = [];
+    if (google.archived) parts.push(`<p class="notice ok">${plural(google.archived, 'item')} filed in “${escapeHtml(google.album)}” and archived in Google Photos.</p>`);
+    if (google.not_found.length) parts.push(`<p class="muted">${plural(google.not_found.length, 'item')} left unchanged in Google Photos because no unique match was found.</p>`);
+    if (google.error) parts.push(`<p class="error-text">Google Photos filing: ${escapeHtml(google.error)}</p>`);
+    return parts.join('');
+  }
+
+  let gpAnchor = null;
+  let gpDownload = null;
+  let gpRetryShoot = '';
+  let gpRequest = 0;
   async function loadGPhotos() {
-    const params = new URLSearchParams({month: state.gpMonth, status: state.gpFilter});
+    const request = ++gpRequest;
+    // Keep Select all from acting on the previous filter while the next grid loads.
+    el('gp-select-all').disabled = true;
+    el('gp-grid').inert = true;
+    const params = new URLSearchParams({month: state.gpMonth, status: state.gpFilter, kind: el('gp-kind').value});
     try {
-      state.gp = await api(`/api/gphotos/index?${params}`);
+      const result = await api(`/api/gphotos/index?${params}`);
+      if (request !== gpRequest) return;
+      state.gp = result;
+      gpAnchor = null;
+      for (const item of result.items) {
+        if (!gpChosen.has(item.media_key)) continue;
+        if (item.selectable) gpChosen.set(item.media_key, item);
+        else gpChosen.delete(item.media_key);
+      }
     } catch (error) {
+      if (request !== gpRequest) return;
+      el('gp-grid').replaceChildren();
+      el('gp-months').replaceChildren();
+      el('gp-more-row').classList.add('hidden');
+      el('gp-summary').textContent = 'Could not load this view. Refresh the grid or change the filters to try again.';
       return toast(error.message, true);
     }
     renderGPhotos();
+    el('gp-select-all').disabled = false;
+    el('gp-grid').inert = false;
   }
 
   function openGPMonth(month) {
@@ -1211,26 +1237,29 @@
     const gp = state.gp;
     const scanned = Boolean(gp.scanned_at);
     el('gp-signin').classList.toggle('hidden', gp.web.connected);
-    el('gp-scan').disabled = !gp.web.connected;
-    el('gp-scan').textContent = scanned ? 'Scan again' : 'Scan Google Photos';
-    setBadge('gphotos-badge', gp.totals.missing);
+    el('gp-scan').classList.toggle('hidden', !gp.web.connected);
+    el('gp-scan').classList.toggle('primary-button', !scanned);
+    el('gp-scan').classList.toggle('quiet-button', scanned);
+    el('gp-scan').textContent = scanned ? 'Refresh grid' : 'Scan Google Photos';
+    setBadge('gphotos-badge', gp.total_missing ?? gp.totals.missing);
     const inMonth = state.gpMonth && state.gpMonth !== 'all';
     el('gp-crumbs').innerHTML = inMonth ? '<button type="button" data-gp-month="">← Google Photos</button>' : '';
-    el('gp-title').textContent = inMonth ? monthName(state.gpMonth) : 'Google Photos';
+    el('gp-title').classList.toggle('hidden', !inMonth);
+    el('gp-title').textContent = inMonth ? monthName(state.gpMonth) : '';
     const month = gp.months.find((item) => item.month === state.gpMonth);
     const totals = inMonth ? month || {items: 0} : gp.totals;
-    el('gp-summary').textContent = !gp.web.connected && !scanned
-      ? 'Sign in to Photos web, then scan to see which Google Photos items the library doesn\'t have yet.'
+    el('gp-summary').textContent = !gp.web.connected
+      ? (scanned ? 'Sign in to Photos web to download from this grid.' : 'Sign in to Photos web to scan for photos and videos.')
       : !scanned
-        ? 'Scan to see which Google Photos items the library doesn\'t have yet.'
+        ? 'Scan to see which Google Photos items are missing from Kira.'
         : `${plural(totals.items, 'item')}${gpCounts(totals) ? ` · ${gpCounts(totals)}` : ''} · scanned ${when(gp.scanned_at)}`;
-    el('gp-toolbar').classList.toggle('hidden', !gp.totals.items);
+    el('gp-filters').classList.toggle('hidden', !scanned);
 
     // Month cards when nothing narrower is open; a filter hides months without such items.
     const months = state.gpMonth ? [] : gp.months.filter((item) => !state.gpFilter || item[state.gpFilter]);
     el('gp-months').innerHTML = months.map((item) => {
       const cover = item.cover ? `<img loading="lazy" src="${escapeHtml(gpThumb(item.cover))}" alt="" onerror="${noCover()}">` : '<div class="no-cover"></div>';
-      return `<a class="shoot-card" href="#gphotos" data-gp-month="${escapeHtml(item.month)}">${cover}<div class="shoot-card-body"><b>${escapeHtml(monthName(item.month))}</b><span class="muted">${escapeHtml(plural(item.items, 'item'))}</span><span class="muted">${escapeHtml(gpCounts(item))}</span></div></a>`;
+      return `<a class="shoot-card" href="#import" data-gp-month="${escapeHtml(item.month)}">${cover}<div class="shoot-card-body"><b>${escapeHtml(monthName(item.month))}</b><span class="muted">${escapeHtml(plural(item.items, 'item'))}</span><span class="muted">${escapeHtml(gpCounts(item))}</span></div></a>`;
     }).join('');
 
     const items = state.gpMonth ? gp.items : [];
@@ -1242,17 +1271,155 @@
     el('gp-grid').innerHTML = items.slice(0, limit).map((item, index) => {
       const label = item.file_name.includes('.') ? item.file_name.split('.').pop().toUpperCase() : '';
       const image = item.thumbnail ? `<img loading="lazy" src="${escapeHtml(gpThumb(item.media_key))}" alt="" onerror="${noCover(label)}">` : `<div class="no-cover">${escapeHtml(label)}</div>`;
-      const badges = [gpStatus[item.status] || '', item.video ? '<span class="pill">Video</span>' : '', item.archived ? '<span class="pill" title="Archived in Google Photos">Archived</span>' : ''].join('');
+      const badges = [item.pending_review ? '<span class="pill">In review</span>' : gpStatus[item.status] || '', item.video ? '<span class="pill">Video</span>' : '', item.archived ? '<span class="pill" title="Archived in Google Photos">Archived</span>' : ''].join('');
+      const select = item.selectable ? `<button type="button" class="select-box" data-gp-select="${index}" aria-label="Select ${escapeHtml(item.file_name)}"></button>` : '';
       return `<div class="photo-card">
-        <button type="button" class="photo-open" data-gp-item="${index}">${image}</button>
+        ${select}
+        <button type="button" class="photo-open" data-gp-item="${index}" aria-label="Preview ${escapeHtml(item.file_name)}">${image}</button>
         <div class="photo-caption"><span title="${escapeHtml(item.file_name)}">${escapeHtml(item.file_name || 'Unnamed')}</span><span class="muted">${escapeHtml(day(item.local_time))}</span></div>
         <div class="photo-badges">${badges}</div>
       </div>`;
     }).join('');
+    updateGPSelection();
     const nothing = state.gpMonth ? !items.length : !months.length;
     el('gp-empty').classList.toggle('hidden', !scanned || !nothing);
-    el('gp-empty').textContent = state.gpFilter === 'missing' ? 'Everything here is in the library.' : 'Nothing here.';
+    el('gp-empty').textContent = state.gpFilter || el('gp-kind').value ? 'No items match these filters.' : 'Nothing here.';
   }
+
+  function updateGPSelection() {
+    const busy = Boolean(gpDownload);
+    const count = gpChosen.size;
+    el('gp-toolbar').classList.toggle('hidden', !state.gp.scanned_at && !count && !busy);
+    el('gp-count').classList.toggle('hidden', !state.gp.totals.items);
+    const available = state.gpShown.filter((item) => item.selectable);
+    const all = available.every((item) => gpChosen.has(item.media_key));
+    const selectAll = el('gp-select-all');
+    selectAll.classList.toggle('hidden', busy || !available.length);
+    selectAll.textContent = `${all ? 'Deselect' : 'Select'} all (${available.length})`;
+    selectAll.title = 'All available photos and videos in this filtered view, including those below Show more';
+    el('gp-clear').classList.toggle('hidden', busy || !count);
+    el('gp-stop').classList.toggle('hidden', !busy);
+    el('gp-add').disabled = busy || !count || !state.gp.web.connected;
+    el('gp-add').classList.toggle('hidden', !count && !busy);
+    el('gp-add').textContent = busy ? 'Downloading…' : `Review import (${count})`;
+    el('gp-scan').disabled = busy || !state.gp.web.connected;
+    el('gp-grid').querySelectorAll('[data-gp-select]').forEach((button) => {
+      const selected = gpChosen.has(state.gpShown[Number(button.dataset.gpSelect)].media_key);
+      button.closest('.photo-card').classList.toggle('selected', selected);
+      button.setAttribute('aria-pressed', String(selected));
+      button.disabled = busy;
+    });
+  }
+
+  function toggleGP(item, range = false) {
+    if (!item.selectable || gpDownload) return;
+    const from = range && gpAnchor ? state.gpShown.indexOf(gpAnchor) : -1;
+    const to = state.gpShown.indexOf(item);
+    if (from >= 0 && to >= 0) {
+      for (const photo of state.gpShown.slice(Math.min(from, to), Math.max(from, to) + 1)) {
+        if (photo.selectable) gpChosen.set(photo.media_key, photo);
+      }
+    } else if (gpChosen.has(item.media_key)) gpChosen.delete(item.media_key);
+    else gpChosen.set(item.media_key, item);
+    gpAnchor = item;
+    updateGPSelection();
+  }
+
+  el('gp-select-all').addEventListener('click', () => {
+    const available = state.gpShown.filter((item) => item.selectable);
+    const all = available.every((item) => gpChosen.has(item.media_key));
+    for (const item of available) {
+      if (all) gpChosen.delete(item.media_key);
+      else gpChosen.set(item.media_key, item);
+    }
+    gpAnchor = null;
+    updateGPSelection();
+  });
+  el('gp-clear').addEventListener('click', () => {
+    gpChosen.clear();
+    gpRetryShoot = '';
+    gpAnchor = null;
+    updateGPSelection();
+  });
+
+  function gpDestination() {
+    const existing = Boolean(el('gp-target').value);
+    el('gp-new').classList.toggle('hidden', existing);
+    el('gp-name').disabled = existing;
+    el('gp-year').disabled = existing;
+  }
+  el('gp-target').addEventListener('change', gpDestination);
+  el('gp-add').addEventListener('click', () => guarded(el('gp-add'), async () => {
+    await loadLibrary();
+    if (!state.library.online) throw new Error('Connect your library drive before downloading.');
+    const chosen = [...gpChosen.values()];
+    if (!chosen.length) return;
+    const years = new Set(chosen.map((item) => item.local_time.slice(0, 4)).filter(Boolean));
+    const videos = chosen.filter((item) => item.video).length;
+    const photos = chosen.length - videos;
+    const similar = chosen.filter((item) => item.status === 'similar').length;
+    const size = chosen.reduce((sum, item) => sum + item.size, 0);
+    const estimated = chosen.some((item) => item.video && !item.original_quality);
+    el('gp-import-summary').textContent = [
+      photos && plural(photos, 'photo'),
+      videos && plural(videos, 'video'),
+      estimated ? `About ${bytes(size)} (Storage saver video sizes may vary)` : bytes(size),
+      similar && plural(similar, 'alternate version'),
+    ].filter(Boolean).join(' · ');
+    el('gp-import-files').innerHTML = chosen.map((item) =>
+      `<li>${escapeHtml(item.file_name)} · ${item.video ? 'Video' : 'Photo'} · ${escapeHtml(day(item.local_time))}</li>`
+    ).join('');
+    el('gp-organize').checked = false;
+    el('gp-organize').disabled = !state.gp.web.connected;
+    el('gp-organize-hint').textContent = state.gp.web.connected
+      ? 'Archive hides items from the main Google Photos timeline. Files waiting for review stay unchanged.'
+      : 'Sign in to Photos web to use album filing and Archive.';
+    const target = el('gp-target');
+    target.innerHTML = '<option value="">New shoot…</option>' + state.library.shoots.map((shoot) =>
+      `<option value="${shoot.id}">${escapeHtml(shoot.year)} / ${escapeHtml(shoot.name)}</option>`).join('');
+    if (gpRetryShoot && state.library.shoots.some((s) => s.id === gpRetryShoot)) target.value = gpRetryShoot;
+    el('gp-name').value = '';
+    el('gp-year').value = years.size === 1 ? [...years][0] : String(new Date().getFullYear());
+    gpDestination();
+    el('gp-import-dialog').showModal();
+  }));
+
+  el('gp-import-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (gpDownload) return;
+    guarded(el('gp-confirm'), async () => {
+      const choice = shootChoice(el('gp-target'), el('gp-name'));
+      if (!choice.shoot_id) choice.year = el('gp-year').value;
+      if (el('gp-organize').checked) choice.organize = true;
+      const task = await post('/api/gphotos/import', {...choice, media_keys: [...gpChosen.keys()]});
+      gpDownload = task.id;
+      el('gp-import-dialog').close();
+      el('gp-stop').disabled = false;
+      const result = el('gp-import-result');
+      result.innerHTML = '<p class="muted">Downloading to your library… You can keep using Kira.</p>';
+      updateGPSelection();
+      watchTask(task, async (done) => {
+        gpDownload = null;
+        const report = done.result;
+        for (const key of report?.completed || []) gpChosen.delete(key);
+        const remaining = gpChosen.size;
+        gpRetryShoot = remaining ? report?.shoot_id || '' : '';
+        const error = done.error || report?.error || (done.state === 'cancelled' ? 'Download stopped.' : '');
+        result.innerHTML = (error ? `<p class="error-text">${escapeHtml(error)}</p>` : '') +
+          (report ? describeImport(report) + describeGoogleFiling(report.google) : '') +
+          Object.entries(report?.shoots || {}).map(([id, name]) =>
+            `<a href="#shoot/${encodeURIComponent(id)}">Open ${escapeHtml(name)} →</a> `).join('') +
+          (report?.counts?.review ? '<a href="#review">Review matches →</a>' : '') +
+          (remaining ? '<p class="muted">Unfinished items are still selected for retry.</p>' : '');
+        updateGPSelection();
+        toast(error || report?.google?.error || (remaining ? 'Some items need a retry.' : 'Download complete'), Boolean(error || remaining || report?.google?.error));
+        await Promise.all([loadLibrary(), loadGPhotos()]);
+      });
+    });
+  });
+  el('gp-stop').addEventListener('click', () => guarded(el('gp-stop'), async () => {
+    if (gpDownload) await post(`/api/tasks/${gpDownload}/cancel`);
+  }));
 
   function openGPItem(item) {
     el('gp-item-title').textContent = item.file_name || 'Unnamed';
@@ -1264,26 +1431,57 @@
     }[item.status] || 'Not compared yet.';
     el('gp-item-facts').innerHTML = `
       <dt>Status</dt><dd>${escapeHtml(status)}</dd>
-      <dt>Taken</dt><dd>${escapeHtml(captureDate(item.local_time)?.toLocaleString() ?? 'unknown')}</dd>
+      <dt>Taken</dt><dd>${escapeHtml(captureLabel(item.local_time) ?? 'unknown')}</dd>
       <dt>File</dt><dd>${item.size ? bytes(item.size) : 'size unknown'} · ${item.width}×${item.height}${item.video ? ' · video' : ''}</dd>
       <dt>Stored as</dt><dd>${item.original_quality ? 'Original quality' : 'Storage saver (compressed by Google)'}${item.archived ? ' · archived' : ''}${item.owned ? '' : ' · shared with you'}</dd>`;
-    el('gp-image').src = item.thumbnail ? gpThumb(item.media_key, 1600) : '';
+    const poster = item.thumbnail ? gpThumb(item.media_key, 1600) : '';
+    const video = item.video && item.thumbnail && state.gp.web.connected
+      ? withToken(`/api/gphotos/video?key=${encodeURIComponent(item.media_key)}`) : '';
+    setViewer(el('gp-viewer'), poster, video);
     el('gp-open').href = `https://photos.google.com/photo/${encodeURIComponent(item.media_key)}`;
     el('gp-shoot').classList.toggle('hidden', !where);
     if (where) el('gp-shoot').href = `#shoot/${where.shoot_id}`;
+    const toggle = el('gp-toggle');
+    toggle.classList.toggle('hidden', !item.selectable || Boolean(gpDownload));
+    toggle.textContent = `${gpChosen.has(item.media_key) ? 'Deselect' : 'Select'} ${item.video ? 'video' : 'photo'}`;
+    toggle.onclick = () => { toggleGP(item); el('gp-dialog').close(); };
+    el('gp-hint').textContent = item.pending_review ? 'Already downloaded. Open Review to finish filing this item.'
+      : item.status === 'library' ? 'This item is already in your library.'
+      : !item.selectable ? 'File details are unavailable or the format is unsupported. Try refreshing the grid.'
+      : item.video ? 'Playback streams from Google Photos. Select the video to include it in your import.'
+        : 'This image is a Google Photos preview.';
     el('gp-dialog').showModal();
   }
 
+  el('gp-dialog').addEventListener('close', () => {
+    const player = el('gp-viewer').querySelector('video');
+    if (player.hasAttribute('src')) {
+      player.onerror = null;
+      player.removeAttribute('src');
+      player.load();
+    }
+  });
   el('gp-shoot').addEventListener('click', () => el('gp-dialog').close());
 
-  el('view-gphotos').addEventListener('click', (event) => {
+  el('gp-grid').addEventListener('mousedown', (event) => { if (event.shiftKey) event.preventDefault(); });
+  el('import-google').addEventListener('click', (event) => {
+    const select = event.target.closest('[data-gp-select]');
+    if (select) return toggleGP(state.gpShown[Number(select.dataset.gpSelect)], event.shiftKey);
     const month = event.target.closest('[data-gp-month]');
     if (month) {
       event.preventDefault();
       return openGPMonth(month.dataset.gpMonth);
     }
     const item = event.target.closest('[data-gp-item]');
-    if (item) openGPItem(state.gpShown[Number(item.dataset.gpItem)]);
+    if (item) {
+      const photo = state.gpShown[Number(item.dataset.gpItem)];
+      if (event.shiftKey || event.ctrlKey || event.metaKey) return toggleGP(photo, event.shiftKey);
+      openGPItem(photo);
+    }
+  });
+  el('gp-kind').addEventListener('change', () => {
+    state.gpLimit = DRIVE_PAGE;
+    loadGPhotos();
   });
   document.querySelectorAll('[data-gp-scope]').forEach((button) => button.addEventListener('click', () => openGPMonth(button.dataset.gpScope === 'all' ? 'all' : '')));
   document.querySelectorAll('[data-gp-filter]').forEach((button) => button.addEventListener('click', () => {
@@ -1328,14 +1526,18 @@
     for (const [id, entry] of [...state.watched]) {
       try {
         const task = await api(`/api/tasks/${id}`);
+        if (!state.watched.has(id)) continue;
         entry.task = task;
         if (task.state !== 'running') {
           state.watched.delete(id);
           if (task.state === 'failed') toast(`${task.title}: ${task.error}`, true);
           await entry.onDone(task);
         }
-      } catch {
+      } catch (error) {
+        if (!state.watched.has(id)) continue;
+        if (!error.status || error.status >= 500) continue;
         state.watched.delete(id);
+        await entry.onDone({...entry.task, state: 'failed', error: error.message});
       }
     }
     renderTasks();

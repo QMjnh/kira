@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import tempfile
 import threading
@@ -180,6 +182,121 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.service.close()
         self.temp.cleanup()
+
+    def test_original_download_checks_identity_type_size_and_quality(self) -> None:
+        payload = b"original"
+        digest = base64.urlsafe_b64encode(hashlib.sha1(payload).digest()).decode().rstrip("=")
+        item = {"media_key": "a", "dedup_key": digest, "size": len(payload), "original_quality": True}
+        cancelled = threading.Event()
+        url = "https://lh3.google.com/download"
+
+        def rpc(requests):
+            return [
+                SimpleNamespace(
+                    response_id=request.payload_id,
+                    data=SimpleNamespace(
+                        media_key=request.media_key,
+                        dedup_key=digest,
+                        trash_timestamp=None,
+                        download_original_url=url,
+                        download_url="alternate",
+                        live_photo_video_download_url="video" if request.media_key == "live" else None,
+                    ),
+                )
+                for request in reversed(requests)
+            ]
+
+        with patch.object(self.service, "_client") as client:
+            client.return_value.__enter__.return_value = (SimpleNamespace(send_api_request=rpc), FakePayloads)
+            changed = {**item, "media_key": "b", "dedup_key": "old"}
+            self.assertEqual(
+                list(self.service.original_batches([item, changed], cancelled)), [[(item, url), (changed, "")]]
+            )
+            live = {**item, "media_key": "live"}
+            self.assertEqual(
+                list(self.service.original_batches([live], cancelled)),
+                [[({**live, "live": True}, url), ({**live, "motion": True}, "video")]],
+            )
+        with patch.object(self.service, "_media_session") as session:
+            response = session.return_value.get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.headers = {"Content-Type": "image/jpeg"}
+            response.iter_content.return_value = [payload[:3], payload[3:]]
+
+            def download(name, **changes):
+                return self.service.download_original({**item, **changes}, url, self.root / name, cancelled)
+
+            self.assertEqual(download("full"), (hashlib.sha256(payload).hexdigest(), True))
+            self.assertEqual((self.root / "full").read_bytes(), payload)
+            with self.assertRaises(GooglePhotosWebError):
+                download("short", size=100)
+            with self.assertRaises(GooglePhotosWebError):
+                download("changed", dedup_key="different")
+            self.assertFalse(download("compressed", dedup_key="different", original_quality=False)[1])
+            self.assertTrue(download("still.jpg", size=100, live=True)[1])
+            response.headers = {"Content-Type": "video/quicktime", "Content-Length": str(len(payload))}
+            self.assertFalse(download("clip.mov", size=100, motion=True)[1])
+            response.headers = {"Content-Type": "text/html"}
+            with self.assertRaises(GooglePhotosWebError):
+                download("signin")
+            self.assertFalse((self.root / "signin").exists())
+
+    def test_video_download_resolves_verified_base_url_and_checks_video_bytes(self) -> None:
+        data = b"original video"
+        base = "https://photos.fife.usercontent.google.com/media"
+        digest = base64.urlsafe_b64encode(hashlib.sha1(data).digest()).decode().rstrip("=")
+        item = {
+            "media_key": "clip",
+            "dedup_key": digest,
+            "video": True,
+            "thumbnail_url": base,
+            "size": len(data),
+            "original_quality": True,
+        }
+        cancelled = threading.Event()
+
+        def rpc(requests):
+            return [
+                SimpleNamespace(
+                    response_id=req.payload_id,
+                    data=SimpleNamespace(
+                        media_key=req.media_key,
+                        dedup_key=digest,
+                        trash_timestamp=None,
+                        download_original_url=None,
+                        download_url=None,
+                        live_photo_video_download_url=None,
+                    ),
+                )
+                for req in reversed(requests)
+            ]
+
+        with patch.object(self.service, "_client") as client:
+            client.return_value.__enter__.return_value = (SimpleNamespace(send_api_request=rpc), FakePayloads)
+            stale = {**item, "media_key": "stale", "dedup_key": "old"}
+            self.assertEqual(
+                list(self.service.original_batches([item, stale], cancelled)), [[(item, base + "=dv"), (stale, "")]]
+            )
+        with patch.object(self.service, "_media_session") as session:
+            response = session.return_value.get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.headers = {"Content-Type": "video/mp4", "Content-Length": str(len(data))}
+            response.iter_content.return_value = [data]
+
+            def download(name, **changes):
+                return self.service.download_original({**item, **changes}, base + "=dv", self.root / name, cancelled)
+
+            self.assertEqual(download("clip.mp4"), (hashlib.sha256(data).hexdigest(), True))
+            with self.assertRaisesRegex(GooglePhotosWebError, "match the original"):
+                download("changed.mp4", dedup_key="changed")
+            with self.assertRaisesRegex(GooglePhotosWebError, "unreadable video"):
+                download("invalid.mp4", dedup_key="changed", original_quality=False)
+            response.iter_content.return_value = [data[:-1]]
+            with self.assertRaisesRegex(GooglePhotosWebError, "Incomplete"):
+                download("short.mp4", original_quality=False)
+            response.headers = {"Content-Type": "image/jpeg"}
+            with self.assertRaisesRegex(GooglePhotosWebError, "requested media"):
+                download("still.mp4")
 
     def test_browser_sign_in_verifies_and_encrypts_the_session(self) -> None:
         browser = SimpleNamespace(
@@ -395,6 +512,16 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.assertIn("create_album", calls)
         self.assertIn("add_existing", calls)
 
+    def test_import_skips_shared_or_ambiguous_albums(self) -> None:
+        self.service.import_session(self.cookies)
+        for option in ("duplicate_existing_album", "existing_album_shared"):
+            with self.subTest(option=option), patch.object(FakeClient, option, True):
+                with self.assertRaisesRegex(GooglePhotosWebError, "shared or ambiguous"):
+                    self.service.organize(["media-1"], "Trips", archive=True)
+                self.assertFalse(
+                    {"add_shared", "add_existing", "archive"} & {call.kind for call in FakeClient.instances[-1].calls}
+                )
+
     def test_duplicate_album_titles_use_existing_album(self) -> None:
         self.service.import_session(self.cookies)
         FakeClient.duplicate_existing_album = True
@@ -477,14 +604,61 @@ class PhotosPageParsingTests(unittest.TestCase):
 
 
 class NameAndTimeMatchTests(unittest.TestCase):
+    def test_timeline_uses_capture_offset_in_milliseconds(self) -> None:
+        capture = GooglePhotosWebService._remote_capture_time
+        for timestamp, offset, expected in [
+            (1_796_472_132_000, -18_000_000, "2026:12:05 07:02:12"),
+            ("1796472132999", "-18000000", "2026:12:05 07:02:12"),
+            (1_767_225_600_000, -12_600_000, "2025:12:31 20:30:00"),
+            (1_767_225_600_000 - 1, 20_700_000, "2026:01:01 05:44:59"),
+            (1_767_225_600_000, None, "2026:01:01 00:00:00"),
+            (-1, 0, "1969:12:31 23:59:59"),
+            (86_400_000, 0, "1970:01:02 00:00:00"),
+            (None, 0, None),
+            ("invalid", 0, None),
+            (float("inf"), 0, None),
+            (1_767_225_600_000, 86_400_000, None),
+        ]:
+            with self.subTest(timestamp=timestamp, offset=offset):
+                self.assertEqual(capture(timestamp, offset), expected)
+
+    def test_repeated_timeline_page_does_not_return_a_partial_scan(self) -> None:
+        page = SimpleNamespace(items=[], next_page_id="stuck", last_item_timestamp=123)
+        with patch.object(GooglePhotosWebService, "_client") as client:
+            client.return_value.__enter__.return_value = (
+                SimpleNamespace(send_api_request=lambda payload: SimpleNamespace(data=page)),
+                SimpleNamespace(GetLibraryPageByTakenDate=lambda **kwargs: kwargs),
+            )
+            with self.assertRaisesRegex(GooglePhotosWebError, "repeated"):
+                GooglePhotosWebService(Path(tempfile.gettempdir())).library_items()
+
+    def test_parallel_metadata_reads_merge_all_batches_and_progress(self) -> None:
+        service = GooglePhotosWebService(Path(tempfile.gettempdir()))
+        service.INFO_BATCH_SIZE = 2
+        gate = threading.Barrier(3)
+        progress = []
+
+        def read(batch):
+            gate.wait(timeout=4)
+            return SimpleNamespace(data=[SimpleNamespace(media_key=key, file_name=f"{key}.jpg") for key in batch])
+
+        @contextmanager
+        def client():
+            yield SimpleNamespace(send_api_request=read), SimpleNamespace(GetBatchMediaInfo=lambda keys: keys)
+
+        with patch.object(service, "_client", client):
+            details = service.media_details(list("abcdef"), lambda done, total: progress.append((done, total)))
+        self.assertCountEqual(details, list("abcdef"))
+        self.assertEqual(progress, [(2, 6), (4, 6), (6, 6)])
+
     def test_matches_by_filename_near_capture_time_and_skips_ambiguous_or_missing(self) -> None:
         base = 1_783_159_260_000
         library = [
             ("k-exact", "IMG_0101.JPG", base + 300),
             ("k-dupe-far", "IMG_0101.JPG", base + 3 * 60 * 60 * 1000),
             ("k-other", "IMG_0200.JPG", base),
-            ("k-twin-a", "IMG_0300.JPG", base + 5 * 60 * 1000),
-            ("k-twin-b", "IMG_0300.JPG", base + 6 * 60 * 1000),
+            ("k-twin-a", "IMG_0300.JPG", base + 500),
+            ("k-twin-b", "IMG_0300.JPG", base + 600),
             ("k-shifted", "IMG_0400.HEIC", base - 7 * 60 * 60 * 1000),
         ]
         pages = [library[:3], library[3:]]
@@ -528,13 +702,7 @@ class NameAndTimeMatchTests(unittest.TestCase):
                     {"name": "IMG_0999.JPG", "time_ms": base},
                 ]
             )
-        self.assertEqual(
-            found,
-            {
-                0: {"media_key": "k-exact", "dedup_key": "d-k-exact"},
-                2: {"media_key": "k-shifted", "dedup_key": "d-k-shifted"},
-            },
-        )
+        self.assertEqual(found, {0: {"media_key": "k-exact", "dedup_key": "d-k-exact"}})
 
 
 if __name__ == "__main__":
