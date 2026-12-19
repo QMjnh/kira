@@ -114,6 +114,7 @@
               <option value="raw">RAW when available</option>
               <option value="jpeg">JPEG</option>
             </select>
+            <button id="move-selected" class="quiet-button small desktop-only" type="button" disabled title="Move selected photos to another shoot">Move</button>
             <button id="reject-selected" class="quiet-button small" type="button" disabled>Reject</button>
           </div>
         </div>
@@ -353,14 +354,15 @@
           </div>
           <p id="photo-meta" class="muted"></p>
           <ol id="version-list" class="version-list"></ol>
-          <div class="row wrap">
+          <div class="version-actions">
+            <button id="make-final" class="primary-button small" type="button">Make Final</button>
             <button id="open-quick-edit" class="quiet-button small" type="button" title="Test brightness, crop, rotate and shear (Q)">Quick edit</button>
             <button id="toggle-qe-preview" class="quiet-button small hidden" type="button">Show original</button>
-            <button id="make-final" class="primary-button small" type="button">Make Final</button>
-            <button id="compare-versions" class="quiet-button small hidden" type="button">Compare versions</button>
             <button id="toggle-to-edit" class="quiet-button small" type="button">To edit</button>
+            <button id="compare-versions" class="quiet-button small hidden" type="button">Compare versions</button>
             <button id="download-version" class="quiet-button small" type="button">Download</button>
             <button id="toggle-reject" class="quiet-button small" type="button">Reject</button>
+            <button id="move-photo" class="quiet-button small desktop-only" type="button" title="Move this photo to another shoot">Move to shoot</button>
             <button id="delete-version" class="danger-button small desktop-only" type="button">Move to trash</button>
           </div>
           <p class="muted small-text">Nothing is overwritten. Each edit that comes back becomes the next version; the Final is the one shown in Google Photos.</p>
@@ -427,6 +429,23 @@
       </form>
     </dialog>
 
+    <dialog id="move-dialog" class="browse-dialog" aria-labelledby="move-title">
+      <form id="move-form" class="stack">
+        <div class="row spread">
+          <h2 id="move-title">Move photos</h2>
+          <button class="quiet-button small" type="button" data-close>Cancel</button>
+        </div>
+        <label for="move-dest">To shoot</label>
+        <select id="move-dest" required></select>
+        <div id="move-new" class="row hidden">
+          <input id="move-name" type="text" placeholder="New shoot name" aria-label="New shoot name">
+          <input id="move-year" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" aria-label="Shoot year">
+        </div>
+        <p class="muted small-text">Photos keep their versions, Live Photo clips, and keeper status.</p>
+        <button id="move-confirm" class="primary-button" type="submit">Move</button>
+      </form>
+    </dialog>
+
     <!-- Folder browser -->
     <dialog id="browse-dialog" class="browse-dialog">
       <div class="stack">
@@ -438,9 +457,9 @@
     </dialog>
 
     <!-- Side-by-side comparison -->
-    <dialog id="compare-dialog" class="compare-dialog" aria-labelledby="compare-title">
-      <div class="compare-shell">
-        <header class="compare-bar">
+    <dialog id="compare-dialog" class="dark-dialog compare-dialog" aria-labelledby="compare-title">
+      <div class="dark-shell">
+        <header class="dark-bar">
           <div class="row wrap">
             <h2 id="compare-title">Compare</h2>
             <span id="compare-count" class="compare-muted"></span>
@@ -456,8 +475,8 @@
               <button type="button" data-compare-zoom="4">4×</button>
             </div>
             <span id="compare-zoom-readout" class="compare-muted hidden"></span>
-            <button id="compare-qe-toggle" class="quiet-button small compare-sync active hidden" type="button" aria-pressed="true" title="Toggle quick edits on compared photos">Quick edits</button>
-            <button id="compare-sync" class="quiet-button small compare-sync active" type="button" aria-pressed="true" title="Zoom and pan all photos together (S)">Sync zoom</button>
+            <button id="compare-qe-toggle" class="quiet-button small active hidden" type="button" aria-pressed="true" title="Toggle quick edits on compared photos">Quick edits</button>
+            <button id="compare-sync" class="quiet-button small active" type="button" aria-pressed="true" title="Zoom and pan all photos together (S)">Sync zoom</button>
             <button class="quiet-button small" type="button" data-close>Close</button>
           </div>
         </header>
@@ -468,9 +487,9 @@
     </dialog>
 
     <!-- Non-destructive Quick Edit -->
-    <dialog id="quick-edit-dialog" class="qe-dialog" aria-labelledby="qe-title">
-      <div class="qe-shell">
-        <header class="qe-bar">
+    <dialog id="quick-edit-dialog" class="dark-dialog qe-dialog" aria-labelledby="qe-title">
+      <div class="dark-shell">
+        <header class="dark-bar">
           <div class="row wrap">
             <button id="qe-prev" class="quiet-button small" type="button" aria-label="Previous photo" title="Previous photo (←)">‹</button>
             <button id="qe-next" class="quiet-button small" type="button" aria-label="Next photo" title="Next photo (→)">›</button>
@@ -478,10 +497,10 @@
             <span id="qe-to-edit-badge" class="pill to-edit hidden">To edit</span>
             <span id="qe-status" class="compare-muted"></span>
           </div>
-          <div class="row wrap qe-bar-actions">
+          <div class="row wrap">
             <button id="qe-original" class="quiet-button small" type="button" title="Hold or click to view original (\)">Original</button>
             <button id="qe-preview-crop" class="quiet-button small" type="button" aria-pressed="false" title="Toggle cropped result preview (P)">Preview crop</button>
-            <button id="qe-to-edit" class="quiet-button small compare-sync" type="button" aria-pressed="false" title="Mark for further editing (E)">To edit</button>
+            <button id="qe-to-edit" class="quiet-button small" type="button" aria-pressed="false" title="Mark for further editing (E)">To edit</button>
             <button id="qe-reject" class="quiet-button small" type="button" title="Reject photo (X)">Reject</button>
             <button id="qe-done" class="primary-button small" type="button">Done</button>
           </div>
@@ -564,7 +583,7 @@
                 <h3>Crop</h3>
                 <span id="qe-crop-val" class="qe-val">100%</span>
               </div>
-              <div id="qe-aspect-group" class="qe-aspects" role="group" aria-label="Crop aspect ratio">
+              <div class="qe-aspects" role="group" aria-label="Crop aspect ratio">
                 <button type="button" data-qe-aspect="free" class="active">Free</button>
                 <button type="button" data-qe-aspect="original">Original</button>
                 <button type="button" data-qe-aspect="1:1">1:1</button>

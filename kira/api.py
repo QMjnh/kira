@@ -42,6 +42,7 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "shoots"), ("POST",), "_h_shoot_create", True),
     (("api", "shoots", "{shoot_id}"), ("GET",), "_h_shoot", False),
     (("api", "shoots", "{shoot_id}", "rename"), ("POST",), "_h_shoot_rename", True),
+    (("api", "shoots", "{shoot_id}", "move"), ("POST",), "_h_shoot_move", True),
     (("api", "shoots", "{shoot_id}", "trash"), ("POST",), "_h_shoot_trash", True),
     (("api", "shoots", "{shoot_id}", "rescan"), ("POST",), "_h_shoot_rescan", True),
     (("api", "shoots", "{shoot_id}", "reveal"), ("POST",), "_h_shoot_reveal", True),
@@ -360,6 +361,14 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_shoot_rename(self, params: dict, query: dict) -> None:
         shoot = self.app.library.rename_shoot(params["shoot_id"], str(self._read_json().get("name", "")))
         self._send_json(self.app.library.shoot_summary(shoot))
+
+    def _h_shoot_move(self, params: dict, query: dict) -> None:
+        body = self._read_json()
+        self._send_json(
+            self.app.library.move_photos(
+                params["shoot_id"], _string_list(body, "photo_ids"), str(body.get("dest_shoot_id", "")).strip()
+            )
+        )
 
     def _h_shoot_trash(self, params: dict, query: dict) -> None:
         self._discard_optional_body()

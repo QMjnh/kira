@@ -401,6 +401,116 @@ class Library:
             self._save(shoot)
             return shoot
 
+    def move_photos(self, shoot_id: str, photo_ids: list[str], dest_shoot_id: str) -> dict:
+        """Move photos to another shoot, keeping versions, tags, rejects and Live Photo pairs."""
+        self._require_online()
+        ids: list[str] = []
+        seen: set[str] = set()
+        for photo_id in photo_ids:
+            value = str(photo_id).strip()
+            if value and value not in seen:
+                seen.add(value)
+                ids.append(value)
+        if not ids:
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose photos to move")
+        if str(shoot_id) == str(dest_shoot_id):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose a different shoot")
+        with self.lock:
+            source = self.shoot(shoot_id)
+            dest = self.shoot(dest_shoot_id)
+            photos = []
+            for photo_id in ids:
+                photo = source["photos"].get(photo_id)
+                if photo is None:
+                    raise KiraError(HTTPStatus.NOT_FOUND, "Photo not found")
+                photos.append(photo)
+            taken = self._shoot_stems(dest)
+            stems: dict[str, str] = {}
+            for photo in photos:
+                stem = photo["stem"]
+                index = 2
+                while stem.casefold() in taken:
+                    stem = f"{photo['stem']}-{index}"
+                    index += 1
+                stems[photo["id"]] = stem
+                taken.add(stem.casefold())
+            plan: list[tuple[dict, dict, Path, Path, str]] = []
+            for photo in photos:
+                new_stem = stems[photo["id"]]
+                for record in photo["files"]:
+                    new_name = self._renamed_for_stem(record["name"], photo["stem"], new_stem)
+                    dest_path = self._folder_for(dest, photo, record) / new_name
+                    if dest_path.exists():
+                        raise KiraError(HTTPStatus.CONFLICT, f"{new_name} already exists in {dest['name']}")
+                    if record.get("missing"):
+                        continue
+                    source_path = self.file_path(source, photo, record)
+                    if not source_path.exists():
+                        raise KiraError(HTTPStatus.CONFLICT, f"{record['name']} is not on disk")
+                    plan.append((photo, record, source_path, dest_path, new_name))
+            done: list[tuple[Path, Path, str]] = []
+            try:
+                for _photo, record, source_path, dest_path, _new_name in plan:
+                    _set_read_only(source_path, False)
+                    self._move(source_path, dest_path)
+                    if record["role"] in READ_ONLY_ROLES:
+                        _set_read_only(dest_path, True)
+                    done.append((source_path, dest_path, record["role"]))
+            except (OSError, KiraError) as exc:
+                for source_path, dest_path, role in reversed(done):
+                    _set_read_only(dest_path, False)
+                    self._move(dest_path, source_path)
+                    if role in READ_ONLY_ROLES:
+                        _set_read_only(source_path, True)
+                raise KiraError(HTTPStatus.CONFLICT, f"Could not move photos: {exc}") from exc
+            for photo in photos:
+                captured = photo["capture"].get("time")
+                if captured:
+                    self.by_time.get(captured, set()).discard((source["id"], photo["id"]))
+                old_stem = photo["stem"]
+                new_stem = stems[photo["id"]]
+                photo["stem"] = new_stem
+                if photo.get("final"):
+                    photo["final"] = self._renamed_for_stem(photo["final"], old_stem, new_stem)
+                for record in photo["files"]:
+                    old_name = record["name"]
+                    record["name"] = self._renamed_for_stem(old_name, old_stem, new_stem)
+                    known = self.by_sha.get(record["sha256"])
+                    if known and known[0] == source["id"] and known[1] == photo["id"]:
+                        self.by_sha[record["sha256"]] = (dest["id"], photo["id"], record["name"])
+                    elif not record.get("missing"):
+                        self._index_file(dest, photo, record)
+                    if old_name != record["name"]:
+                        self.state.execute(
+                            "UPDATE outbox SET shoot_id=?, file_name=? WHERE photo_id=? AND file_name=?",
+                            (dest["id"], record["name"], photo["id"], old_name),
+                        )
+                del source["photos"][photo["id"]]
+                dest["photos"][photo["id"]] = photo
+                self._index_time(dest, photo)
+                self.state.execute(
+                    "UPDATE outbox SET shoot_id=? WHERE photo_id=? AND shoot_id=?",
+                    (dest["id"], photo["id"], source["id"]),
+                )
+            self._touch(source)
+            self._touch(dest)
+            self._save(dest)
+            self._save(source)
+            return {"moved": len(photos), "dest_shoot_id": dest["id"]}
+
+    @staticmethod
+    def _renamed_for_stem(name: str, old_stem: str, new_stem: str) -> str:
+        if old_stem == new_stem or not name.casefold().startswith(old_stem.casefold()):
+            return name
+        return new_stem + name[len(old_stem) :]
+
+    def _folder_for(self, shoot: dict, photo: dict, record: dict) -> Path:
+        if record["role"] == "copy":
+            return shoot["path"] / COPIES_DIR
+        if photo.get("rejected"):
+            return shoot["path"] / REJECTS_DIR
+        return shoot["path"]
+
     # -- Views ----------------------------------------------------------------------
 
     def shoot_summary(self, shoot: dict) -> dict:
@@ -1919,8 +2029,6 @@ class Library:
                     with Image.open(base) as opened:
                         edited = quick_edit.apply_quick_edit(opened, adjustments)
                     edited.thumbnail((size, size), Image.Resampling.LANCZOS)
-                    if edited.mode != "RGB":
-                        edited = edited.convert("RGB")
                     edited.save(temporary, format="JPEG", quality=84)
                     os.replace(temporary, destination)
                 except KiraError:
