@@ -17,13 +17,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from typing import NamedTuple
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
 
+from . import http_pool
 from .errors import KiraError
 from .google_auth import (
     PHOTOS_APPEND_SCOPE,
@@ -33,6 +35,7 @@ from .google_auth import (
     error_message,
     request_json,
     send_file,
+    upload_with_retries,
 )
 from .google_photos_web import GooglePhotosWebService
 from .library import Library, format_group
@@ -41,6 +44,8 @@ from .tasks import ordered_parallel
 
 LIBRARY_API = "https://photoslibrary.googleapis.com/v1"
 PICKER_API = "https://photospicker.googleapis.com/v1"
+PHOTOS_UPLOAD_WORKERS = 10
+BATCH_CREATE_SIZE = 50
 UPLOADABLE = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".webp", ".tif", ".tiff", ".gif", ".avif"}
 CLEANUP_REASONS = {
     "edit": "Edit that is not the Final",
@@ -180,33 +185,135 @@ class PhotosSync:
         self.library._require_online()
         todo, skipped = self.pending_finals(shoot_id)
         report = {"uploaded": 0, "skipped": skipped, "failed": []}
-        token = self.auth.access_token(PHOTOS_APPEND_SCOPE)
-        for index, (shoot, photo, record) in enumerate(todo, start=1):
-            if task and task.cancelled.is_set():
-                break
+        if not todo:
             if task:
-                task.progress(index - 1, len(todo), record["name"])
+                task.progress(0, 0, "")
+            return report
+
+        # Resolve every shoot's album before the workers start, so two uploads never both create it.
+        albums: dict[str, str] = {}
+        token = self.auth.access_token(PHOTOS_APPEND_SCOPE)
+        for shoot, _, _ in todo:
+            if task and task.cancelled.is_set():
+                return report
+            if shoot["id"] not in albums:
+                albums[shoot["id"]] = self._album(shoot, token)
+
+        fatal = threading.Event()
+        progress_lock = threading.Lock()
+        completed = 0
+
+        def stopped() -> bool:
+            return bool(task and task.cancelled.is_set()) or fatal.is_set()
+
+        def fail(records: list[dict], exc: Exception) -> None:
+            report["failed"].extend({"file": record["name"], "error": str(exc)} for record in records)
+            if _stops_uploads(exc):
+                fatal.set()
+
+        def advance(count: int, name: str) -> None:
+            nonlocal completed
+            with progress_lock:
+                completed += count
+                if task:
+                    task.progress(completed, len(todo), name)
+
+        def upload(entry: tuple[dict, dict, dict]) -> _Uploaded | None:
+            """Send one file's bytes on a worker thread; returns its upload token."""
+            shoot, photo, record = entry
+            if stopped():
+                return None
             path = self.library.file_path(shoot, photo, record)
+            upload_token = self._upload_bytes(path, self.auth.access_token(PHOTOS_APPEND_SCOPE))
+            return _Uploaded(shoot, photo, record, path.name, upload_token)
+
+        def commit(album_id: str, batch: list[_Uploaded]) -> None:
+            """Create up to ``BATCH_CREATE_SIZE`` media items in one album with a single request."""
             try:
-                album_id = self._album(shoot, token)
-                item_id = self._upload(path, album_id, token, f"{shoot['name']} / {photo['stem']}")
-                now = utc_now()
-                self.state.execute(
-                    "INSERT OR REPLACE INTO gphotos_uploads VALUES (?,?,?,?)",
-                    (record["sha256"], item_id, album_id, now),
+                created = request_json(
+                    f"{LIBRARY_API}/mediaItems:batchCreate",
+                    method="POST",
+                    token=self.auth.access_token(PHOTOS_APPEND_SCOPE),
+                    payload={
+                        "albumId": album_id,
+                        "newMediaItems": [
+                            {
+                                "description": f"{item.shoot['name']} / {item.photo['stem']}"[:1000],
+                                "simpleMediaItem": {"uploadToken": item.upload_token, "fileName": item.file_name},
+                            }
+                            for item in batch
+                        ],
+                    },
                 )
-                self.state.execute(
-                    "INSERT OR REPLACE INTO gphotos VALUES (?,?,?,?,?,?,?)",
-                    (record["sha256"], "present", None, None, 0, "upload", now),
-                )
-                report["uploaded"] += 1
-            except (GoogleError, OSError) as exc:
-                report["failed"].append({"file": record["name"], "error": str(exc)})
-                if "quota" in str(exc).casefold() or "connect" in str(exc).casefold():
-                    break
+            except GoogleError as exc:
+                fail([item.record for item in batch], exc)
+                advance(len(batch), batch[-1].record["name"])
+                return
+            results = {result.get("uploadToken"): result for result in created.get("newMediaItemResults") or []}
+            now = utc_now()
+            uploads, presence = [], []
+            for item in batch:
+                result = results.get(item.upload_token, {})
+                media = result.get("mediaItem") or {}
+                if media.get("id"):
+                    uploads.append((item.record["sha256"], str(media["id"]), album_id, now))
+                    presence.append((item.record["sha256"], "present", None, None, 0, "upload", now))
+                else:
+                    message = result.get("status", {}).get("message") or "Google Photos did not accept the upload"
+                    report["failed"].append({"file": item.record["name"], "error": message})
+            report["uploaded"] += len(uploads)
+            if uploads:
+                with self.state.lock, self.state.connection as db:
+                    db.executemany("INSERT OR REPLACE INTO gphotos_uploads VALUES (?,?,?,?)", uploads)
+                    db.executemany("INSERT OR REPLACE INTO gphotos VALUES (?,?,?,?,?,?,?)", presence)
+            advance(len(batch), batch[-1].record["name"])
+
+        # Byte uploads run in parallel; one committer thread creates media items album by album,
+        # so a batch is committed as soon as it fills while the next files are still uploading.
+        batches: dict[str, list[_Uploaded]] = {}
+        commits: list[Future] = []
+        with (
+            ThreadPoolExecutor(min(PHOTOS_UPLOAD_WORKERS, len(todo)), thread_name_prefix="kira-photos-ul") as uploader,
+            ThreadPoolExecutor(1, thread_name_prefix="kira-photos-commit") as committer,
+        ):
+            futures = {uploader.submit(upload, entry): entry[2] for entry in todo}
+            for future in as_completed(futures):
+                try:
+                    uploaded = future.result()
+                except (GoogleError, OSError) as exc:
+                    fail([futures[future]], exc)
+                    advance(1, futures[future]["name"])
+                    continue
+                if uploaded is None:
+                    continue
+                album_id = albums[uploaded.shoot["id"]]
+                batch = batches.setdefault(album_id, [])
+                batch.append(uploaded)
+                if len(batch) == BATCH_CREATE_SIZE:
+                    commits.append(committer.submit(commit, album_id, batches.pop(album_id)))
+            if not stopped():
+                commits.extend(committer.submit(commit, album_id, batch) for album_id, batch in batches.items())
+            for future in commits:
+                future.result()
+
         if task:
             task.progress(len(todo), len(todo), "")
         return report
+
+    @staticmethod
+    def _upload_bytes(path: Path, token: str) -> str:
+        """Send a file's bytes to Google Photos and return the upload token for ``batchCreate``."""
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/octet-stream",
+            "X-Goog-Upload-Content-Type": _mime(path),
+            "X-Goog-Upload-File-Name": quote(path.name),
+            "X-Goog-Upload-Protocol": "raw",
+        }
+        _, _, body = upload_with_retries(lambda: send_file(f"{LIBRARY_API}/uploads", path, headers), frozenset({200}))
+        if not body:
+            raise GoogleError("Google Photos did not return an upload token")
+        return body.decode("utf-8")
 
     def _album(self, shoot: dict, token: str) -> str:
         rows = self.state.execute("SELECT album_id FROM gphotos_albums WHERE shoot_id=?", (shoot["id"],))
@@ -219,41 +326,6 @@ class PhotosSync:
             "INSERT OR REPLACE INTO gphotos_albums VALUES (?,?,?)", (shoot["id"], created["id"], shoot["name"])
         )
         return created["id"]
-
-    @staticmethod
-    def _upload(path: Path, album_id: str, token: str, description: str) -> str:
-        status, _, body = send_file(
-            f"{LIBRARY_API}/uploads",
-            path,
-            {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/octet-stream",
-                "X-Goog-Upload-Content-Type": _mime(path),
-                "X-Goog-Upload-File-Name": quote(path.name),
-                "X-Goog-Upload-Protocol": "raw",
-            },
-        )
-        if status != 200 or not body:
-            raise GoogleError(error_message(body, status))
-        created = request_json(
-            f"{LIBRARY_API}/mediaItems:batchCreate",
-            method="POST",
-            token=token,
-            payload={
-                "albumId": album_id,
-                "newMediaItems": [
-                    {
-                        "description": description[:1000],
-                        "simpleMediaItem": {"uploadToken": body.decode("utf-8"), "fileName": path.name},
-                    }
-                ],
-            },
-        )
-        result = (created.get("newMediaItemResults") or [{}])[0]
-        item = result.get("mediaItem")
-        if not item:
-            raise GoogleError(result.get("status", {}).get("message") or "Google Photos did not accept the upload")
-        return str(item["id"])
 
     # -- Clean up -----------------------------------------------------------------------
 
@@ -485,6 +557,20 @@ def _rfc3339_ms(value: object) -> int | None:
         return None
 
 
+class _Uploaded(NamedTuple):
+    shoot: dict
+    photo: dict
+    record: dict
+    file_name: str
+    upload_token: str
+
+
+def _stops_uploads(exc: Exception) -> bool:
+    """Quota and connection failures will fail every remaining upload too."""
+    message = str(exc).casefold()
+    return "quota" in message or "connect" in message
+
+
 def _mime(path: Path) -> str:
     suffix = path.suffix.casefold()
     return {
@@ -502,29 +588,38 @@ def _mime(path: Path) -> str:
 
 
 def _download(url: str, token: str, destination: Path, cancelled, attempts: int = 3) -> tuple[str, str]:
+    def validate(response) -> None:
+        if response.status_code >= 400:
+            raise GoogleError(error_message(response.content, response.status_code), response.status_code)
+        mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if not (mime.startswith(("image/", "video/")) or mime == "application/octet-stream"):
+            raise GoogleError("Google did not return a media file.")
+
     for attempt in range(attempts):
+        last = attempt == attempts - 1
         try:
-            request = Request(url, headers={"Authorization": f"Bearer {token}"})
-            sha256, sha1 = hashlib.sha256(), hashlib.sha1()
-            with urlopen(request, timeout=90) as response, destination.open("wb") as output:
-                mime = response.headers.get_content_type()
-                if not (mime.startswith(("image/", "video/")) or mime == "application/octet-stream"):
-                    raise GoogleError("Google did not return a media file.")
-                while chunk := response.read(CHUNK_COPY_SIZE):
-                    if cancelled.is_set():
-                        raise GoogleError("Download cancelled")
-                    output.write(chunk)
-                    sha256.update(chunk)
-                    sha1.update(chunk)
-                length = response.headers.get("Content-Length")
-                if not output.tell() or (length and output.tell() != int(length)):
-                    raise GoogleError("Incomplete picker download. Retry this item.")
-            return sha256.hexdigest(), base64.b64encode(sha1.digest()).decode("ascii")
-        except HTTPError as exc:
-            if (exc.code < 500 and exc.code != 429) or attempt == attempts - 1:
-                raise GoogleError(error_message(exc.read(), exc.code)) from exc
-        except URLError as exc:
-            if attempt == attempts - 1:
+            download = http_pool.download_file(
+                url,
+                destination,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=(15, 90),
+                cancelled=cancelled,
+                validate_response=validate,
+                compute_sha1=True,
+                mode="wb",
+            )
+            length = download.headers.get("content-length", "")
+            if not download.size or (length.isdigit() and download.size != int(length)):
+                raise GoogleError("Incomplete picker download. Retry this item.")
+            return download.sha256, base64.b64encode(download.sha1 or b"").decode("ascii")
+        except InterruptedError as exc:
+            raise GoogleError("Download cancelled") from exc
+        except GoogleError as exc:
+            transient = exc.status is not None and (exc.status >= 500 or exc.status == 429)
+            if not transient or last:
+                raise
+        except Exception as exc:
+            if last:
                 raise GoogleError(f"Could not download from Google Photos: {exc}") from exc
         if cancelled.wait(1 + attempt):
             raise GoogleError("Download cancelled")

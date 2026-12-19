@@ -1582,13 +1582,20 @@ class Library:
             self.by_sha.pop(record["sha256"], None)
         record["missing"] = True
 
-    def restore_file(self, shoot_id: str, photo_id: str, name: str, source: Path) -> None:
-        """Put back a tracked file that went missing, from a verified copy of its bytes."""
+    def restore_file(
+        self, shoot_id: str, photo_id: str, name: str, source: Path, *, digest: str | None = None, save: bool = True
+    ) -> None:
+        """Put back a tracked file that went missing, from a verified copy of its bytes.
+
+        Pass ``digest`` when the caller already hashed ``source`` while writing it; ``save=False``
+        leaves the manifest write to the caller's next ``flush()``.
+        """
         self._require_online()
         with self.lock:
             shoot, photo = self.photo(shoot_id, photo_id)
             record = self.file_record(photo, name)
-            if sha256_file(source) != record["sha256"]:
+            actual = digest if digest is not None else sha256_file(source)
+            if actual != record["sha256"]:
                 raise KiraError(HTTPStatus.CONFLICT, "The restored copy does not match the original file")
             target = self.file_path(shoot, photo, record)
             if target.exists():
@@ -1600,7 +1607,10 @@ class Library:
             if record["role"] in READ_ONLY_ROLES:
                 _set_read_only(target, True)
             self._index_file(shoot, photo, record)
-            self._save(shoot)
+            if save:
+                self._save(shoot)
+            else:
+                self._touch(shoot)
 
     # -- Culling, Finals, tags and deletion ---------------------------------------------
 
