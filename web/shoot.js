@@ -1,0 +1,63 @@
+/* Shoot filters, versions and actions shared by the grid and photo dialogs. */
+(function (root) {
+  'use strict';
+
+  const isVideoName = (name) => /\.(3g2|3gp|avi|m2ts|m4v|mkv|mov|mp4|mpe?g|mts|webm|wmv)$/i.test(name);
+  const TO_EDIT_TAG = 'to-edit';
+  const VERSION_ORDER = {original: 0, live: 1, edit: 2, project: 3, sidecar: 4, copy: 5};
+  const isToEdit = (photo) => (photo.tags || []).some((tag) => tag.toLowerCase() === TO_EDIT_TAG);
+  const photoFormats = (photo) => [...new Set(photo.files.filter((f) => f.role === 'original').map((f) => f.name.split('.').pop().toUpperCase()))].join('+');
+  const canQuickEditFile = (photo, file) => Boolean(file && !file.missing && photo.kind !== 'video' && !isVideoName(file.name));
+  const finalButtonState = (photo, file) => {
+    const finalable = Boolean(file && ['original', 'edit'].includes(file.role) && photo.kind !== 'video');
+    const isPinnedFinal = Boolean(file && photo.final === file.name && photo.final_pinned);
+    const hasEdits = photo.files.some((f) => f.role === 'edit' && !f.missing);
+    const label = isPinnedFinal
+      ? (hasEdits ? 'Unpin Final' : 'Remove Final')
+      : (photo.final === file?.name ? 'Keep as Final' : 'Make Final');
+    return {finalable, isPinnedFinal, label, className: isPinnedFinal ? 'quiet-button small' : 'primary-button small'};
+  };
+
+  const versionOrder = (a, b) => (VERSION_ORDER[a.role] ?? 9) - (VERSION_ORDER[b.role] ?? 9) || (a.edit || 0) - (b.edit || 0);
+  const viewablePhotoFiles = (photo) => photo.files
+    .filter((f) => ['original', 'live', 'edit', 'copy'].includes(f.role))
+    .sort(versionOrder);
+  const defaultPhotoVersion = (photo) => photo.final || photo.cover || viewablePhotoFiles(photo)[0]?.name || photo.files[0]?.name;
+
+  function filterPhotos(photos, filter) {
+    return photos.filter((photo) => {
+      if (filter === 'rejected') return photo.rejected;
+      if (photo.rejected) return false;
+      if (filter === 'to-edit') return isToEdit(photo);
+      if (filter === 'edited' || filter === 'unedited') {
+        return photo.files.some((f) => f.role === 'edit') === (filter === 'edited');
+      }
+      return true;
+    });
+  }
+
+  function adjacentPhoto(photos, photo, step, skipVideos = false) {
+    let index = photos.indexOf(photo);
+    if (index < 0) return;
+    for (index += step; photos[index]; index += step) {
+      if (!skipVideos || photos[index].kind !== 'video') return photos[index];
+    }
+  }
+
+  // Advance only if the action removes the current photo from the grid.
+  function triageChange(photo, action, filter) {
+    if (action === 'reject') {
+      const value = !photo.rejected;
+      return {value, leavesFilter: (filter === 'rejected') !== value};
+    }
+    const value = !isToEdit(photo);
+    return {value, leavesFilter: filter === 'to-edit' && !value};
+  }
+
+  const exported = {
+    TO_EDIT_TAG, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
+    versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = exported;
+  else root.KiraShoot = exported;
+})(typeof globalThis !== 'undefined' ? globalThis : this);

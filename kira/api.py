@@ -107,7 +107,16 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "photos", "picker", "{session_id}", "import"), ("POST",), "_h_gphotos_import", True),
 ]
 
-STATIC_PATHS = {"/", "/index.html", "/app.js", "/compare.js", "/quick_edit.js", "/sha256.js", "/styles.css"}
+STATIC_PATHS = {
+    "/",
+    "/index.html",
+    "/app.js",
+    "/shoot.js",
+    "/compare.js",
+    "/quick_edit.js",
+    "/sha256.js",
+    "/styles.css",
+}
 MEDIA_ROOT = APP_ROOT / "media"
 MEDIA_FILES = {"/media/kira_light.png", "/media/kira_k_light.png"}
 

@@ -9,7 +9,9 @@
     shoot: null,
     filter: 'kept',
     selected: new Set(),
-    photo: null,
+    gridPhotos: [],
+    photoId: null,
+    get photo() { return photoById(this.photoId); },
     photoShowQuickEdit: true,
     anchor: null,
     version: null,
@@ -58,20 +60,11 @@
 
   const el = (id) => document.getElementById(id);
   const topmostDialog = () => [...document.querySelectorAll('dialog[open]')].at(-1) || null;
-  const TO_EDIT_TAG = 'to-edit';
-  const VERSION_ORDER = {original: 0, live: 1, edit: 2, project: 3, sidecar: 4, copy: 5};
-  const isToEdit = (photo) => (photo.tags || []).some((tag) => tag.toLowerCase() === TO_EDIT_TAG);
-  const photoFormats = (photo) => [...new Set(photo.files.filter((f) => f.role === 'original').map((f) => f.name.split('.').pop().toUpperCase()))].join('+');
-  const canQuickEditFile = (photo, file) => Boolean(file && !file.missing && photo.kind !== 'video' && !isVideoName(file.name));
-  const finalButtonState = (photo, file) => {
-    const finalable = Boolean(file && ['original', 'edit'].includes(file.role) && photo.kind !== 'video');
-    const isPinnedFinal = Boolean(file && photo.final === file.name && photo.final_pinned);
-    const hasEdits = photo.files.some((f) => f.role === 'edit' && !f.missing);
-    const label = isPinnedFinal
-      ? (hasEdits ? 'Unpin Final' : 'Remove Final')
-      : (photo.final === file?.name ? 'Keep as Final' : 'Make Final');
-    return {finalable, isPinnedFinal, label, className: isPinnedFinal ? 'quiet-button small' : 'primary-button small'};
-  };
+  const {
+    TO_EDIT_TAG, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
+    versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
+  } = KiraShoot;
+  const photoById = (id) => state.shoot?.byId.get(id);
   const views = ['pair', 'setup', 'library', 'shoot', 'import', 'drives', 'review', 'ipad', 'cloud'];
   const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const plural = (count, word, many = `${word}s`) => `${count} ${count === 1 ? word : many}`;
@@ -298,37 +291,36 @@
 
   async function openShoot(shootId, keepSelection = false) {
     try {
-      state.shoot = await api(`/api/shoots/${shootId}`);
+      const shoot = await api(`/api/shoots/${shootId}`);
+      shoot.byId = new Map();
+      for (const photo of shoot.photos) shoot.byId.set(photo.id, photo);
+      state.shoot = shoot;
     } catch (error) {
       toast(error.message, true);
       location.hash = 'library';
       return;
     }
-    if (!keepSelection) state.selected.clear();
+    if (!keepSelection) {
+      state.selected.clear();
+      state.anchor = null;
+    } else {
+      for (const id of state.selected) if (!photoById(id)) state.selected.delete(id);
+    }
     renderShoot();
-  }
-
-  function visiblePhotos() {
-    const photos = state.shoot.photos;
-    if (state.filter === 'rejected') return photos.filter((p) => p.rejected);
-    const kept = photos.filter((p) => !p.rejected);
-    if (state.filter === 'to-edit') return kept.filter(isToEdit);
-    if (state.filter === 'edited') return kept.filter((p) => p.files.some((f) => f.role === 'edit'));
-    if (state.filter === 'unedited') return kept.filter((p) => !p.files.some((f) => f.role === 'edit'));
-    return kept;
   }
 
   function renderShoot() {
     const shoot = state.shoot;
     el('shoot-title').textContent = shoot.name;
     el('shoot-meta').textContent = `${plural(shoot.photo_count, 'photo')} · ${shoot.to_edit_count || 0} to edit · ${shoot.edited_count} edited · ${shoot.rejected_count} rejected · ${shoot.path}`;
-    const photos = visiblePhotos();
+    const photos = filterPhotos(shoot.photos, state.filter);
+    state.gridPhotos = photos;
     el('shoot-empty').classList.toggle('hidden', photos.length > 0);
     el('photo-grid').innerHTML = photos.map((photo) => {
       const edits = photo.files.filter((f) => f.role === 'edit').length;
       const formats = photoFormats(photo);
       const qeHash = photo.kind !== 'video' ? (photo.quick_edit_hash || '') : '';
-      const image = photo.cover ? `<img loading="lazy" src="${previewUrl(shoot.id, photo.id, photo.cover, 480, qeHash)}" alt="">` : `<div class="no-cover">${escapeHtml(formats || photo.kind)}</div>`;
+      const image = photo.cover ? `<img id="thumb-${photo.id}" loading="lazy" src="${previewUrl(shoot.id, photo.id, photo.cover, 480, qeHash)}" alt="">` : `<div class="no-cover">${escapeHtml(formats || photo.kind)}</div>`;
       const badges = [
         isToEdit(photo) ? '<span class="pill to-edit">To edit</span>' : '',
         qeHash ? '<span class="pill quick-edit">Quick edit</span>' : '',
@@ -342,43 +334,55 @@
         <div class="photo-badges">${badges}</div>
       </div>`;
     }).join('');
-    updateSelection();
+    updateSelectionControls();
   }
 
-  function updateSelection() {
+  function shouldRemoveToEdit() {
+    if (state.filter === 'to-edit') return true;
+    for (const id of state.selected) if (!isToEdit(photoById(id))) return false;
+    return state.selected.size > 0;
+  }
+
+  function updateSelectionControls() {
     const count = state.selected.size;
-    const selectedPhotos = state.shoot.photos.filter((p) => state.selected.has(p.id));
-    const allToEdit = count > 0 && selectedPhotos.every(isToEdit);
     el('selection-count').textContent = count ? `${count} selected` : '';
     el('compare-selected').disabled = count < 2;
     el('to-edit-selected').disabled = !count || state.filter === 'rejected';
-    el('to-edit-selected').textContent = (state.filter === 'to-edit' || allToEdit) ? 'Remove from To edit' : 'To edit';
+    el('to-edit-selected').textContent = shouldRemoveToEdit() ? 'Remove from To edit' : 'To edit';
     el('send-ipad').disabled = !count;
     el('move-selected').disabled = !count;
     el('reject-selected').disabled = !count;
     el('reject-selected').textContent = state.filter === 'rejected' ? 'Restore' : 'Reject';
+  }
+
+  function updateSelection() {
+    updateSelectionControls();
     el('photo-grid').querySelectorAll('.photo-card').forEach((card) => card.classList.toggle('selected', state.selected.has(card.dataset.id)));
   }
 
   document.querySelectorAll('[data-filter]').forEach((button) => button.addEventListener('click', () => {
     state.filter = button.dataset.filter;
+    state.anchor = null;
     document.querySelectorAll('[data-filter]').forEach((item) => item.classList.toggle('active', item === button));
     state.selected.clear();
     renderShoot();
   }));
 
   // Shift-click selects every photo between the last one clicked and this one.
-  function clickSelect(id, range) {
-    const photos = visiblePhotos();
+  function clickSelect(card, range) {
+    const id = card.dataset.id;
+    const photos = state.gridPhotos;
     const from = range ? photos.findIndex((p) => p.id === state.anchor) : -1;
+    state.anchor = id;
     if (from < 0) {
       state.selected.has(id) ? state.selected.delete(id) : state.selected.add(id);
+      card.classList.toggle('selected', state.selected.has(id));
+      updateSelectionControls();
     } else {
       const to = photos.findIndex((p) => p.id === id);
       photos.slice(Math.min(from, to), Math.max(from, to) + 1).forEach((p) => state.selected.add(p.id));
+      updateSelection();
     }
-    state.anchor = id;
-    updateSelection();
   }
 
   // Keeps shift-click from also selecting the captions' text.
@@ -386,16 +390,16 @@
 
   el('photo-grid').addEventListener('click', (event) => {
     const select = event.target.closest('[data-select]');
-    if (select) return clickSelect(select.dataset.select, event.shiftKey);
+    if (select) return clickSelect(select.closest('.photo-card'), event.shiftKey);
     const open = event.target.closest('[data-open]');
     if (open) {
-      if (event.shiftKey || event.ctrlKey || event.metaKey) return clickSelect(open.dataset.open, event.shiftKey);
+      if (event.shiftKey || event.ctrlKey || event.metaKey) return clickSelect(open.closest('.photo-card'), event.shiftKey);
       openPhoto(open.dataset.open);
     }
   });
 
   el('select-all').addEventListener('click', () => {
-    const photos = visiblePhotos();
+    const photos = state.gridPhotos;
     const all = photos.every((p) => state.selected.has(p.id));
     photos.forEach((p) => (all ? state.selected.delete(p.id) : state.selected.add(p.id)));
     updateSelection();
@@ -409,27 +413,30 @@
     loadLibrary();
   }));
 
-  // Adds or removes photos from the "To edit" category, then offers to undo it.
-  async function setToEdit(photoIds, toEdit, onUndo = null) {
+  // Keep the shoot and IDs from the original action, even if the user navigates before Undo.
+  async function changeTriage(photoIds, action, value, onUndo = null) {
     const shootId = state.shoot.id;
-    const send = (value) => post(`/api/shoots/${shootId}/tags`, {
-      photo_ids: photoIds,
-      add: value ? [TO_EDIT_TAG] : [],
-      remove: value ? [] : [TO_EDIT_TAG],
-    });
-    await send(toEdit);
-    toast(`${plural(photoIds.length, 'photo')} ${toEdit ? 'marked to edit' : 'removed from To edit'}`, false, {
+    const reject = action === 'reject';
+    const send = (enabled) => reject
+      ? post(`/api/shoots/${shootId}/reject`, {photo_ids: photoIds, rejected: enabled})
+      : post(`/api/shoots/${shootId}/tags`, {
+          photo_ids: photoIds,
+          add: enabled ? [TO_EDIT_TAG] : [],
+          remove: enabled ? [] : [TO_EDIT_TAG],
+        });
+    await send(value);
+    const message = reject
+      ? (value ? 'rejected' : 'restored')
+      : (value ? 'marked to edit' : 'removed from To edit');
+    toast(`${plural(photoIds.length, 'photo')} ${message}`, false, {
       label: 'Undo',
       run: async () => {
-        await send(!toEdit);
-        if (state.shoot?.id === shootId) {
-          await openShoot(shootId, true);
-          if (el('photo-dialog').open && state.photo) {
-            const updated = state.shoot.photos.find((p) => p.id === state.photo.id);
-            if (updated) { state.photo = updated; renderPhoto(); }
-          }
-          if (onUndo) onUndo();
-        }
+        await send(!value);
+        if (state.shoot?.id !== shootId) return;
+        await openShoot(shootId, true);
+        if (el('photo-dialog').open && state.photo) renderPhoto();
+        if (el('quick-edit-dialog').open) updateQuickEditPhoto();
+        if (onUndo) onUndo();
       },
     });
   }
@@ -437,32 +444,12 @@
   el('compare-selected').addEventListener('click', openCompareShoot);
 
   el('to-edit-selected').addEventListener('click', () => guarded(el('to-edit-selected'), async () => {
-    const ids = [...state.selected];
-    const selectedPhotos = state.shoot.photos.filter((p) => state.selected.has(p.id));
-    const mark = state.filter !== 'to-edit' && !selectedPhotos.every(isToEdit);
-    await setToEdit(ids, mark);
+    await changeTriage([...state.selected], 'to-edit', !shouldRemoveToEdit());
     await openShoot(state.shoot.id);
   }));
 
-  // Rejects or restores photos, then offers to undo it.
-  async function setRejected(photoIds, rejected, onUndo = null) {
-    const shootId = state.shoot.id;
-    const send = (value) => post(`/api/shoots/${shootId}/reject`, {photo_ids: photoIds, rejected: value});
-    await send(rejected);
-    toast(`${plural(photoIds.length, 'photo')} ${rejected ? 'rejected' : 'restored'}`, false, {
-      label: 'Undo',
-      run: async () => {
-        await send(!rejected);
-        if (state.shoot?.id === shootId) {
-          await openShoot(shootId, true);
-          if (onUndo) onUndo();
-        }
-      },
-    });
-  }
-
   el('reject-selected').addEventListener('click', () => guarded(el('reject-selected'), async () => {
-    await setRejected([...state.selected], state.filter !== 'rejected');
+    await changeTriage([...state.selected], 'reject', state.filter !== 'rejected');
     await openShoot(state.shoot.id);
   }));
 
@@ -616,28 +603,51 @@
 
   const roleLabel = (file) => ({original: 'Original', edit: `Edit ${file.edit || ''}`.trim(), copy: 'Copy', live: 'Live Photo video', sidecar: 'Sidecar', project: 'Project file'}[file.role] || file.role);
 
-  const isVideoName = (name) => /\.(3g2|3gp|avi|m2ts|m4v|mkv|mov|mp4|mpe?g|mts|webm|wmv)$/i.test(name);
 
   // Shows a still, or plays a video with its frame as the poster. Browsers that can't decode the
   // video (HEVC without the Windows extension) keep the frame and say so.
-  function setViewer(viewer, image, video = '') {
-    const img = viewer.querySelector('img');
+  function setViewer(viewer, image, video = '', thumbnail = null, onReady = null) {
+    const previous = viewer.querySelector('img');
     const player = viewer.querySelector('video');
     const none = viewer.querySelector('.viewer-none');
+    if (!video && !player.hasAttribute('src') && previous.getAttribute('src') === image && previous.naturalWidth) return;
+
+    // A reused img can display the last photo until the next request finishes.
+    const img = new Image();
+    img.alt = '';
+    img.fetchPriority = 'high';
+    previous.replaceWith(img);
+    previous.removeAttribute('src');
+    player.pause();
+    player.onerror = null;
     const showStill = (message) => {
+      player.onerror = null;
       player.classList.add('hidden');
       player.removeAttribute('src');
-      none.textContent = message;
-      none.classList.toggle('hidden', !message);
-      if (!image) return img.classList.add('hidden');
-      img.classList.remove('hidden');
-      img.onerror = () => { img.classList.add('hidden'); none.textContent = 'No preview for this file.'; none.classList.remove('hidden'); };
+      none.textContent = message || 'Loading…';
+      none.classList.toggle('hidden', !message && Boolean(thumbnail));
+      img.classList.toggle('hidden', !thumbnail);
+      if (!image) return;
+      if (thumbnail) img.style.background = `center / contain no-repeat url("${thumbnail.src}")`;
+      img.onload = () => {
+        if (!img.isConnected) return;
+        img.style.background = '';
+        img.classList.remove('hidden');
+        none.classList.toggle('hidden', !message);
+        if (onReady) onReady();
+      };
+      img.onerror = () => {
+        if (!img.isConnected) return;
+        img.classList.add('hidden');
+        none.textContent = 'No preview for this file.';
+        none.classList.remove('hidden');
+      };
       img.src = image;
     };
-    player.pause();
     if (!video) {
+      const wasVideo = player.hasAttribute('src');
       showStill(image ? '' : 'No preview for this file.');
-      player.load();
+      if (wasVideo) player.load();
       return;
     }
     img.classList.add('hidden');
@@ -654,11 +664,27 @@
     if (dialog.contains(el('toast'))) (topmostDialog() || document.body).append(el('toast'));
   }));
 
-  function showPhoto(photoId) {
-    state.photo = state.shoot.photos.find((p) => p.id === photoId);
+  const viewerVersion = (photo) => photo.final || photo.cover || photo.files[0]?.name;
+
+  // Only warm one still, after the current preview loads. The browser caches it by URL.
+  const nextPreview = new Image();
+  nextPreview.fetchPriority = 'low';
+  function preloadNeighbor(photo, step, quickEdit = false) {
+    if (document.hidden || navigator.connection?.saveData) return;
+    const next = adjacentPhoto(state.gridPhotos, photo, step, quickEdit);
+    if (!next) return;
+    const version = quickEdit ? defaultPhotoVersion(next) : viewerVersion(next);
+    const file = next.files.find((f) => f.name === version);
+    if (!canQuickEditFile(next, file)) return;
+    const hash = quickEdit ? '' : next.quick_edit_hash;
+    nextPreview.src = previewUrl(state.shoot.id, next.id, version, 1600, hash);
+  }
+
+  function showPhoto(photoId, step = 1) {
+    state.photoId = photoId;
     state.photoShowQuickEdit = true;
-    state.version = state.photo.final || state.photo.cover || state.photo.files[0]?.name;
-    renderPhoto();
+    state.version = viewerVersion(state.photo);
+    if (!el('quick-edit-dialog').open) renderPhoto(step);
   }
 
   function openPhoto(photoId) {
@@ -674,11 +700,10 @@
     if (step) {
       // A visible video player keeps the arrows for seeking; the hidden one can still hold focus.
       if (event.target.closest('video:not(.hidden)')) return;
-      const photos = visiblePhotos();
-      const next = photos[photos.findIndex((p) => p.id === state.photo.id) + step];
+      const next = adjacentPhoto(state.gridPhotos, state.photo, step);
       if (!next) return;
       event.preventDefault();
-      showPhoto(next.id);
+      showPhoto(next.id, step);
       return;
     }
     // Holding a key down should not reject a run of photos.
@@ -690,7 +715,7 @@
     else if (key === 'f') el('make-final').click();
   });
 
-  function renderPhoto() {
+  function renderPhoto(step = 1) {
     const photo = state.photo;
     const toEdit = isToEdit(photo);
     const hasQe = Boolean(photo.quick_edit_hash && photo.kind !== 'video');
@@ -698,7 +723,7 @@
     el('photo-to-edit-badge').classList.toggle('hidden', !toEdit);
     el('photo-qe-badge').classList.toggle('hidden', !hasQe);
     el('photo-meta').textContent = [captureLabel(photo.capture_time) ?? '', photo.model, photo.origin !== 'other' ? photo.origin : ''].filter(Boolean).join(' · ');
-    const files = [...photo.files].sort((a, b) => (VERSION_ORDER[a.role] ?? 9) - (VERSION_ORDER[b.role] ?? 9) || (a.edit || 0) - (b.edit || 0));
+    const files = [...photo.files].sort(versionOrder);
     el('version-list').innerHTML = files.map((file) => `
       <li class="${file.name === state.version ? 'current' : ''} ${file.missing ? 'missing' : ''}" data-version="${escapeHtml(file.name)}">
         <span class="version-role">${escapeHtml(roleLabel(file))}${file.name === photo.final ? ' <span class="pill final">Final</span>' : ''}</span>
@@ -710,7 +735,13 @@
     const canQuickEdit = canQuickEditFile(photo, file);
     const qeParam = hasQe && state.photoShowQuickEdit && canQuickEdit ? photo.quick_edit_hash : '';
     const still = previewUrl(state.shoot.id, photo.id, state.version, 1600, qeParam);
-    setViewer(el('photo-viewer'), still, playable ? fileUrl(state.shoot.id, photo.id, state.version, '?inline=1') : '');
+    const video = playable ? fileUrl(state.shoot.id, photo.id, state.version, '?inline=1') : '';
+    const thumb = el(`thumb-${photo.id}`);
+    const matches = thumb?.complete && thumb.naturalWidth
+      && thumb.getAttribute('src') === previewUrl(state.shoot.id, photo.id, state.version, 480, qeParam);
+    setViewer(el('photo-viewer'), still, video, matches ? thumb : null, () => {
+      if (topmostDialog() === el('photo-dialog')) preloadNeighbor(photo, step);
+    });
     el('open-quick-edit').disabled = !canQuickEdit;
     el('toggle-qe-preview').classList.toggle('hidden', !hasQe || !canQuickEdit);
     el('toggle-qe-preview').textContent = state.photoShowQuickEdit ? 'Show original' : 'Show quick edit';
@@ -734,8 +765,6 @@
     if (el('photo-dialog').open && state.photo?.id === photo.id) renderPhoto();
     if (el('compare-dialog').open) renderCompare();
     await openShoot(state.shoot.id, true);
-    const refreshed = state.shoot?.photos.find((p) => p.id === photo.id);
-    if (refreshed && state.photo?.id === photo.id) state.photo = refreshed;
   }
 
   el('open-quick-edit').addEventListener('click', () => {
@@ -757,39 +786,38 @@
 
   el('make-final').addEventListener('click', () => guarded(el('make-final'), () => togglePhotoFinal(state.photo, state.version)));
 
-  el('toggle-to-edit').addEventListener('click', () => guarded(el('toggle-to-edit'), async () => {
-    const photo = state.photo;
-    const mark = !isToEdit(photo);
-    const leavesFilter = state.filter === 'to-edit' && !mark;
-    const photos = visiblePhotos();
-    const index = photos.findIndex((p) => p.id === photo.id);
-    const next = photos[index + 1] || photos[index - 1];
-    await setToEdit([photo.id], mark);
-    await openShoot(state.shoot.id, true);
-    if (!el('photo-dialog').open) return;
-    if (leavesFilter) {
-      if (next) showPhoto(next.id);
-      else el('photo-dialog').close();
-    } else {
-      const updated = state.shoot.photos.find((p) => p.id === photo.id);
-      if (updated) { state.photo = updated; renderPhoto(); }
-    }
-  }));
-
   el('download-version').addEventListener('click', () => {
     window.location.href = fileUrl(state.shoot.id, state.photo.id, state.version);
   });
 
-  // The photo leaves the grid's current filter either way, so the viewer moves on to its neighbour.
-  el('toggle-reject').addEventListener('click', () => guarded(el('toggle-reject'), async () => {
-    const photos = visiblePhotos();
-    const index = photos.findIndex((p) => p.id === state.photo.id);
-    const next = photos[index + 1] || photos[index - 1];
-    await setRejected([state.photo.id], !state.photo.rejected);
-    await openShoot(state.shoot.id, true);
-    if (next && el('photo-dialog').open) showPhoto(next.id);
-    else el('photo-dialog').close();
-  }));
+  async function triageViewer(action, quickEdit = false) {
+    const photo = quickEdit ? qeCurrentPhoto() : state.photo;
+    if (!photo || (action === 'to-edit' && photo.rejected)) return;
+    const dialog = el(quickEdit ? 'quick-edit-dialog' : 'photo-dialog');
+    const shootId = state.shoot.id;
+    const {value, leavesFilter} = triageChange(photo, action, state.filter);
+    let next;
+    if (leavesFilter) {
+      next = adjacentPhoto(state.gridPhotos, photo, 1, quickEdit) || adjacentPhoto(state.gridPhotos, photo, -1, quickEdit);
+    }
+    if (quickEdit) await flushQuickEditSave();
+    await changeTriage([photo.id], action, value);
+    await openShoot(shootId, true);
+    if (!dialog.open) return;
+    if (!leavesFilter) {
+      if (quickEdit) updateQuickEditPhoto();
+      else renderPhoto();
+    } else if (!next || !photoById(next.id)) {
+      dialog.close();
+    } else if (quickEdit) {
+      loadQuickEditPhoto(next.id);
+    } else {
+      showPhoto(next.id);
+    }
+  }
+
+  el('toggle-to-edit').addEventListener('click', () => guarded(el('toggle-to-edit'), () => triageViewer('to-edit')));
+  el('toggle-reject').addEventListener('click', () => guarded(el('toggle-reject'), () => triageViewer('reject')));
 
   el('move-photo').addEventListener('click', () => {
     if (state.photo) guarded(el('move-photo'), () => openMoveDialog([state.photo.id]));
@@ -809,11 +837,6 @@
 
   // -- Side-by-side comparison ----------------------------------------------------------------
 
-  const viewablePhotoFiles = (photo) => [...(photo?.files || [])]
-    .filter((f) => ['original', 'live', 'edit', 'copy'].includes(f.role))
-    .sort((a, b) => (VERSION_ORDER[a.role] ?? 9) - (VERSION_ORDER[b.role] ?? 9) || (a.edit || 0) - (b.edit || 0));
-  const defaultPhotoVersion = (photo) => photo.final || photo.cover || viewablePhotoFiles(photo)[0]?.name || photo.files[0]?.name;
-
   function resetCompareState(source, items, focus = 0) {
     state.compare = {
       source,
@@ -831,7 +854,7 @@
 
   function openCompareShoot() {
     if (!state.shoot || state.selected.size < 2) return;
-    let photos = visiblePhotos().filter((p) => state.selected.has(p.id));
+    let photos = state.gridPhotos.filter((p) => state.selected.has(p.id));
     if (photos.length < 2) photos = state.shoot.photos.filter((p) => state.selected.has(p.id));
     if (photos.length < 2) return;
     resetCompareState('shoot', photos.map((photo) => ({
@@ -947,7 +970,7 @@
     readout.classList.toggle('hidden', !customZoom);
     if (customZoom) readout.textContent = `${z.toFixed(1)}×`;
     const hasAnyQe = cmp.source === 'shoot' && cmp.items.some((item) => {
-      const p = state.shoot?.photos.find((photo) => photo.id === item.photoId);
+      const p = photoById(item.photoId);
       return Boolean(p && p.kind !== 'video' && p.quick_edit_hash);
     });
     el('compare-qe-toggle').classList.toggle('hidden', !hasAnyQe);
@@ -1047,7 +1070,7 @@
       preload = 'none';
       actions = `${stepControls}<button type="button" class="quiet-button small" data-compare-gp-deselect="${index}">Deselect</button>${removeBtn}`;
     } else {
-      const photo = state.shoot?.photos.find((p) => p.id === item.photoId);
+      const photo = photoById(item.photoId);
       if (!photo) return '';
       rejected = photo.rejected;
       const files = viewablePhotoFiles(photo);
@@ -1067,7 +1090,7 @@
         ].join('');
         meta = [file?.name || '', file ? bytes(file.size) : '', file?.source ? `from ${file.source}` : ''].filter(Boolean).join(' · ');
         const finalBtn = finalButtonState(photo, file);
-        actions = `${stepControls}<button type="button" class="${finalBtn.className}" data-compare-final="${index}" ${finalBtn.finalable ? '' : 'disabled'}>${finalBtn.label}</button>${removeBtn}`;
+        actions = `${stepControls}<button type="button" class="${finalBtn.className}" data-photo-action="final" ${finalBtn.finalable ? '' : 'disabled'}>${finalBtn.label}</button>${removeBtn}`;
       } else {
         title = photo.stem;
         pills = [
@@ -1082,9 +1105,9 @@
           ? `<select class="compare-version" data-compare-version="${index}" aria-label="Version for ${escapeHtml(photo.stem)}">${files.map((f) => `<option value="${escapeHtml(f.name)}" ${f.name === item.version ? 'selected' : ''}>${escapeHtml(roleLabel(f))}${f.name === photo.final ? ' (Final)' : ''}</option>`).join('')}</select>`
           : '';
         const quickEditBtn = canQuickEditFile(photo, file)
-          ? `<button type="button" class="quiet-button small" data-compare-quick-edit="${index}" title="Quick edit this photo (Q)">Edit</button>`
+          ? `<button type="button" class="quiet-button small" data-photo-action="quick-edit" title="Quick edit this photo (Q)">Edit</button>`
           : '';
-        actions = `${stepControls}${versionSelect}${quickEditBtn}<button type="button" class="quiet-button small ${toEdit ? 'active' : ''}" data-compare-to-edit="${index}" aria-pressed="${toEdit}" ${photo.rejected ? 'disabled' : ''}>To edit</button><button type="button" class="quiet-button small" data-compare-reject="${index}">${photo.rejected ? 'Restore' : 'Reject'}</button>${removeBtn}`;
+        actions = `${stepControls}${versionSelect}${quickEditBtn}<button type="button" class="quiet-button small ${toEdit ? 'active' : ''}" data-photo-action="to-edit" aria-pressed="${toEdit}" ${photo.rejected ? 'disabled' : ''}>To edit</button><button type="button" class="quiet-button small" data-photo-action="reject">${photo.rejected ? 'Restore' : 'Reject'}</button>${removeBtn}`;
       }
     }
 
@@ -1170,7 +1193,7 @@
           thumbUrl = item.gpItem.thumbnail ? gpThumb(item.gpItem.media_key, 200) : '';
           label = item.gpItem.file_name || 'Item';
         } else {
-          const photo = state.shoot?.photos.find((p) => p.id === item.photoId);
+          const photo = photoById(item.photoId);
           const qeParam = cmp.source === 'shoot' && cmp.showQuickEdits && photo?.kind !== 'video' ? (photo?.quick_edit_hash || '') : '';
           thumbUrl = photo && item.version ? previewUrl(state.shoot.id, photo.id, item.version, 480, qeParam) : '';
           label = cmp.source === 'versions' ? (photo?.files.find((f) => f.name === item.version)?.name || item.version) : (photo?.stem || '');
@@ -1294,74 +1317,39 @@
       return;
     }
 
-    const qeBtn = event.target.closest('[data-compare-quick-edit]');
-    if (qeBtn) {
-      const idx = Number(qeBtn.dataset.compareQuickEdit);
-      const entry = state.compare.items[idx];
-      if (!entry) return;
-      openQuickEdit(entry.photoId, entry.version);
-      return;
-    }
-
-    const mutateCompareShootItem = (button, idx, entry, photo, leavesFilter, mutate) => {
-      const shootId = state.shoot.id;
-      guarded(button, async () => {
-        await mutate(() => {
-          const sameShoot = el('compare-dialog').open && state.compare.source === 'shoot' && state.compare.shootId === shootId;
-          if (leavesFilter) {
-            state.selected.add(photo.id);
-            updateSelection();
-            if (sameShoot) {
-              state.compare.items = KiraCompare.restoreAt(state.compare.items, entry, idx);
-              renderCompare();
-            }
-          } else if (sameShoot) {
-            renderCompare();
-          }
-        });
-        if (leavesFilter) state.selected.delete(photo.id);
-        await openShoot(shootId, true);
-        if (!el('compare-dialog').open) return;
-        if (leavesFilter) removeCompareItem(idx);
-        else renderCompare();
-      });
-    };
-
-    const rejectBtn = event.target.closest('[data-compare-reject]');
-    if (rejectBtn) {
-      const idx = Number(rejectBtn.dataset.compareReject);
-      const entry = state.compare.items[idx];
-      const photo = entry && state.shoot?.photos.find((p) => p.id === entry.photoId);
-      if (!photo) return;
-      const nextRejected = !photo.rejected;
-      mutateCompareShootItem(rejectBtn, idx, entry, photo, (state.filter === 'rejected') !== nextRejected, (onUndo) =>
-        setRejected([photo.id], nextRejected, onUndo),
-      );
-      return;
-    }
-
-    const toEditBtn = event.target.closest('[data-compare-to-edit]');
-    if (toEditBtn) {
-      const idx = Number(toEditBtn.dataset.compareToEdit);
-      const entry = state.compare.items[idx];
-      const photo = entry && state.shoot?.photos.find((p) => p.id === entry.photoId);
-      if (!photo || photo.rejected) return;
-      const mark = !isToEdit(photo);
-      mutateCompareShootItem(toEditBtn, idx, entry, photo, state.filter === 'to-edit' && !mark, (onUndo) =>
-        setToEdit([photo.id], mark, onUndo),
-      );
-      return;
-    }
-
-    const finalBtn = event.target.closest('[data-compare-final]');
-    if (finalBtn) {
-      const idx = Number(finalBtn.dataset.compareFinal);
-      const entry = state.compare.items[idx];
-      const photo = entry && state.shoot?.photos.find((p) => p.id === entry.photoId);
-      if (!photo) return;
-      guarded(finalBtn, () => togglePhotoFinal(photo, entry.version));
-    }
+    const button = event.target.closest('[data-photo-action]');
+    if (!button || !pane) return;
+    const idx = Number(pane.dataset.compareIndex);
+    const entry = state.compare.items[idx];
+    const photo = entry && photoById(entry.photoId);
+    if (!photo) return;
+    const action = button.dataset.photoAction;
+    if (action === 'quick-edit') return openQuickEdit(photo.id, entry.version);
+    if (action === 'final') return guarded(button, () => togglePhotoFinal(photo, entry.version));
+    if (action === 'to-edit' && photo.rejected) return;
+    guarded(button, () => triageCompareItem(idx, photo, action));
   });
+
+  async function triageCompareItem(idx, photo, action) {
+    const cmp = state.compare;
+    const entry = cmp.items[idx];
+    const {value, leavesFilter} = triageChange(photo, action, state.filter);
+    await changeTriage([photo.id], action, value, () => {
+      if (leavesFilter) {
+        state.selected.add(photo.id);
+        updateSelection();
+      }
+      if (!el('compare-dialog').open || state.compare !== cmp) return;
+      if (leavesFilter) cmp.items = KiraCompare.restoreAt(cmp.items, entry, idx);
+      renderCompare();
+    });
+    if (leavesFilter) state.selected.delete(photo.id);
+    await openShoot(cmp.shootId, true);
+    if (!el('compare-dialog').open || state.compare !== cmp) return;
+    const current = cmp.items.indexOf(entry);
+    if (leavesFilter && current >= 0) removeCompareItem(current);
+    else renderCompare();
+  }
 
   // Pointer drag-to-pan, double-click zoom, and wheel zoom on compare stages
   let compareDrag = null;
@@ -1528,13 +1516,13 @@
     const pane = el('compare-grid').querySelector(`.compare-pane[data-compare-index="${focused}"]`);
     if (!pane) return;
     if (cmp.source === 'shoot') {
-      const photo = state.shoot?.photos.find((p) => p.id === cmp.items[focused]?.photoId);
+      const photo = photoById(cmp.items[focused]?.photoId);
       if (!photo) return;
-      if ((key === 'x' && !photo.rejected) || (key === 'u' && photo.rejected)) pane.querySelector('[data-compare-reject]')?.click();
-      else if (key === 'q') pane.querySelector('[data-compare-quick-edit]')?.click();
-      else if (key === 'e') pane.querySelector('[data-compare-to-edit]')?.click();
+      if ((key === 'x' && !photo.rejected) || (key === 'u' && photo.rejected)) pane.querySelector('[data-photo-action="reject"]')?.click();
+      else if (key === 'q') pane.querySelector('[data-photo-action="quick-edit"]')?.click();
+      else if (key === 'e') pane.querySelector('[data-photo-action="to-edit"]')?.click();
     } else if (cmp.source === 'versions' && key === 'f') {
-      pane.querySelector('[data-compare-final]')?.click();
+      pane.querySelector('[data-photo-action="final"]')?.click();
     }
   });
 
@@ -1545,10 +1533,8 @@
   let qeCropDrag = null;
   let qeHoldOriginal = false;
 
-  const qeEditablePhotos = () => (state.shoot ? visiblePhotos().filter((p) => p.kind !== 'video') : []);
-
   function qeCurrentPhoto() {
-    return state.shoot?.photos.find((p) => p.id === state.quickEdit.photoId) || null;
+    return photoById(state.quickEdit.photoId) || null;
   }
 
   function qeOrientedDimensions() {
@@ -1588,15 +1574,11 @@
     return `${n > 0 ? '+' : ''}${Math.round(n)} (${n > 0 ? '+' : ''}${ev} EV)`;
   }
 
-  function updateQuickEditControls() {
-    const qe = state.quickEdit;
+  // Navigation depends on the shoot, not the sliders or crop handles.
+  function updateQuickEditPhoto() {
     const photo = qeCurrentPhoto();
-    const draft = qe.draft || KiraQuickEdit.defaultQuickEdit();
-    const photos = qeEditablePhotos();
-    const idx = photos.findIndex((p) => p.id === qe.photoId);
-
-    el('qe-prev').disabled = idx <= 0;
-    el('qe-next').disabled = idx < 0 || idx >= photos.length - 1;
+    el('qe-prev').disabled = !adjacentPhoto(state.gridPhotos, photo, -1, true);
+    el('qe-next').disabled = !adjacentPhoto(state.gridPhotos, photo, 1, true);
     el('qe-title').textContent = photo ? photo.stem : 'Quick edit';
     const toEdit = photo ? isToEdit(photo) : false;
     el('qe-to-edit-badge').classList.toggle('hidden', !toEdit);
@@ -1605,7 +1587,11 @@
     el('qe-to-edit').setAttribute('aria-pressed', String(toEdit));
     el('qe-reject').disabled = !photo;
     el('qe-reject').textContent = photo?.rejected ? 'Restore' : 'Reject';
+  }
 
+  function updateQuickEditControls() {
+    const qe = state.quickEdit;
+    const draft = qe.draft || KiraQuickEdit.defaultQuickEdit();
     const showingOriginal = qe.showOriginal || qeHoldOriginal;
     el('qe-original').classList.toggle('active', showingOriginal);
     el('qe-original').setAttribute('aria-pressed', String(showingOriginal));
@@ -1764,10 +1750,8 @@
   }
 
   function syncPhotoInState(updated) {
-    if (!state.shoot || !updated) return;
-    const target = state.shoot.photos.find((p) => p.id === updated.id);
+    const target = photoById(updated.id);
     if (target) Object.assign(target, updated);
-    if (state.photo?.id === updated.id) Object.assign(state.photo, updated);
   }
 
   async function persistQuickEditNow(shootId, photoId, draftSnapshot) {
@@ -1827,8 +1811,8 @@
     }
   }
 
-  function loadQuickEditPhoto(photoId, version = null) {
-    const photo = state.shoot?.photos.find((p) => p.id === photoId);
+  function loadQuickEditPhoto(photoId, version = null, step = 1) {
+    const photo = photoById(photoId);
     if (!photo || photo.kind === 'video') return;
     const chosen = version || defaultPhotoVersion(photo);
     const file = photo.files.find((f) => f.name === chosen) || viewablePhotoFiles(photo)[0];
@@ -1850,16 +1834,21 @@
 
     el('qe-status').textContent = photo.quick_edit ? 'Saved' : '';
     el('qe-crop-overlay').classList.add('hidden');
+    el('qe-canvas').classList.add('hidden');
     el('qe-stage-note').textContent = 'Loading…';
     el('qe-stage-note').classList.remove('hidden');
+    updateQuickEditPhoto();
     updateQuickEditControls();
 
     const img = new Image();
+    img.fetchPriority = 'high';
     img.onload = () => {
       if (qe.loadToken !== token) return;
       qe.img = img;
+      el('qe-canvas').classList.remove('hidden');
       renderQuickEditCanvas();
       updateQuickEditControls();
+      if (el('quick-edit-dialog').open) preloadNeighbor(photo, step, true);
     };
     img.onerror = () => {
       if (qe.loadToken !== token) return;
@@ -1878,12 +1867,10 @@
 
   async function stepQuickEdit(delta) {
     await flushQuickEditSave();
-    const photos = qeEditablePhotos();
-    const idx = photos.findIndex((p) => p.id === state.quickEdit.photoId);
-    const next = photos[idx + delta];
+    const next = adjacentPhoto(state.gridPhotos, qeCurrentPhoto(), delta, true);
     if (!next) return;
-    if (el('photo-dialog').open) showPhoto(next.id);
-    loadQuickEditPhoto(next.id);
+    if (el('photo-dialog').open) showPhoto(next.id, delta);
+    loadQuickEditPhoto(next.id, null, delta);
   }
 
   el('qe-prev').addEventListener('click', () => stepQuickEdit(-1));
@@ -2030,44 +2017,8 @@
     commitQuickEditDraft('canvas');
   });
 
-  // Triage actions directly inside Quick Edit: To edit & Reject/Restore.
-  el('qe-to-edit').addEventListener('click', () => guarded(el('qe-to-edit'), async () => {
-    const photo = qeCurrentPhoto();
-    if (!photo || photo.rejected) return;
-    await flushQuickEditSave();
-    const mark = !isToEdit(photo);
-    const leavesFilter = state.filter === 'to-edit' && !mark;
-    const photos = qeEditablePhotos();
-    const index = photos.findIndex((p) => p.id === photo.id);
-    const next = photos[index + 1] || photos[index - 1];
-    await setToEdit([photo.id], mark, () => {
-      if (el('quick-edit-dialog').open) updateQuickEditControls();
-    });
-    await openShoot(state.shoot.id, true);
-    if (!el('quick-edit-dialog').open) return;
-    if (leavesFilter) {
-      if (next) loadQuickEditPhoto(next.id);
-      else el('quick-edit-dialog').close();
-    } else {
-      updateQuickEditControls();
-    }
-  }));
-
-  el('qe-reject').addEventListener('click', () => guarded(el('qe-reject'), async () => {
-    const photo = qeCurrentPhoto();
-    if (!photo) return;
-    await flushQuickEditSave();
-    const photos = qeEditablePhotos();
-    const index = photos.findIndex((p) => p.id === photo.id);
-    const next = photos[index + 1] || photos[index - 1];
-    await setRejected([photo.id], !photo.rejected, () => {
-      if (el('quick-edit-dialog').open) updateQuickEditControls();
-    });
-    await openShoot(state.shoot.id, true);
-    if (!el('quick-edit-dialog').open) return;
-    if (next) loadQuickEditPhoto(next.id);
-    else el('quick-edit-dialog').close();
-  }));
+  el('qe-to-edit').addEventListener('click', () => guarded(el('qe-to-edit'), () => triageViewer('to-edit', true)));
+  el('qe-reject').addEventListener('click', () => guarded(el('qe-reject'), () => triageViewer('reject', true)));
 
   // Optional: bake adjustments into a real read-only _editN.jpg file in the shoot.
   el('qe-save-edit').addEventListener('click', () => guarded(el('qe-save-edit'), async () => {
@@ -2083,11 +2034,7 @@
     qe.draft = KiraQuickEdit.defaultQuickEdit();
     qe.saved = KiraQuickEdit.defaultQuickEdit();
     await openShoot(qe.shootId, true);
-    const refreshed = state.shoot?.photos.find((p) => p.id === photo.id);
-    if (refreshed && state.photo?.id === photo.id) {
-      state.photo = refreshed;
-      if (result.file) state.version = result.file;
-    }
+    if (result.file && state.photo?.id === photo.id) state.version = result.file;
     toast(result.file ? `Saved as ${result.file}` : 'Saved edit');
     el('quick-edit-dialog').close();
   }));
