@@ -7,6 +7,7 @@ replica status, import receipts, the iPad outbox, review items and caches.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -82,6 +83,46 @@ class StateDB:
         with self.lock:
             self.connection.executemany(sql, rows)
             self.connection.commit()
+
+    @staticmethod
+    def receipt_key(path: str | Path, size: int, mtime_ns: int) -> str:
+        return f"sha256|{path}|{size}|{mtime_ns}"
+
+    def import_receipts(self, root: Path) -> dict[str, str]:
+        """Only full hashes. Older, unprefixed receipts could come from a partial byte sample."""
+        prefix = "sha256|" + os.path.join(str(root), "")
+        return {
+            row["source_key"]: row["sha256"]
+            for row in self.execute(
+                "SELECT source_key, sha256 FROM receipts WHERE source_key >= ? AND source_key < ?",
+                (prefix, prefix + "\uffff"),
+            )
+        }
+
+    def scanned_hashes(self, root: Path) -> dict[str, tuple[int, int, str]]:
+        """Skip legacy scans that could have inherited an earlier, sampled import receipt."""
+        prefix = os.path.join(str(root), "")
+        return {
+            row["path"]: (row["size"], row["mtime_ns"], row["sha256"])
+            for row in self.execute(
+                """SELECT path, size, mtime_ns, sha256 FROM source_hashes s
+                   WHERE path >= ? AND path < ? AND NOT EXISTS (
+                       SELECT 1 FROM receipts r
+                       WHERE r.source_key = s.path || '|' || s.size || '|' || s.mtime_ns
+                         AND r.imported_at <= s.hashed_at AND r.sha256 = s.sha256
+                   )""",
+                (prefix, prefix + "\uffff"),
+            )
+        }
+
+    def save_scans(self, rows: list[tuple]) -> None:
+        """A new full hash supersedes any old sampled receipt for the same file."""
+        with self.lock, self.connection:
+            self.connection.executemany("INSERT OR REPLACE INTO source_hashes VALUES (?,?,?,?,?,?)", rows)
+            self.connection.executemany(
+                "DELETE FROM receipts WHERE source_key=?",
+                [(f"{path}|{size}|{mtime}",) for path, _, size, mtime, _, _ in rows],
+            )
 
     def get(self, key: str, default: str = "") -> str:
         rows = self.execute("SELECT value FROM kv WHERE key=?", (key,))

@@ -353,7 +353,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._send_json(self.app.library.shoot_summary(shoot), status=HTTPStatus.CREATED)
 
     def _h_shoot(self, params: dict, query: dict) -> None:
-        self._send_json(self.app.library.shoot_view(params["shoot_id"]))
+        self._send_bytes(self.app.library.shoot_view_json(params["shoot_id"]), "application/json; charset=utf-8")
 
     def _h_shoot_rename(self, params: dict, query: dict) -> None:
         shoot = self.app.library.rename_shoot(params["shoot_id"], str(self._read_json().get("name", "")))

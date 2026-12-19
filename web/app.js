@@ -653,6 +653,7 @@
     const counts = report.counts || {};
     const labels = {new: 'new items', original: 'extra originals (RAW/JPEG pairs)', edit: 'edits filed with their originals', copy: 'lower-quality copies set aside', duplicate: 'already in the library', review: 'waiting for review', sidecar: 'sidecars', project: 'project files', loose: 'loose files', ignored: 'ignored'};
     const lines = Object.entries(counts).map(([key, value]) => `<li>${value} ${escapeHtml(labels[key] || key)}</li>`);
+    if (report.recognised) lines.push(`<li class="muted">${report.recognised} recognised without copying them</li>`);
     if (report.failed?.length) lines.push(`<li class="error-text">${report.failed.length} failed: ${escapeHtml(report.failed.slice(0, 3).map((f) => `${f.name} (${f.error})`).join(', '))}</li>`);
     return `<ul>${lines.join('') || '<li>Nothing new.</li>'}</ul>`;
   }

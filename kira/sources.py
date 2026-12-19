@@ -13,6 +13,7 @@ same drive. Two clean-ups follow from that, and neither erases anything:
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import threading
 import uuid
@@ -98,20 +99,6 @@ class SourceBrowser:
         root = self.library.root
         return root is not None and (path == root or path.is_relative_to(root))
 
-    def _walk(self, root: Path):
-        """Files under ``root``, never descending into the library itself."""
-        for folder, directories, names in os.walk(root):
-            directories[:] = [
-                name
-                for name in directories
-                if name.casefold() not in SKIPPED_SOURCE_DIRS
-                and _visible(name)
-                and not self._inside_library(Path(folder) / name)
-            ]
-            for name in names:
-                if _visible(name):
-                    yield Path(folder) / name
-
     def _entries(self, root: Path, recursive: bool):
         """(path, stat) for each file in ``root``, and below it when ``recursive``.
 
@@ -133,6 +120,7 @@ class SourceBrowser:
                     if entry.is_dir():
                         if (
                             recursive
+                            and not entry.is_symlink()
                             and entry.name.casefold() not in SKIPPED_SOURCE_DIRS
                             and not self._inside_library(Path(entry.path))
                         ):
@@ -152,30 +140,39 @@ class SourceBrowser:
         rows = self._rows("path LIKE ?", (f"{prefix}%",))
         return {path: row for path, row in rows.items() if path.casefold().startswith(prefix.casefold())}
 
-    def _receipt(self, path: Path, size: int, mtime_ns: int) -> str | None:
-        rows = self.state.execute("SELECT sha256 FROM receipts WHERE source_key=?", (f"{path}|{size}|{mtime_ns}",))
-        return rows[0]["sha256"] if rows else None
-
     def scan(self, root: Path, progress: Callable | None = None, cancelled: threading.Event | None = None) -> dict:
         """Hash every file under ``root`` that changed since it was last hashed, several at a time."""
         root = resolve_directory(str(root))
         if self._inside_library(root):
             raise KiraError(HTTPStatus.BAD_REQUEST, "This folder is inside the library; Kira already knows its files")
-        known = self._rows_under(root)
+        known = self.state.scanned_hashes(root)
+        receipts = self.state.import_receipts(root)
         todo: list[tuple[Path, int, int]] = []
-        reused = 0
-        files = list(self._walk(root))
-        for path in files:
-            info = path.stat()
-            row = known.get(str(path))
-            if row and row["size"] == info.st_size and row["mtime_ns"] == info.st_mtime_ns:
+        pending = []
+        reused = total = 0
+
+        def flush() -> None:
+            if pending:
+                self.state.save_scans(pending)
+                pending.clear()
+
+        def remember(path: str, size: int, mtime: int, digest: str) -> None:
+            pending.append((path, os.path.dirname(path), size, mtime, digest, utc_now()))
+            if len(pending) >= 256:
+                flush()
+
+        for path, info in self._entries(root, recursive=True):
+            total += 1
+            size, mtime = info.st_size, info.st_mtime_ns
+            row = known.get(path)
+            if row and row[:2] == (size, mtime):
                 continue
-            receipt = self._receipt(path, info.st_size, info.st_mtime_ns)
+            receipt = receipts.get(self.state.receipt_key(path, size, mtime))
             if receipt:
-                self._remember(path, info.st_size, info.st_mtime_ns, receipt)
+                remember(path, size, mtime, receipt)
                 reused += 1
-                continue
-            todo.append((path, info.st_size, info.st_mtime_ns))
+            else:
+                todo.append((Path(path), size, mtime))
         failed: list[dict] = []
         done = 0
         for (path, size, mtime_ns), digest, error in ordered_parallel(
@@ -185,18 +182,13 @@ class SourceBrowser:
             if error is not None:
                 failed.append({"name": path.name, "error": str(error)})
             else:
-                self._remember(path, size, mtime_ns, digest)
+                remember(str(path), size, mtime_ns, digest)
             if progress:
                 progress(done, len(todo), path.name)
+        flush()
         with self.lock:
             self._groups.pop(root.anchor.casefold(), None)
-        return {"total": len(files), "hashed": done - len(failed), "reused": reused, "failed": failed}
-
-    def _remember(self, path: Path, size: int, mtime_ns: int, digest: str) -> None:
-        self.state.execute(
-            "INSERT OR REPLACE INTO source_hashes VALUES (?,?,?,?,?,?)",
-            (str(path), str(path.parent), size, mtime_ns, digest, utc_now()),
-        )
+        return {"total": total, "hashed": done - len(failed), "reused": reused, "failed": failed}
 
     # -- Duplicates -----------------------------------------------------------------
 
@@ -386,16 +378,46 @@ class SourceBrowser:
                         "reason": f"Same bytes as {keep}",
                     }
                 )
+        if folder.resolve() != folder:
+            raise KiraError(HTTPStatus.CONFLICT, f"Cannot write duplicate shortcuts through a link at {folder}.")
         folder.mkdir(exist_ok=True)
+        # The folder can predate Kira. Only replace or remove shortcuts whose
+        # contents still match what this installation wrote on its previous run.
+        cache_key = f"source_links:{os.path.normcase(str(folder))}"
+        previous = json.loads(self.state.get(cache_key, "{}"))
         wanted = {os.path.normcase(link["link"]) for link in links}
-        stale = [path for path in folder.rglob("*.lnk") if os.path.normcase(str(path)) not in wanted]
-        for path in stale:  # shortcuts from an earlier run whose file is no longer a duplicate
-            path.unlink(missing_ok=True)
+        stale = []
+        for path in folder.rglob("*.lnk"):
+            key = os.path.normcase(str(path))
+            if key not in previous or previous[key] != _shortcut_identity(path):
+                if key in wanted:
+                    raise KiraError(
+                        HTTPStatus.CONFLICT, f"A shortcut already exists at {path}. Move it before retrying."
+                    )
+                continue
+            if key not in wanted:
+                stale.append(path)
+        note_path = folder / LINKS_NOTE
+        heading = f"Duplicates under {current}, found by Kira."
+        if note_path.is_symlink():
+            raise KiraError(HTTPStatus.CONFLICT, f"Cannot write the duplicate list through a link at {note_path}.")
+        if note_path.exists():
+            with note_path.open("rb") as handle:
+                if handle.readline(4096).rstrip() != heading.encode("utf-8"):
+                    raise KiraError(
+                        HTTPStatus.CONFLICT, f"Move the existing {note_path} before writing duplicate shortcuts."
+                    )
         for link in links:
-            Path(link["link"]).parent.mkdir(parents=True, exist_ok=True)
+            parent = Path(link["link"]).parent
+            if not parent.resolve().is_relative_to(folder):
+                raise KiraError(HTTPStatus.CONFLICT, f"Shortcut folder is outside {folder}.")
+            parent.mkdir(parents=True, exist_ok=True)
         _make_shortcuts(links)
+        for path in stale:
+            path.unlink(missing_ok=True)
+        self.state.set(cache_key, json.dumps({key: _shortcut_identity(Path(key)) for key in wanted}))
         note = [
-            f"Duplicates under {current}, found by Kira.",
+            heading,
             "",
             "Each shortcut in this folder points at a file whose bytes are identical (same SHA-256)",
             "to another file on this drive. Nothing was moved or deleted: the files are still where",
@@ -410,7 +432,7 @@ class SourceBrowser:
             note.append(f"KEEP  {group['keep']['path']}  ({group['size']:,} bytes, SHA-256 {group['sha256']})")
             note.extend(f"  dup {item['path']}" for item in group["copies"])
             note.append("")
-        (folder / LINKS_NOTE).write_text("\n".join(note), encoding="utf-8")
+        note_path.write_text("\n".join(note), encoding="utf-8")
         return {"folder": str(folder), "links": len(links), "groups": len(groups), "removed_stale": len(stale)}
 
     # -- Clean-up: copies of library files on the library drive --------------------------
@@ -438,10 +460,18 @@ class SourceBrowser:
                 if self._inside_library(source):  # the library's own files are what is being kept
                     continue
                 shoot, photo = library.photo(known[0], known[1])
-                kept = library.relative_path(shoot, photo, library.file_record(photo, known[2]))
+                record = library.file_record(photo, known[2])
+                kept = library.relative_path(shoot, photo, record)
                 target = library._free_path(batch / source.parent.relative_to(source.anchor), source.name)
                 reason = f"Same bytes as {kept} in the library (SHA-256 {row['sha256']})"
                 try:
+                    # The manifest and source scan may both be stale. Recheck the
+                    # actual bytes before moving a potentially unique file to trash.
+                    if sha256_file(root / kept) != row["sha256"] or sha256_file(source) != row["sha256"]:
+                        failed.append(
+                            {"name": source.name, "error": "File changed since the scan. Rescan before cleanup."}
+                        )
+                        continue
                     target.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(source, target)  # same drive: a rename, so it is instant and reversible
                 except OSError as exc:
@@ -488,6 +518,10 @@ def _com_call(pointer: ctypes.c_void_p, index: int, types: tuple = (), *argument
 _QUERY = (ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p))
 _TEXT = (ctypes.c_wchar_p,)
 _SAVE = (ctypes.c_wchar_p, ctypes.c_int)
+
+
+def _shortcut_identity(path: Path) -> str:
+    return os.readlink(path) if path.is_symlink() else sha256_file(path)
 
 
 def _make_shortcuts(links: list[dict]) -> None:
