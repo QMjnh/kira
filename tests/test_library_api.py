@@ -1013,6 +1013,53 @@ class LibraryWorkflowTest(unittest.TestCase):
         inline = self.request("GET", f"{base}?inline=1", headers={"Range": "bytes=0-9"})
         self.assertEqual(inline, (self.card / "C0001.MP4").read_bytes()[:10])
 
+    def test_unfinal_and_to_edit_category(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        make_photo(self.card / "DSC00001.JPG", taken="2026:07:01 10:00:00", seed=1)
+        make_photo(self.card / "DSC00002.JPG", taken="2026:07:01 10:05:00", seed=2)
+        shoot_id = self.import_card()["shoot_id"]
+
+        shoot = self.request("GET", f"/api/shoots/{shoot_id}")
+        first, second = shoot["photos"]
+        self.assertEqual(shoot["to_edit_count"], 0)
+        self.assertIsNone(first["final"])
+        self.assertFalse(first["final_pinned"])
+
+        # Pinning an original as Final and then clearing it leaves no Final.
+        pinned = self.request(
+            "POST", f"/api/shoots/{shoot_id}/final", {"photo_id": first["id"], "name": "DSC00001.JPG"}
+        )
+        self.assertEqual(pinned["final"], "DSC00001.JPG")
+        self.assertTrue(pinned["final_pinned"])
+        self.assertEqual(self.request("GET", f"/api/shoots/{shoot_id}")["edited_count"], 1)
+
+        unpinned = self.request("POST", f"/api/shoots/{shoot_id}/final", {"photo_id": first["id"], "name": None})
+        self.assertIsNone(unpinned["final"])
+        self.assertFalse(unpinned["final_pinned"])
+        self.assertEqual(self.request("GET", f"/api/shoots/{shoot_id}")["edited_count"], 0)
+
+        # Marking photos to edit updates shoot and overview counts, excluding rejects.
+        self.request(
+            "POST",
+            f"/api/shoots/{shoot_id}/tags",
+            {"photo_ids": [first["id"], second["id"]], "add": ["to-edit"], "remove": []},
+        )
+        self.assertEqual(self.request("GET", f"/api/shoots/{shoot_id}")["to_edit_count"], 2)
+        self.assertEqual(self.request("GET", "/api/library")["shoots"][0]["to_edit_count"], 2)
+
+        self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [second["id"]], "rejected": True})
+        self.assertEqual(self.request("GET", f"/api/shoots/{shoot_id}")["to_edit_count"], 1)
+
+        self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [second["id"]], "rejected": False})
+        self.assertEqual(self.request("GET", f"/api/shoots/{shoot_id}")["to_edit_count"], 2)
+
+        self.request(
+            "POST",
+            f"/api/shoots/{shoot_id}/tags",
+            {"photo_ids": [first["id"], second["id"]], "add": [], "remove": ["to-edit"]},
+        )
+        self.assertEqual(self.request("GET", f"/api/shoots/{shoot_id}")["to_edit_count"], 0)
+
     def test_wrong_token_is_rejected(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         with self.assertRaises(urllib.error.HTTPError) as caught:

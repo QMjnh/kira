@@ -99,6 +99,7 @@
         <div class="toolbar">
           <div class="segmented" role="tablist" aria-label="Filter">
             <button type="button" data-filter="kept" class="active">Keepers</button>
+            <button type="button" data-filter="to-edit">To edit</button>
             <button type="button" data-filter="edited">Edited</button>
             <button type="button" data-filter="unedited">Not edited</button>
             <button type="button" data-filter="rejected">Rejected</button>
@@ -106,6 +107,7 @@
           <div class="row selection-actions">
             <span id="selection-count" class="muted"></span>
             <button id="select-all" class="quiet-button small" type="button">Select all</button>
+            <button id="to-edit-selected" class="quiet-button small" type="button" disabled>To edit</button>
             <button id="send-ipad" class="primary-button small" type="button" disabled>Send to iPad</button>
             <select id="send-format" class="small" aria-label="File to send">
               <option value="raw">RAW when available</option>
@@ -343,17 +345,21 @@
       <div class="dialog-body">
         <div id="photo-viewer" class="viewer"><img alt=""><video controls playsinline preload="metadata"></video><p class="viewer-none hidden"></p></div>
         <aside class="versions">
-          <div class="row spread"><h2 id="photo-title"></h2><button class="quiet-button small" type="button" data-close>Close</button></div>
+          <div class="row spread">
+            <div class="row wrap"><h2 id="photo-title"></h2><span id="photo-to-edit-badge" class="pill to-edit hidden">To edit</span></div>
+            <button class="quiet-button small" type="button" data-close>Close</button>
+          </div>
           <p id="photo-meta" class="muted"></p>
           <ol id="version-list" class="version-list"></ol>
           <div class="row wrap">
             <button id="make-final" class="primary-button small" type="button">Make Final</button>
+            <button id="toggle-to-edit" class="quiet-button small" type="button">To edit</button>
             <button id="download-version" class="quiet-button small" type="button">Download</button>
             <button id="toggle-reject" class="quiet-button small" type="button">Reject</button>
             <button id="delete-version" class="danger-button small desktop-only" type="button">Move to trash</button>
           </div>
           <p class="muted small-text">Nothing is overwritten. Each edit that comes back becomes the next version; the Final is the one shown in Google Photos.</p>
-          <p class="muted small-text desktop-only">Keys: ← → next photo · X reject · U restore · F make Final</p>
+          <p class="muted small-text desktop-only">Keys: ← → next photo · E to edit · X reject · U restore · F toggle Final</p>
         </aside>
       </div>
     </dialog>

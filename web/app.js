@@ -29,6 +29,8 @@
   };
 
   const el = (id) => document.getElementById(id);
+  const TO_EDIT_TAG = 'to-edit';
+  const isToEdit = (photo) => (photo.tags || []).some((tag) => tag.toLowerCase() === TO_EDIT_TAG);
   const views = ['pair', 'setup', 'library', 'shoot', 'import', 'drives', 'review', 'ipad', 'cloud'];
   const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const plural = (count, word, many = `${word}s`) => `${count} ${count === 1 ? word : many}`;
@@ -229,7 +231,7 @@
     el('shoot-grid').innerHTML = lib.shoots.map((shoot) => {
       const cover = shoot.cover ? `<img loading="lazy" src="${previewUrl(shoot.id, shoot.cover.photo_id, shoot.cover.file)}" alt="">` : '<div class="no-cover"></div>';
       const dates = shoot.first_capture ? `${day(shoot.first_capture)}${day(shoot.last_capture) !== day(shoot.first_capture) ? ` – ${day(shoot.last_capture)}` : ''}` : shoot.year;
-      return `<a class="shoot-card" href="#shoot/${shoot.id}">${cover}<div class="shoot-card-body"><b>${escapeHtml(shoot.name)}</b><span class="muted">${escapeHtml(dates)}</span><span class="muted">${plural(shoot.photo_count, 'photo')} · ${shoot.edited_count} edited</span></div></a>`;
+      return `<a class="shoot-card" href="#shoot/${shoot.id}">${cover}<div class="shoot-card-body"><b>${escapeHtml(shoot.name)}</b><span class="muted">${escapeHtml(dates)}</span><span class="muted">${plural(shoot.photo_count, 'photo')}${shoot.to_edit_count ? ` · ${shoot.to_edit_count} to edit` : ''} · ${shoot.edited_count} edited</span></div></a>`;
     }).join('');
   }
 
@@ -269,6 +271,7 @@
     const photos = state.shoot.photos;
     if (state.filter === 'rejected') return photos.filter((p) => p.rejected);
     const kept = photos.filter((p) => !p.rejected);
+    if (state.filter === 'to-edit') return kept.filter(isToEdit);
     if (state.filter === 'edited') return kept.filter((p) => p.files.some((f) => f.role === 'edit'));
     if (state.filter === 'unedited') return kept.filter((p) => !p.files.some((f) => f.role === 'edit'));
     return kept;
@@ -277,7 +280,7 @@
   function renderShoot() {
     const shoot = state.shoot;
     el('shoot-title').textContent = shoot.name;
-    el('shoot-meta').textContent = `${plural(shoot.photo_count, 'photo')} · ${shoot.edited_count} edited · ${shoot.rejected_count} rejected · ${shoot.path}`;
+    el('shoot-meta').textContent = `${plural(shoot.photo_count, 'photo')} · ${shoot.to_edit_count || 0} to edit · ${shoot.edited_count} edited · ${shoot.rejected_count} rejected · ${shoot.path}`;
     const photos = visiblePhotos();
     el('shoot-empty').classList.toggle('hidden', photos.length > 0);
     el('photo-grid').innerHTML = photos.map((photo) => {
@@ -285,6 +288,7 @@
       const formats = [...new Set(photo.files.filter((f) => f.role === 'original').map((f) => f.name.split('.').pop().toUpperCase()))].join('+');
       const image = photo.cover ? `<img loading="lazy" src="${previewUrl(shoot.id, photo.id, photo.cover)}" alt="">` : `<div class="no-cover">${escapeHtml(formats || photo.kind)}</div>`;
       const badges = [
+        isToEdit(photo) ? '<span class="pill to-edit">To edit</span>' : '',
         edits ? `<span class="pill edited">${edits === 1 ? 'Edited' : `${edits} edits`}</span>` : '',
         photo.kind === 'video' ? '<span class="pill">Video</span>' : '',
       ].join('');
@@ -300,7 +304,11 @@
 
   function updateSelection() {
     const count = state.selected.size;
+    const selectedPhotos = state.shoot.photos.filter((p) => state.selected.has(p.id));
+    const allToEdit = count > 0 && selectedPhotos.every(isToEdit);
     el('selection-count').textContent = count ? `${count} selected` : '';
+    el('to-edit-selected').disabled = !count || state.filter === 'rejected';
+    el('to-edit-selected').textContent = (state.filter === 'to-edit' || allToEdit) ? 'Remove from To edit' : 'To edit';
     el('send-ipad').disabled = !count;
     el('reject-selected').disabled = !count;
     el('reject-selected').textContent = state.filter === 'rejected' ? 'Restore' : 'Reject';
@@ -354,6 +362,39 @@
     state.selected.clear();
     updateSelection();
     loadLibrary();
+  }));
+
+  // Adds or removes photos from the "To edit" category, then offers to undo it.
+  async function setToEdit(photoIds, toEdit, onUndo = null) {
+    const shootId = state.shoot.id;
+    const send = (value) => post(`/api/shoots/${shootId}/tags`, {
+      photo_ids: photoIds,
+      add: value ? [TO_EDIT_TAG] : [],
+      remove: value ? [] : [TO_EDIT_TAG],
+    });
+    await send(toEdit);
+    toast(`${plural(photoIds.length, 'photo')} ${toEdit ? 'marked to edit' : 'removed from To edit'}`, false, {
+      label: 'Undo',
+      run: async () => {
+        await send(!toEdit);
+        if (state.shoot?.id === shootId) {
+          await openShoot(shootId, true);
+          if (el('photo-dialog').open && state.photo) {
+            const updated = state.shoot.photos.find((p) => p.id === state.photo.id);
+            if (updated) { state.photo = updated; renderPhoto(); }
+          }
+          if (onUndo) onUndo();
+        }
+      },
+    });
+  }
+
+  el('to-edit-selected').addEventListener('click', () => guarded(el('to-edit-selected'), async () => {
+    const ids = [...state.selected];
+    const selectedPhotos = state.shoot.photos.filter((p) => state.selected.has(p.id));
+    const mark = state.filter !== 'to-edit' && !selectedPhotos.every(isToEdit);
+    await setToEdit(ids, mark);
+    await openShoot(state.shoot.id);
   }));
 
   // Rejects or restores photos, then offers to undo it.
@@ -499,8 +540,8 @@
     el('photo-dialog').showModal();
   }
 
-  // Left/right arrows step through the photos the grid is showing; X, U and F reject, restore and
-  // make Final like in Lightroom. Clicking the buttons keeps their disabled state and error handling.
+  // Left/right arrows step through the photos the grid is showing; E, X, U and F mark To edit,
+  // reject, restore and toggle Final. Clicking the buttons keeps their disabled state and error handling.
   document.addEventListener('keydown', (event) => {
     if (!el('photo-dialog').open || event.ctrlKey || event.metaKey || event.altKey) return;
     const step = {ArrowLeft: -1, ArrowRight: 1}[event.key];
@@ -518,12 +559,15 @@
     if (event.repeat) return;
     const key = event.key.toLowerCase();
     if ((key === 'x' && !state.photo.rejected) || (key === 'u' && state.photo.rejected)) el('toggle-reject').click();
+    else if (key === 'e') el('toggle-to-edit').click();
     else if (key === 'f') el('make-final').click();
   });
 
   function renderPhoto() {
     const photo = state.photo;
+    const toEdit = isToEdit(photo);
     el('photo-title').textContent = photo.stem;
+    el('photo-to-edit-badge').classList.toggle('hidden', !toEdit);
     el('photo-meta').textContent = [captureLabel(photo.capture_time) ?? '', photo.model, photo.origin !== 'other' ? photo.origin : ''].filter(Boolean).join(' · ');
     const order = {original: 0, live: 1, edit: 2, project: 3, sidecar: 4, copy: 5};
     const files = [...photo.files].sort((a, b) => order[a.role] - order[b.role] || (a.edit || 0) - (b.edit || 0));
@@ -538,8 +582,15 @@
     const playable = file && !file.missing && isVideoName(file.name);
     setViewer(el('photo-viewer'), still, playable ? fileUrl(state.shoot.id, photo.id, state.version, '?inline=1') : '');
     const finalable = file && ['original', 'edit'].includes(file.role) && photo.kind !== 'video';
-    el('make-final').disabled = !finalable || (photo.final === file.name && photo.final_pinned);
-    el('make-final').textContent = photo.final === file?.name ? (photo.final_pinned ? 'Final' : 'Keep as Final') : 'Make Final';
+    const isPinnedFinal = Boolean(file && photo.final === file.name && photo.final_pinned);
+    const hasEdits = photo.files.some((f) => f.role === 'edit' && !f.missing);
+    el('make-final').disabled = !finalable;
+    el('make-final').className = isPinnedFinal ? 'quiet-button small' : 'primary-button small';
+    el('make-final').textContent = isPinnedFinal
+      ? (hasEdits ? 'Unpin Final' : 'Remove Final')
+      : (photo.final === file?.name ? 'Keep as Final' : 'Make Final');
+    el('toggle-to-edit').disabled = photo.rejected;
+    el('toggle-to-edit').textContent = toEdit ? 'Remove from To edit' : 'To edit';
     el('toggle-reject').textContent = photo.rejected ? 'Restore' : 'Reject';
   }
 
@@ -551,10 +602,35 @@
   });
 
   el('make-final').addEventListener('click', () => guarded(el('make-final'), async () => {
-    const photo = await post(`/api/shoots/${state.shoot.id}/final`, {photo_id: state.photo.id, name: state.version});
+    const unpin = state.photo.final === state.version && state.photo.final_pinned;
+    const photo = await post(`/api/shoots/${state.shoot.id}/final`, {
+      photo_id: state.photo.id,
+      name: unpin ? null : state.version,
+    });
     Object.assign(state.photo, photo);
     renderPhoto();
-    openShoot(state.shoot.id, true);
+    await openShoot(state.shoot.id, true);
+    const updated = state.shoot?.photos.find((p) => p.id === photo.id);
+    if (updated) state.photo = updated;
+  }));
+
+  el('toggle-to-edit').addEventListener('click', () => guarded(el('toggle-to-edit'), async () => {
+    const photo = state.photo;
+    const mark = !isToEdit(photo);
+    const leavesFilter = state.filter === 'to-edit' && !mark;
+    const photos = visiblePhotos();
+    const index = photos.findIndex((p) => p.id === photo.id);
+    const next = photos[index + 1] || photos[index - 1];
+    await setToEdit([photo.id], mark);
+    await openShoot(state.shoot.id, true);
+    if (!el('photo-dialog').open) return;
+    if (leavesFilter) {
+      if (next) showPhoto(next.id);
+      else el('photo-dialog').close();
+    } else {
+      const updated = state.shoot.photos.find((p) => p.id === photo.id);
+      if (updated) { state.photo = updated; renderPhoto(); }
+    }
   }));
 
   el('download-version').addEventListener('click', () => {

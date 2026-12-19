@@ -80,6 +80,7 @@ STAGING_DIR = ".kira-staging"
 MANIFEST_SCHEMA = 1
 MEDIA_ROLES = {"original", "edit", "copy", "live"}
 READ_ONLY_ROLES = {"original", "edit", "copy", "live"}
+TO_EDIT_TAG = "to-edit"
 REJECT_SOURCE_DIRS = {"unselect", "unselected", "unselected_jpeg", "rejects", "_rejects"}
 SKIPPED_SOURCE_DIRS = {
     "$recycle.bin",
@@ -421,6 +422,9 @@ class Library:
             "photo_count": len(kept),
             "rejected_count": len(photos) - len(kept),
             "edited_count": sum(1 for photo in kept if self.effective_final(photo)),
+            "to_edit_count": sum(
+                1 for photo in kept if any(tag.casefold() == TO_EDIT_TAG for tag in photo.get("tags", []))
+            ),
             "first_capture": times[0] if times else "",
             "last_capture": times[-1] if times else "",
             "cover": {"photo_id": cover["id"], "file": self._cover(cover)} if cover else None,
