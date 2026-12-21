@@ -910,11 +910,6 @@ def _make_mp4_bytes(seed: int, target_size: int) -> bytes:
     return ftyp + mdat_hdr + body
 
 
-def _make_raw_bytes(seed: int, target_size: int) -> bytes:
-    block = hashlib.sha256(f"raw-{seed}".encode()).digest()
-    return (block * (target_size // len(block) + 1))[:target_size]
-
-
 # ---------------------------------------------------------------------------
 # Benchmark runners
 # ---------------------------------------------------------------------------
