@@ -719,15 +719,6 @@ class Outbox:
         except OSError:
             return False
 
-    def cleanup_pairs(self) -> dict[str, str]:
-        """Read-only compatibility response for the original version of Kira Cleanup."""
-        # Verify the PC copies outside the catalog lock. Never rely solely on cached metadata.
-        return {
-            item["source"]: item["target"]
-            for item in self.replacement_candidates().values()
-            if self.replacement_verified(item)
-        }
-
     def received(self, limit: int) -> dict:
         """Show saved versions across shoots, independent of the outgoing queue."""
         self.library.prepare_edit_versions()
@@ -800,12 +791,11 @@ class Outbox:
     def remove(self, item_id: str) -> None:
         self.state.execute("DELETE FROM outbox WHERE id=? AND state!='cleared'", (item_id,))
 
-    def clear(self, *, include_waiting: bool = False) -> dict:
+    def clear(self) -> dict:
         with self.library.lock, self.state.lock, self.state.connection as db:
             # Keep records of downloads so Lightroom exports still match their originals.
             cleared = db.execute("UPDATE outbox SET state='cleared' WHERE state='sent'").rowcount
-            if include_waiting:
-                cleared += db.execute("DELETE FROM outbox WHERE state='waiting'").rowcount
+            cleared += db.execute("DELETE FROM outbox WHERE state='waiting'").rowcount
         return {"cleared": cleared}
 
     def _hints(self) -> tuple[set[str], str | None]:

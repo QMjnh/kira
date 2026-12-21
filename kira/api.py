@@ -93,12 +93,10 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "ipad", "outbox"), ("GET",), "_h_ipad_outbox", False),
     (("api", "ipad", "outbox"), ("DELETE",), "_h_ipad_clear_all", False),
     (("api", "ipad", "outbox.zip"), ("GET", "HEAD"), "_h_ipad_outbox_zip", False),
-    (("api", "ipad", "outbox", "clear"), ("POST",), "_h_ipad_outbox_clear", False),
     (("api", "ipad", "outbox", "{item_id}"), ("GET", "HEAD"), "_h_ipad_outbox_file", False),
     (("api", "ipad", "outbox", "{item_id}"), ("DELETE",), "_h_ipad_outbox_remove", False),
     (("api", "ipad", "receive"), ("POST", "PUT"), "_h_ipad_receive", False),
     (("api", "ipad", "received"), ("GET",), "_h_ipad_received", False),
-    (("api", "ipad", "cleanup"), ("GET",), "_h_ipad_cleanup", False),
     (("api", "ipad", "replace"), ("GET",), "_h_ipad_replace", False),
     (("api", "ipad", "replace", "retry"), ("POST",), "_h_ipad_retry", False),
     (("api", "ipad", "replace", "mode"), ("POST",), "_h_ipad_replace_mode", False),
@@ -106,7 +104,6 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "ipad", "replace", "batch", "{batch_id}", "{chunk}"), ("GET", "HEAD"), "_h_ipad_replace_batch", False),
     (("api", "ipad", "replace", "done", "{batch_id}"), ("POST",), "_h_ipad_replace_done", False),
     (("api", "ipad", "replace", "{item_id}", "{digest}", "{name}"), ("GET", "POST"), "_h_ipad_replacement", False),
-    (("api", "ipad", "setup"), ("GET",), "_h_ipad_setup", True),
     (("api", "google", "status"), ("GET",), "_h_google_status", True),
     (("api", "google", "connect"), ("POST",), "_h_google_connect", True),
     (("api", "google", "disconnect"), ("POST",), "_h_google_disconnect", True),
@@ -678,7 +675,6 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             {
                 "items": items,
                 "photos_count": len(photos),
-                "cleanup_url": self._shortcut_url(base, "/api/ipad/cleanup"),
                 "replace_url": self._shortcut_url(base, "/api/ipad/replace"),
                 "replace_mode": self.app.outbox.replace_mode(),
                 "ipad_auto_backup": self.app.library.ipad_auto_backup,
@@ -817,15 +813,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self.app.outbox.remove(params["item_id"])
         self._send_json({"ok": True})
 
-    def _h_ipad_outbox_clear(self, params: dict, query: dict) -> None:
-        self._discard_optional_body()
-        self._send_json(self.app.outbox.clear())
-
     def _h_ipad_clear_all(self, params: dict, query: dict) -> None:
-        self._send_json(self.app.outbox.clear(include_waiting=True))
-
-    def _h_ipad_cleanup(self, params: dict, query: dict) -> None:
-        self._send_json(self.app.outbox.cleanup_pairs())
+        self._send_json(self.app.outbox.clear())
 
     def _h_ipad_replace(self, params: dict, query: dict) -> None:
         window = self.app.outbox.replacement_window()
@@ -923,18 +912,6 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             self._send_bytes(message.encode("utf-8"), "text/plain; charset=utf-8")
             return
         self._send_json(result)
-
-    def _h_ipad_setup(self, params: dict, query: dict) -> None:
-        base = self._ipad_url()
-        token = quote(self.app.token, safe="")
-        self._send_json(
-            {
-                "address": base,
-                "outbox_urls": f"{base}/api/ipad/outbox?format=urls&token={token}",
-                "receive_url": f"{base}/api/ipad/receive?format=text&token={token}&name=",
-                "pair_url": self._pair_url(base),
-            }
-        )
 
     # -- Google ---------------------------------------------------------------------
 
@@ -1275,7 +1252,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         if supplied and secrets.compare_digest(supplied, self.app.token):
             return
         path = urlparse(self.path).path
-        if path in {"/api/ipad/receive", "/api/ipad/import", "/api/ipad/cleanup", "/api/ipad/replace"} or (
+        if path in {"/api/ipad/receive", "/api/ipad/import", "/api/ipad/replace"} or (
             path.startswith(("/api/ipad/import/", "/api/ipad/replace/"))
             and path not in {"/api/ipad/replace/retry", "/api/ipad/replace/mode"}
         ):

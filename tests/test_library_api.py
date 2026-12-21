@@ -270,16 +270,13 @@ class LibraryWorkflowTest(unittest.TestCase):
         downloaded = f"{outbox}/{items['DSC00001']['id']}"
         pending = f"{outbox}/{items['DSC00002']['id']}"
         self.request("GET", downloaded)
-
-        # The existing sent-only action still leaves pending downloads available.
-        self.assertEqual(self.request("POST", f"{outbox}/clear", {})["cleared"], 1)
-        self.assertEqual(self.request("GET", "/api/library")["outbox_waiting"], 1)
         self.request("GET", pending)
         self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [photo_ids["DSC00002"]]})
         waiting = self.request("GET", f"{outbox}?state=waiting")["items"]
         self.assertEqual(len(waiting), 1)
 
-        self.assertEqual(self.request("DELETE", outbox)["cleared"], 2)
+        # Clearing marks sent entries cleared and cancels the waiting one.
+        self.assertEqual(self.request("DELETE", outbox)["cleared"], 3)
         self.assertEqual(self.request("DELETE", outbox)["cleared"], 0)
         self.assertEqual(self.request("GET", outbox)["items"], [])
         self.assertEqual(self.request("GET", f"{outbox}?format=urls"), b"")
@@ -710,7 +707,7 @@ class LibraryWorkflowTest(unittest.TestCase):
             self.assertEqual(photos.upload_finals()["waiting_for_ipad"], [{"shoot": "Trip", "file": small.name}])
             self.assertFalse(fake.albums)
             self.assertEqual(self.app.outbox.replacement_window()["count"], 0)
-            self.assertEqual(self.app.outbox.cleanup_pairs(), {})
+            self.assertEqual(self.app.outbox.replacement_candidates(), {})
             self.assertEqual(self.app.outbox.replacement_plan()[0]["status"], "waiting_full_size")
             lib.set_final(shoot_id, photo["id"], small.name)
             self.assertEqual(self.app.outbox.replacement_window()["count"], 1)
@@ -1717,7 +1714,7 @@ class LibraryWorkflowTest(unittest.TestCase):
             self.assertRegex(send(50), r"^Saved .* in Kira for review$")
 
     @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
-    def test_cleanup_only_pairs_verified_apple_photos_imports_with_verified_new_edits(self, _local_ip) -> None:
+    def test_update_photos_only_pairs_verified_apple_photos_imports_with_verified_new_edits(self, _local_ip) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         taken = "2026:07:01 10:00:00"
         original = make_photo(self.card / "Photo.JPG", taken=taken)
@@ -1725,14 +1722,16 @@ class LibraryWorkflowTest(unittest.TestCase):
         photo_id = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]["id"]
         self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [photo_id]})
         outbox = self.request("GET", "/api/ipad/outbox")
-        url = outbox["cleanup_url"]
+        plan = outbox["replace_url"]
 
         def pairs():
-            with urllib.request.urlopen(url, timeout=10) as response:
-                return json.load(response)
+            box = self.app.outbox
+            return {
+                i["source"]: i["target"] for i in box.replacement_candidates().values() if box.replacement_verified(i)
+            }
 
         with self.assertRaises(urllib.error.HTTPError) as denied:
-            urllib.request.urlopen(url.replace("/cleanup", "/outbox"), timeout=10)
+            urllib.request.urlopen(plan.replace("/replace", "/outbox"), timeout=10)
         self.assertEqual(denied.exception.code, 401)
         edit = make_photo(self.temp / "export.jpg", taken=taken, software="Lightroom", tint=30)
         item = outbox["items"][0]
@@ -1751,7 +1750,6 @@ class LibraryWorkflowTest(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=10) as response:
                 return response.read()
 
-        plan = outbox["replace_url"]
         with patch("kira.ipad.sha256_file", side_effect=AssertionError("Only hash requested files")):
             window = json.loads(fetch(plan))
             self.assertEqual(self.request("GET", "/api/ipad/outbox")["replacement_counts"], {"pending": 1})
@@ -1760,8 +1758,11 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertTrue(window["end"].startswith("2026-07-03"))
         match_url = window["match_url"]
 
-        # Token isolation: cleanup token cannot hit replace/match, replace token cannot hit retry.
-        for other in (url.replace("/cleanup", "/replace"), plan.replace("/replace?", "/replace/match?")):
+        # Token isolation: the import token cannot open the replace plan, the plan token cannot match.
+        for other in (
+            outbox["import_url"].replace("/import", "/replace"),
+            plan.replace("/replace?", "/replace/match?"),
+        ):
             with self.assertRaises(urllib.error.HTTPError) as denied:
                 fetch(other, b"{}" if "/match" in other else None)
             self.assertEqual(denied.exception.code, 401)
