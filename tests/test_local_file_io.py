@@ -9,10 +9,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from PIL import Image
 from test_library_api import make_photo
 
 from kira.errors import KiraError
 from kira.library import Library
+from kira.media import edit_pixel_digest
 
 
 class LocalFileIOTest(unittest.TestCase):
@@ -66,6 +68,20 @@ class LocalFileIOTest(unittest.TestCase):
             self.lib._stage(source, source.name)
         self.assertEqual(source.read_bytes(), data)
         self.assertEqual(list(staged.parent.iterdir()), [])
+
+    def test_edit_comparison_preserves_single_pixel_and_profile_changes(self):
+        image = Image.new("RGB", (50, 100), "red")
+        path = self.card / "export.png"
+        image.save(path)
+        original = edit_pixel_digest(path)
+        self.assertIsNotNone(original)
+        image.save(path, icc_profile=b"different color profile")
+        self.assertNotEqual(edit_pixel_digest(path), original)
+        image.putpixel((49, 99), (254, 0, 0))
+        image.save(path)
+        self.assertNotEqual(edit_pixel_digest(path), original)
+        path.write_bytes(b"unreadable")
+        self.assertIsNone(edit_pixel_digest(path))
 
     def test_pixel_identical_skips_raw_files_without_rehashing(self):
         raw = self.card / "DSC00001.ARW"

@@ -53,6 +53,7 @@ from .media import (
     VIDEO_EXTENSIONS,
     atomic_write_bytes,
     clean_folder_name,
+    edit_pixel_digest,
     match_key,
     media_identity,
     natural_key,
@@ -166,6 +167,9 @@ class Library:
         self.by_sha: dict[str, tuple[str, str, str]] = {}
         self.by_time: dict[str, set[tuple[str, str]]] = {}
         self._signatures: dict[str, tuple[int, int] | None] = {}
+        self._edit_pixels = {
+            row["sha256"]: row["pixels"] for row in self.state.execute("SELECT sha256, pixels FROM edit_pixels")
+        }
         self.online = False
         if root is not None:
             self.open(root)
@@ -328,6 +332,96 @@ class Library:
                 if latest is None or record.get("edit", 0) > latest.get("edit", 0):
                     latest = record
         return latest["name"] if latest else None
+
+    def _edit_identity(self, path: Path, record: dict) -> str | None:
+        """Cache by file content so renames, moves and offline browsing retain the comparison."""
+        digest = record["sha256"]
+        try:
+            info = path.stat()
+            if (info.st_size, info.st_mtime_ns) != (record["size"], record["mtime_ns"]):
+                return None  # A desktop editor changed the file. Wait for Rescan.
+            if digest in self._edit_pixels:
+                return self._edit_pixels[digest]
+            pixels = edit_pixel_digest(path)
+            if pixels:
+                after = path.stat()
+                if (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+                    return None
+                self.state.execute("INSERT OR REPLACE INTO edit_pixels VALUES (?,?)", (digest, pixels))
+                self._edit_pixels[digest] = pixels
+            return pixels
+        except OSError:
+            return None
+
+    def prepare_edit_versions(self, shoot_id: str | None = None, *, defer: bool = False) -> bool:
+        """Backfill existing multi-edit photos outside the library lock. No shoot means iPad history."""
+        with self.lock:
+            if not self.online:
+                return True
+            shoots = [self.shoot(shoot_id)] if shoot_id else self.shoots.values()
+            pending = []
+            for shoot in shoots:
+                for photo in shoot["photos"].values():
+                    edits = [
+                        r
+                        for r in photo["files"]
+                        if r["role"] == "edit"
+                        and not r.get("missing")
+                        and (shoot_id or r.get("source") == "ipad")
+                        and format_group(r["name"]) == "still"
+                    ]
+                    if len(edits) > 1:
+                        pending.extend(
+                            (self.file_path(shoot, photo, r), r) for r in edits if r["sha256"] not in self._edit_pixels
+                        )
+        if defer and len(pending) > 4:
+            return False
+        for path, record in pending:
+            self._edit_identity(path, record)
+        return True
+
+    def version_files(self, photo: dict, *, source: str | None = None) -> list[dict]:
+        """Show each distinct edit once, keeping the Final or newest matching file accessible."""
+        files = []
+        groups = {}
+        final = self.effective_final(photo)
+        for record in photo["files"]:
+            if source and record.get("source") != source:
+                continue
+            if record["role"] != "edit" or record.get("missing"):
+                files.append(record)
+                continue
+            key = self._edit_pixels.get(record["sha256"], record["sha256"])
+            if key not in groups:
+                groups[key] = len(files)
+                files.append(record)
+                continue
+            index = groups[key]
+            previous = files[index]
+            use_new = record["name"] == final or (
+                previous["name"] != final and record.get("edit", 0) > previous.get("edit", 0)
+            )
+            visible, hidden = (record, previous) if use_new else (previous, record)
+            files[index] = {**visible, "duplicates": [*previous.get("duplicates", []), hidden["name"]]}
+        return files
+
+    def _repeat_upload(self, staged: Path, shoot: dict, photo: dict) -> dict | None:
+        edits = [
+            r
+            for r in photo["files"]
+            if r["role"] == "edit" and not r.get("missing") and format_group(r["name"]) == "still"
+        ]
+        if not edits:
+            return None
+        pixels = edit_pixel_digest(staged)
+        if not pixels:
+            return None
+        final = self.effective_final(photo)
+        for record in sorted(edits, key=lambda r: (r["name"] == final, r["edit"]), reverse=True):
+            path = self.file_path(shoot, photo, record)
+            if self._edit_identity(path, record) == pixels:
+                return record
+        return None
 
     def _stem_keys(self, photo: dict) -> set[str]:
         keys = {stem_key(photo["stem"] + ".x")}
@@ -566,29 +660,49 @@ class Library:
             "files": [
                 {
                     key: record.get(key)
-                    for key in ("name", "role", "edit", "size", "sha256", "source", "original_name", "missing")
+                    for key in (
+                        "name",
+                        "role",
+                        "edit",
+                        "size",
+                        "sha256",
+                        "source",
+                        "original_name",
+                        "missing",
+                        "duplicates",
+                    )
                     if record.get(key) is not None
                 }
-                for record in photo["files"]
+                for record in self.version_files(photo)
             ],
         }
 
     def shoot_view(self, shoot_id: str) -> dict:
+        self.prepare_edit_versions(shoot_id)
         with self.lock:
-            shoot = self.shoot(shoot_id)
-            ordered = sorted(shoot["photos"].values(), key=self._photo_order)
-            view = self.shoot_summary(shoot)
-            view["photos"] = [self.photo_view(photo) for photo in ordered]
-            view["loose"] = [record["name"] for record in shoot.get("loose", [])]
-            return view
+            return self._shoot_view(shoot_id)
 
-    def shoot_view_json(self, shoot_id: str) -> bytes:
+    def _shoot_view(self, shoot_id: str) -> dict:
+        shoot = self.shoot(shoot_id)
+        ordered = sorted(shoot["photos"].values(), key=self._photo_order)
+        view = self.shoot_summary(shoot)
+        view["photos"] = [self.photo_view(photo) for photo in ordered]
+        view["loose"] = [record["name"] for record in shoot.get("loose", [])]
+        return view
+
+    def shoot_view_json(self, shoot_id: str, *, defer: bool = False) -> bytes:
         """Keep at most one encoded response for clients reopening the same shoot."""
         with self.lock:
             if self._last_view and self._last_view[0] == shoot_id:
                 return self._last_view[1]
-            data = json.dumps(self.shoot_view(shoot_id), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            self._last_view = (shoot_id, data)
+        ready = self.prepare_edit_versions(shoot_id, defer=defer)
+        with self.lock:
+            view = self._shoot_view(shoot_id)
+            if not ready:
+                view["checking_edits"] = True
+            data = json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if ready:
+                self._last_view = (shoot_id, data)
             return data
 
     def overview(self) -> dict:
@@ -747,6 +861,25 @@ class Library:
                     decision = self._classify_video(name, source, metadata, shoot, batch)
                 else:
                     decision = self._classify_photo(staged, name, metadata, shoot, hints, source_kind)
+                if (
+                    source_kind in {"ipad", "upload"}
+                    and not in_place
+                    and decision["action"] == "attach"
+                    and decision["role"] == "edit"
+                    and format_group(name) == "still"
+                ):
+                    owner, photo = decision["shoot"], decision["photo"]
+                    repeat = self._repeat_upload(staged, owner, photo)
+                    if repeat:
+                        discard = True
+                        return {
+                            "name": name,
+                            "status": "duplicate",
+                            "shoot_id": owner["id"],
+                            "photo_id": photo["id"],
+                            "file": repeat["name"],
+                            "detail": f"already in the library as {repeat['name']}",
+                        }
                 result = self._apply(
                     decision, staged, name, digest, size, metadata, shoot, source_kind, rejected, in_place
                 )

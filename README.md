@@ -37,6 +37,8 @@ G:\Kira Library\2026\2026-07 NYC\
 
 Versions are never overwritten or renamed. One version per photo is the **Final**: the newest edit unless you pin another.
 
+You can select all your Lightroom edits and send them again. Kira skips repeat uploads of the same edit, even if the filename or export metadata changed. It compares the full image and color profile within each photo. A crop, a color change or a different resolution still gets its own version. Existing identical edits appear once in the shoot. Kira keeps those files on disk and shows the Final when it belongs to the group.
+
 ## A shoot, end to end
 
 1. **Import.** Plug in the card, open **Import** and choose **Folder or card**, pick the card folder and name the shoot. Kira copies only new files and verifies every byte. For photos and videos already in Google Photos, choose **Google Photos** under **Import**.

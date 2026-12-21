@@ -289,12 +289,40 @@
 
   // -- Shoot -----------------------------------------------------------------------------
 
-  async function openShoot(shootId, keepSelection = false) {
+  const editChecks = new Set();
+  async function checkEdits(shoot) {
+    if (editChecks.has(shoot.id)) return;
+    editChecks.add(shoot.id);
     try {
-      const shoot = await api(`/api/shoots/${shootId}`);
+      const checked = await api(`/api/shoots/${shoot.id}`);
+      // Leave any open comparison or editing session intact.
+      while (topmostDialog()) {
+        await new Promise((resolve) => topmostDialog().addEventListener('close', resolve, {once: true}));
+      }
+      if (state.shoot?.id === shoot.id && state.shoot.checking_edits) {
+        // Only update the version lists, preserving selections and any local changes.
+        for (const photo of checked.photos) {
+          const current = photoById(photo.id);
+          if (current && current.final === photo.final) current.files = photo.files;
+        }
+        state.shoot.checking_edits = false;
+        renderShoot();
+      }
+    } finally {
+      editChecks.delete(shoot.id);
+    }
+  }
+
+  let shootRequest = 0;
+  async function openShoot(shootId, keepSelection = false) {
+    const request = ++shootRequest;
+    try {
+      const shoot = await api(`/api/shoots/${shootId}?defer=1`);
+      if (request !== shootRequest) return;
       shoot.byId = new Map();
       for (const photo of shoot.photos) shoot.byId.set(photo.id, photo);
       state.shoot = shoot;
+      if (shoot.checking_edits) guarded(null, () => checkEdits(shoot));
     } catch (error) {
       toast(error.message, true);
       location.hash = 'library';
@@ -313,6 +341,7 @@
     const shoot = state.shoot;
     el('shoot-title').textContent = shoot.name;
     el('shoot-meta').textContent = `${plural(shoot.photo_count, 'photo')} · ${shoot.to_edit_count || 0} to edit · ${shoot.edited_count} edited · ${shoot.rejected_count} rejected · ${shoot.path}`;
+    if (shoot.checking_edits) el('shoot-meta').textContent += ' · Checking for duplicate edits…';
     const photos = filterPhotos(shoot.photos, state.filter);
     state.gridPhotos = photos;
     el('shoot-empty').classList.toggle('hidden', photos.length > 0);
@@ -728,6 +757,7 @@
       <li class="${file.name === state.version ? 'current' : ''} ${file.missing ? 'missing' : ''}" data-version="${escapeHtml(file.name)}">
         <span class="version-role">${escapeHtml(roleLabel(file))}${file.name === photo.final ? ' <span class="pill final">Final</span>' : ''}</span>
         <span class="version-name">${escapeHtml(file.name)}</span>
+        ${file.duplicates?.length ? `<span class="muted">${plural(file.duplicates.length, 'identical file')} hidden</span>` : ''}
         <span class="muted">${bytes(file.size)}${file.source ? ` · from ${escapeHtml(file.source)}` : ''}${file.missing ? ' · missing' : ''}</span>
       </li>`).join('');
     const file = photo.files.find((f) => f.name === state.version);
@@ -761,6 +791,12 @@
       photo_id: photo.id,
       name: unpin ? null : version,
     });
+    // Unpinning can make a different file represent the same edit.
+    const visibleName = (name) => updated.files.find((f) => f.duplicates?.includes(name))?.name || name;
+    if (state.photoId === photo.id) state.version = visibleName(state.version);
+    for (const item of state.compare.items) {
+      if (item.photoId === photo.id) item.version = visibleName(item.version);
+    }
     syncPhotoInState(updated);
     if (el('photo-dialog').open && state.photo?.id === photo.id) renderPhoto();
     if (el('compare-dialog').open) renderCompare();
@@ -824,8 +860,12 @@
   });
 
   el('delete-version').addEventListener('click', async () => {
+    const duplicates = state.photo.files.find((file) => file.name === state.version)?.duplicates?.length;
     const whole = state.photo.files.length === 1;
-    if (!confirm(whole ? `Move ${state.photo.stem} to the library trash?` : `Move ${state.version} to the library trash? Other versions stay.`)) return;
+    const message = duplicates
+      ? `Move only ${state.version} to the library trash? An identical file will remain visible.`
+      : whole ? `Move ${state.photo.stem} to the library trash?` : `Move ${state.version} to the library trash? Other versions stay.`;
+    if (!confirm(message)) return;
     await guarded(el('delete-version'), async () => {
       await post(`/api/shoots/${state.shoot.id}/delete`, {photo_id: state.photo.id, name: state.version});
       el('photo-dialog').close();

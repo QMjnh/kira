@@ -244,6 +244,71 @@ class LibraryWorkflowTest(unittest.TestCase):
         changed = self.app.library.import_folder(other, report["shoot_id"])
         self.assertEqual(changed["counts"], {"duplicate": 2, "sidecar": 1})
 
+    def test_repeat_lightroom_exports_do_not_create_versions_or_change_the_final(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Camera.JPG", taken=taken)
+        shoot_id = self.import_card()["shoot_id"]
+        shoot = f"/api/shoots/{shoot_id}"
+        upload = "/api/ipad/receive?name=export.jpg"
+
+        def export(number, tint):
+            return make_photo(
+                self.temp / "export.jpg", taken=taken, software=f"Adobe Lightroom {number}", tint=tint
+            ).read_bytes()
+
+        first = export(1, 20)
+        repeat = export(2, 20)
+        self.assertNotEqual(first, repeat)
+        result = self.request("POST", upload, raw=first)
+        self.assertEqual(result["file"], "Camera_edit1.jpg")
+        again = self.request("POST", "/api/ipad/receive?name=renamed", raw=repeat)
+        self.assertEqual((again["status"], again["file"]), ("duplicate", result["file"]))
+        second = self.request("POST", upload, raw=export(3, 21))
+        self.assertEqual(second["file"], "Camera_edit2.jpg")
+        older = self.request("POST", shoot + "/upload?name=older.jpg", raw=export(4, 20))
+        self.assertEqual((older["status"], older["file"]), ("duplicate", result["file"]))
+        photo = self.request("GET", shoot)["photos"][0]
+        self.assertEqual(photo["final"], second["file"])
+        self.assertEqual([f["role"] for f in photo["files"]], ["original", "edit", "edit"])
+        self.assertEqual(len(list(self.app.library.all_files())), 3)
+        self.assertEqual(list((self.library_root / ".kira-staging").iterdir()), [])
+
+    def test_existing_edits_group_without_changing_files_and_keep_the_pinned_final(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Camera.JPG", taken=taken)
+        shoot_id = self.import_card()["shoot_id"]
+        shoot = f"/api/shoots/{shoot_id}"
+        lib = self.app.library
+        # Simulate older Kira versions that saved every metadata variant.
+        with patch.object(lib, "_repeat_upload", return_value=None):
+            for number in range(5):
+                path = make_photo(self.temp / "export.jpg", taken=taken, software=f"Lightroom {number}", tint=30)
+                result = self.request("POST", "/api/ipad/receive?name=export.jpg", raw=path.read_bytes())
+        lib.open(self.library_root)
+        with patch("kira.library.edit_pixel_digest", side_effect=AssertionError("grid should open first")):
+            self.assertTrue(self.request("GET", shoot + "?defer=1")["checking_edits"])
+        photo = self.request("GET", shoot)["photos"][0]
+        self.assertNotIn("checking_edits", self.request("GET", shoot + "?defer=1"))
+        self.assertEqual(photo["final"], "Camera_edit5.jpg")
+        self.assertEqual([r["name"] for r in photo["files"]], ["Camera.JPG", "Camera_edit5.jpg"])
+        self.assertEqual(len(photo["files"][1]["duplicates"]), 4)
+        selected = {"photo_id": result["photo_id"], "name": "Camera_edit1.jpg"}
+        pinned = self.request("POST", shoot + "/final", selected)
+        self.assertEqual([r["name"] for r in pinned["files"]], ["Camera.JPG", selected["name"]])
+        self.assertEqual(len(list(lib.all_files())), 6)
+        with patch("kira.library.edit_pixel_digest", side_effect=AssertionError("already indexed")):
+            reopened = Library(self.data, self.temp / "unplugged")
+            try:
+                self.assertEqual(reopened.shoot_view(shoot_id)["photos"][0], pinned)
+            finally:
+                reopened.close()
+        self.request("POST", shoot + "/delete", selected)
+        after = self.request("GET", shoot)["photos"][0]
+        self.assertEqual(after["files"][1]["name"], "Camera_edit5.jpg")
+        self.assertEqual(len(after["files"][1]["duplicates"]), 3)
+
     def test_full_round_trip(self) -> None:
         overview = self.request("GET", "/api/library")
         self.assertFalse(overview["configured"])
