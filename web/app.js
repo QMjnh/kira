@@ -585,6 +585,7 @@
   el('shoot-rescan').addEventListener('click', () => guarded(el('shoot-rescan'), async () => {
     const report = await post(`/api/shoots/${state.shoot.id}/rescan`);
     const parts = [];
+    if (report.regrouped?.length) parts.push(`${report.regrouped.length} older items regrouped to match the current rules`);
     if (report.added.length) parts.push(`${report.added.length} added`);
     if (report.changed.length) parts.push(`${report.changed.length} changed (kept as new versions)`);
     if (report.missing.length) parts.push(`${report.missing.length} missing`);
