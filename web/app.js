@@ -2396,20 +2396,28 @@
     el('google-connect').disabled = !account.configured;
     el('google-disconnect').classList.toggle('hidden', !account.connected);
     const drive = status.drive;
+    const uploadSize = drive.pending_bytes >= 1e9 ? `${(drive.pending_bytes / 1e9).toFixed(2)} GB` : bytes(drive.pending_bytes);
     el('drive-facts').innerHTML = `
-      <dt>Backed up</dt><dd>${drive.backed_up ?? 0} files</dd>
-      <dt>Pending backup</dt><dd>${drive.pending ?? 0} files${drive.pending_bytes ? ` (${bytes(drive.pending_bytes)})` : ''}</dd>
+      <dt>Selected</dt><dd>${plural(drive.finals ?? 0, 'Final')} · ${plural(drive.unedited ?? 0, 'unedited JPEG')}</dd>
+      <dt>Up to date</dt><dd>${plural(drive.backed_up ?? 0, 'shoot ZIP')}</dd>
+      <dt>To upload</dt><dd>${plural(drive.pending ?? 0, 'shoot ZIP')}${drive.pending_bytes ? ` (about ${uploadSize})` : ''}</dd>
       <dt>Last run</dt><dd>${escapeHtml(when(drive.last_run))}</dd>
       ${drive.last_error ? `<dt>Last problem</dt><dd class="error-text">${escapeHtml(drive.last_error)}</dd>` : ''}
-      ${status.missing ? `<dt>Missing locally</dt><dd class="error-text">${status.missing} files</dd>` : ''}`;
-    el('drive-backup').disabled = !drive.connected;
-    el('drive-restore').classList.toggle('hidden', !status.missing);
+      ${status.missing ? `<dt>Missing locally</dt><dd class="error-text">${status.missing} files · ${status.restorable} restorable</dd>` : ''}`;
+    const zipSupport = Number.isInteger(drive.finals);
+    el('card-zip-options').classList.toggle('hidden', !zipSupport);
+    el('drive-backup').disabled = !drive.connected || !zipSupport;
+    if (!zipSupport) {
+      el('drive-facts').innerHTML = '<dt>Update needed</dt><dd>Restart Kira and reload to enable ZIP backups.</dd>';
+    }
+    el('drive-restore').classList.toggle('hidden', !status.restorable);
+    el('drive-restore').disabled = !drive.connected;
     const photos = status.photos;
     el('photos-facts').innerHTML = `
       <dt>Finals to upload</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` · ${photos.skipped_finals} unsupported` : ''}</dd>
       <dt>Web session</dt><dd>${photos.web_signed_in ? `signed in${photos.web.account ? ` as ${escapeHtml(photos.web.account)}` : ''}` : 'not signed in'}</dd>
       <dt>Last check</dt><dd>${escapeHtml(when(photos.last_check))}</dd>
-      ${photos.phone_not_in_photos ? `<dt>Phone originals without an exact match</dt><dd>${photos.phone_not_in_photos} eligible for Drive backup</dd>` : ''}`;
+      ${photos.phone_not_in_photos ? `<dt>Phone originals without an exact match</dt><dd>${photos.phone_not_in_photos}</dd>` : ''}`;
     el('photos-upload').disabled = !photos.upload_connected || !photos.pending_finals;
     el('photos-check').disabled = !photos.web_signed_in;
     el('cleanup-plan').disabled = !photos.web_signed_in;
@@ -2487,9 +2495,9 @@
     return false;
   }
 
-  function cloudTask(button, path, output, describe) {
+  function cloudTask(button, path, output, describe, payload) {
     button.addEventListener('click', () => guarded(button, async () => {
-      const task = await post(path);
+      const task = await post(path, payload?.());
       el(output).innerHTML = `<p class="muted">${escapeHtml(task.title)}…</p>`;
       watchTask(task, async (done) => {
         el(output).innerHTML = done.state === 'done' ? describe(done.result) : `<p class="error-text">${escapeHtml(done.error || done.state)}</p>`;
@@ -2499,10 +2507,17 @@
   }
 
   const failures = (result) => (result.failed?.length ? `<p class="error-text">${result.failed.length} failed, e.g. ${escapeHtml(result.failed[0].file)}: ${escapeHtml(result.failed[0].error)}</p>` : '');
-  cloudTask(el('drive-backup'), '/api/backup/run', 'drive-result', (r) => `<p class="notice ok">${r.uploaded} uploaded, ${r.moved} moved on Drive.</p>${failures(r)}`);
+  cloudTask(el('drive-backup'), '/api/backup/run', 'drive-result', (r) => `<p class="notice ${r.failed.length ? 'warn' : 'ok'}">${plural(r.uploaded, 'new ZIP')}, ${r.updated} updated, ${r.unchanged} unchanged.</p>${failures(r)}`);
+  el('card-destination').addEventListener('change', () => {
+    el('card-backup').disabled = !el('card-destination').value;
+    el('card-result').textContent = '';
+  });
+  cloudTask(el('card-backup'), '/api/backup/card', 'card-result',
+    (r) => `<p class="notice ${r.failed.length ? 'warn' : 'ok'}">${plural(r.written, 'ZIP')} saved, ${r.unchanged} unchanged. ${escapeHtml(r.folder)}</p>${failures(r)}`,
+    () => ({folder: el('card-destination').value, all_jpegs: el('card-all').checked}));
   cloudTask(el('drive-restore'), '/api/backup/restore', 'drive-result', (r) => `<p class="notice ok">${r.restored} files restored from Drive.</p>${failures(r)}`);
   cloudTask(el('photos-upload'), '/api/photos/upload-finals', 'photos-result', (r) => `<p class="notice ok">${r.uploaded} Finals uploaded to their shoot albums.</p>${r.skipped.length ? `<p class="muted">${r.skipped.length} skipped: ${escapeHtml(r.skipped.slice(0, 3).map((s) => `${s.file} (${s.reason})`).join(', '))}</p>` : ''}${failures(r)}`);
-  cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Google Photos matched ${r.present} of ${r.checked} files exactly.</p>${r.phone_not_in_photos ? `<p class="notice warn">${plural(r.phone_not_in_photos, 'phone original')} without an exact match. Drive backup includes these files.</p>` : ''}`);
+  cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Google Photos matched ${r.present} of ${r.checked} files exactly.</p>${r.phone_not_in_photos ? `<p class="notice warn">${plural(r.phone_not_in_photos, 'phone original')} without an exact match. Drive only includes JPEG originals paired with a Final.</p>` : ''}`);
 
   el('cleanup-plan').addEventListener('click', () => guarded(el('cleanup-plan'), async () => {
     const task = await post('/api/photos/cleanup/plan');

@@ -33,7 +33,7 @@ Style is enforced with [Ruff](https://docs.astral.sh/ruff/) (configured in `pypr
 | `kira/visual.py` | Visual signatures and distances used to tell edits from copies. |
 | `kira/statedb.py` | SQLite for rebuildable state: import receipts, review items, outbox, trash log, Drive and Photos replica records. |
 | `kira/ipad.py` | iPad outbox and receiving edits. |
-| `kira/drive.py` | Never-overwriting Drive mirror, move detection, restore. |
+| `kira/archives.py`, `kira/drive.py` | Shoot ZIP selection, verified card export, Drive backup and restore. |
 | `kira/gphotos.py` | Google Photos: presence check, Final uploads, clean-up plan and apply, picker sessions and streaming downloads. Optional album filing and Archive run after local filing, using web keys, exact hashes or a unique name and capture time match within two seconds. |
 | `kira/gpindex.py` | What Google Photos holds that the library doesn't: scans metadata only (no downloads), matches by Kira's own links, then exact bytes (hashing only same-size library files, with Google confirming hashes), then same name and capture time. The desktop grid imports standalone videos and photos in one bounded download pool with parallel hashing and metadata reads. Playback starts on demand through a desktop-only streaming endpoint. The older picker API remains for compatibility. Live Photo stills and motion clips use separate transfer slots. Both must match the combined size before filing. Ordered ingestion preserves version history. |
 | `kira/sources.py` | Browsing a card or folder outside the library: hashes, duplicates across the drive, shortcuts to duplicates, moving library copies to trash. |
@@ -60,7 +60,8 @@ After matching an iPad or browser upload to a photo, Kira checks for an identica
 
 ## Sync rules
 
-- **Drive** mirrors library-relative paths under a `Kira Library` folder. Uploads are verified against Drive's `sha256Checksum`. A changed file renames the old Drive file with a timestamp and uploads the new one beside it. A path change whose bytes Drive already has becomes a move. Local deletions are never mirrored. Phone originals are skipped only when `gphotos` records them as present.
+- **Drive** stores one ZIP per shoot under `Kira Library/<year>`. The planner selects non-rejected still Finals and their matching JPEG originals. Relative paths and member hashes identify changed archives. Drive verifies unchanged ZIPs remotely and updates changed ones by file ID. After verifying Drive's `sha256Checksum`, Kira records the archive and its exact member hashes in one transaction. The `drive_sources` view combines ZIP members and legacy individual files for restore, card checks and iPad backup labels. Restore downloads each required ZIP once and verifies both the ZIP and the extracted files.
+- **Card export** uses the same planner with an optional broader JPEG selection. A verified temporary ZIP replaces the prior Kira ZIP on the card. Card exports never enter the Drive index.
 - **Google Photos uploads** go through the official API into one album per shoot, only for Finals that Photos doesn't already hold (by upload record or hash lookup). Phone originals are never re-uploaded; RAW and video Finals are reported as skipped.
 - **Clean-up** looks up candidate files by base64 SHA-1 through the web client and Archives only the items the user ticks. It never trashes.
 

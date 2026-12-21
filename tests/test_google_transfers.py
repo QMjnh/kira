@@ -21,8 +21,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "vendor"))
 
+from kira import (  # noqa: E402
+    archives,  # noqa: E402
+    google_auth,
+    http_pool,
+)
 from kira import drive as drive_mod  # noqa: E402
-from kira import google_auth, http_pool  # noqa: E402
 from kira import gphotos as gphotos_mod  # noqa: E402
 from kira.drive import DriveBackup  # noqa: E402
 from kira.errors import KiraError  # noqa: E402
@@ -112,6 +116,74 @@ class GoogleTransferOptimizationTests(unittest.TestCase):
         with patch.object(drive_mod, "send_bytes", side_effect=AssertionError("must not upload changed bytes")):
             with self.assertRaises(KiraError):
                 drive._upload(sample, "photo.jpg", "parent-1", digest)
+
+    def test_shoot_zip_only_selects_still_finals_and_matching_jpegs(self) -> None:
+        shoot = self.lib.create_shoot("Selection", "2026")
+
+        def add(pid, names, pin=None):
+            records = []
+            for i, (role, name) in enumerate(names):
+                data = name.encode()
+                (shoot["path"] / name).write_bytes(data)
+                records.append(
+                    dict(name=name, role=role, size=len(data), sha256=hashlib.sha256(data).hexdigest(), edit=i)
+                )
+            shoot["photos"][pid] = {"id": pid, "files": records, "final": pin}
+
+        add("raw", [("original", "x.arw"), ("edit", "x1.jpg"), ("edit", "x2.jpg")])
+        add("rawpin", [("original", "r.ARW"), ("original", "r.JPG")], "r.ARW")
+        add("phone", [("original", "p.JPEG"), ("live", "p.mov"), ("copy", "p2.jpg"), ("edit", "p1.png")])
+        add("unpaired", [("edit", "single.jpg")])
+        add("video", [("original", "v.mp4"), ("edit", "v1.mp4")])
+        add("missing", [("original", "m.jpg"), ("edit", "m1.jpg")], "m1.jpg")
+        shoot["photos"]["missing"]["files"][-1]["missing"] = True
+        [plan] = archives.plan(self.lib)
+        self.assertEqual(
+            [m.name for m in plan.members], ["Finals/p1.png", "Finals/single.jpg", "Finals/x2.jpg", "Unedited/p.JPEG"]
+        )
+        (shoot["path"] / "p.JPEG").write_bytes(b"changed")
+        with self.assertRaises(KiraError):
+            plan.write(self.root / "invalid.zip")
+
+    def test_drive_zip_patch_reuses_file_and_invalidates_a_deleted_backup(self) -> None:
+        drive = DriveBackup(self.lib, self.auth)
+        shoot = self.lib.create_shoot("Changed", "2026")
+        path = shoot["path"] / "original.jpg"
+        path.write_bytes(b"jpeg")
+        record = dict(name=path.name, role="original", sha256=hashlib.sha256(b"jpeg").hexdigest(), size=4)
+        shoot["photos"]["p"] = {"id": "p", "files": [record], "final": path.name}
+        [archive] = archives.plan(self.lib)
+        drive._save_archive(archive, "existing", "previous-checksum")
+        shoot["photos"]["p"]["files"].append(
+            dict(name="edit.jpg", role="edit", sha256=hashlib.sha256(b"edited").hexdigest(), size=6, edit=1)
+        )
+        (shoot["path"] / "edit.jpg").write_bytes(b"edited")
+        shoot["photos"]["p"]["final"] = None
+        calls = []
+
+        def send(url, data, headers, method="POST", timeout=300):
+            calls.append(method)
+            if method == "PATCH":
+                self.assertTrue(url.startswith(drive_mod.DRIVE_UPLOAD + "/existing?"))
+                self.assertNotIn("parents", json.loads(data))
+                return 200, {"location": "session"}, b""
+            self.assertEqual(url, "session")
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                self.assertEqual(z.read("Finals/edit.jpg"), b"edited")
+            return 200, {}, json.dumps({"id": "existing", "sha256Checksum": hashlib.sha256(data).hexdigest()}).encode()
+
+        with (
+            patch.object(drive, "_folder", return_value="year"),
+            patch.object(drive_mod, "request_json", return_value={"sha256Checksum": "previous-checksum"}),
+            patch.object(drive_mod, "send_bytes", side_effect=send),
+        ):
+            self.assertEqual(drive.backup()["updated"], 1)
+        self.assertEqual(calls, ["PATCH", "PUT"])
+        self.assertEqual(drive.status()["pending"], 0)
+        with patch.object(drive_mod, "request_json", return_value={"trashed": True}):
+            self.assertFalse(drive._check_remote(drive._stored()[shoot["id"]]))
+        self.assertEqual(drive.status()["pending"], 1)
+        self.assertEqual(self.lib.state.execute("SELECT * FROM drive_sources"), [])
 
     def test_photos_upload_finals_batches_50_items_per_batch_create(self) -> None:
         shoot = self.lib.create_shoot("BatchTest", "2026")

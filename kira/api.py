@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import qrcode
 import qrcode.image.svg
 
-from . import APP_NAME, APP_VERSION
+from . import APP_NAME, APP_VERSION, archives
 from .app import KiraApp
 from .errors import KiraError
 from .google_auth import GoogleError
@@ -91,6 +91,7 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "google", "web-signin"), ("DELETE",), "_h_web_signin_cancel", True),
     (("api", "google", "web-session"), ("DELETE",), "_h_web_session_delete", True),
     (("api", "backup", "run"), ("POST",), "_h_backup_run", True),
+    (("api", "backup", "card"), ("POST",), "_h_backup_card", True),
     (("api", "backup", "restore"), ("POST",), "_h_backup_restore", True),
     (("api", "gphotos", "index"), ("GET",), "_h_gphotos_index", True),
     (("api", "gphotos", "import"), ("POST",), "_h_gphotos_import", True),
@@ -512,7 +513,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         result = self.app.library.check_source(Path(str(self._read_json().get("source", ""))))
         digests = result.pop("sha256")
         state = self.app.library.state
-        backed = {row["sha256"] for row in state.execute("SELECT sha256 FROM drive_files")}
+        backed = {row["sha256"] for row in state.execute("SELECT sha256 FROM drive_sources")}
         in_photos = {row["sha256"] for row in state.execute("SELECT sha256 FROM gphotos WHERE state='present'")}
         result["backed_up"] = sum(1 for digest in digests if digest in backed or digest in in_photos)
         result["safe_to_wipe"] = (
@@ -658,12 +659,14 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     # -- Google ---------------------------------------------------------------------
 
     def _h_google_status(self, params: dict, query: dict) -> None:
+        missing = self.app.drive.missing() if self.app.library.root else []
         self._send_json(
             {
                 "account": self.app.auth.status(),
                 "drive": self.app.drive.status(),
                 "photos": self.app.photos.status(),
-                "missing": len(self.app.drive.missing()) if self.app.library.root else 0,
+                "missing": len(missing),
+                "restorable": sum(item["restorable"] for item in missing),
             }
         )
 
@@ -695,10 +698,32 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._send_json(self.app.tasks.start(kind, title, work), status=HTTPStatus.ACCEPTED)
 
     def _h_backup_run(self, params: dict, query: dict) -> None:
-        self._start("drive-backup", "Back up to Google Drive", self.app.drive.backup)
+        self._discard_optional_body()
+        task = self.app.tasks.start(
+            "drive-backup", "Back up shoot ZIPs to Google Drive", self.app.drive.backup, conflicts=("drive-restore",)
+        )
+        self._send_json(task, status=HTTPStatus.ACCEPTED)
+
+    def _h_backup_card(self, params: dict, query: dict) -> None:
+        body = self._read_json()
+        folder = Path(str(body.get("folder", "")).strip())
+        if not folder.is_absolute() or not folder.is_dir():
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose a connected card or folder.")
+        all_jpegs = body.get("all_jpegs") is True
+        task = self.app.tasks.start(
+            "card-backup",
+            "Save shoot ZIPs to card",
+            lambda task: archives.export_card(self.app.library, folder, all_jpegs, task),
+            conflicts=("card-backup",),
+        )
+        self._send_json(task, status=HTTPStatus.ACCEPTED)
 
     def _h_backup_restore(self, params: dict, query: dict) -> None:
-        self._start("drive-restore", "Restore missing files from Drive", self.app.drive.restore)
+        self._discard_optional_body()
+        task = self.app.tasks.start(
+            "drive-restore", "Restore missing files from Drive", self.app.drive.restore, conflicts=("drive-backup",)
+        )
+        self._send_json(task, status=HTTPStatus.ACCEPTED)
 
     def _h_gphotos_index(self, params: dict, query: dict) -> None:
         self._send_json(

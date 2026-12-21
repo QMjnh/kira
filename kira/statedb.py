@@ -35,6 +35,18 @@ CREATE TABLE IF NOT EXISTS drive_files (
     relative_path TEXT PRIMARY KEY, file_id TEXT NOT NULL, sha256 TEXT NOT NULL, verified_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS drive_folders (relative_path TEXT PRIMARY KEY, folder_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS drive_archives (
+    shoot_id TEXT PRIMARY KEY, file_id TEXT NOT NULL, relative_path TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, sha256 TEXT NOT NULL, verified_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drive_members (
+    shoot_id TEXT NOT NULL, member TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(shoot_id, member)
+);
+CREATE INDEX IF NOT EXISTS drive_members_sha ON drive_members(sha256);
+CREATE VIEW IF NOT EXISTS drive_sources AS
+    SELECT sha256, file_id, NULL AS member, NULL AS archive_sha FROM drive_files
+    UNION ALL
+    SELECT m.sha256, a.file_id, m.member, a.sha256 FROM drive_members m JOIN drive_archives a USING(shoot_id);
 CREATE TABLE IF NOT EXISTS gphotos (
     sha256 TEXT PRIMARY KEY, state TEXT NOT NULL, media_key TEXT, dedup_key TEXT,
     archived INTEGER NOT NULL DEFAULT 0, via TEXT NOT NULL, checked_at TEXT NOT NULL

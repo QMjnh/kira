@@ -306,13 +306,13 @@
         <div class="grid-2">
           <div class="card stack">
             <h2>Google Drive backup</h2>
-            <p class="muted small-text">Keep exact copies of originals, RAW files, edits, sidecars and project files. You can restore missing files from a backup.</p>
+            <p class="muted small-text">One ZIP per shoot with each Final and its unedited JPEG, when available. Kira updates changed ZIPs in place. RAW files, videos, earlier edits and rejected shots stay out.</p>
             <dl class="facts" id="drive-facts"></dl>
             <div class="row wrap">
-              <button id="drive-backup" class="primary-button" type="button">Back up to Drive</button>
+              <button id="drive-backup" class="primary-button" type="button" disabled>Back up to Drive</button>
               <button id="drive-restore" class="quiet-button hidden" type="button">Restore missing files</button>
             </div>
-            <p class="muted small-text">Kira skips a phone original or Live Photo clip only when it has confirmed an exact copy in Google Photos.</p>
+            <p class="muted small-text">Photos without a Final stay out of Drive backup. Check the card before erasing it.</p>
             <div id="drive-result" class="result"></div>
           </div>
           <div class="card stack">
@@ -328,6 +328,19 @@
             <div id="photos-result" class="result"></div>
           </div>
         </div>
+        <details id="card-zip-options" class="card hidden">
+          <summary>Save backup ZIPs to an SD card</summary>
+          <div class="stack">
+            <p class="muted small-text">Choose the card root. Kira saves shoot ZIPs in its own folder and leaves at least 25% free for the camera. Formatting the card erases these backups.</p>
+            <div class="row wrap">
+              <input id="card-destination" type="text" aria-label="SD card destination" placeholder="Choose a card" readonly>
+              <button class="quiet-button" type="button" data-browse="card-destination">Browse…</button>
+              <button id="card-backup" class="primary-button" type="button" disabled>Save ZIPs to card</button>
+            </div>
+            <label class="row gp-organize"><input id="card-all" type="checkbox"> Include JPEGs without Finals too (larger backup in a separate folder)</label>
+            <div id="card-result" class="result"></div>
+          </div>
+        </details>
         <div class="card stack">
           <div class="row spread">
             <div>

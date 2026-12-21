@@ -940,7 +940,7 @@ def bench_drive_upload(server: LocalHTTPSServer, tmp: Path) -> dict:
     lib_root.mkdir()
     card.mkdir()
 
-    # 36 JPEGs (~450 KB each) + 2 large 8 MB RAW/video files
+    # 36 pinned JPEGs in a single resumable ZIP. Videos must stay out.
     total_bytes = 0
     for i in range(36):
         b = _make_jpeg_bytes(i + 1, 450 * 1024 + (i % 5) * 32 * 1024)
@@ -949,12 +949,15 @@ def bench_drive_upload(server: LocalHTTPSServer, tmp: Path) -> dict:
     for i in range(2):
         b = _make_mp4_bytes(i + 100, 8 * 1024 * 1024)
         (card / f"CLIP_{i:04d}.MP4").write_bytes(b)
-        total_bytes += len(b)
 
     lib = Library(data_root, lib_root)
     try:
         shoot = lib.create_shoot("BenchDriveUL", "2026")
         lib.import_folder(card, shoot["id"])
+        for photo in shoot["photos"].values():
+            if photo["kind"] == "photo":
+                photo["final"] = photo["files"][0]["name"]
+        lib._save(shoot)
         lib.flush()
 
         auth = _make_auth(data_root, tmp)
@@ -968,12 +971,12 @@ def bench_drive_upload(server: LocalHTTPSServer, tmp: Path) -> dict:
     finally:
         lib.state.close()
 
-    assert report["uploaded"] == 38, f"Expected 38 uploaded, got {report}"
+    assert report["uploaded"] == 1, f"Expected one ZIP, got {report}"
     assert not report["failed"], f"Drive upload failures: {report['failed']}"
     mb = total_bytes / (1024 * 1024)
     return {
         "name": "drive_upload",
-        "files": report["uploaded"] + report["manifests"],
+        "files": report["uploaded"],
         "mb": round(mb, 2),
         "seconds": round(elapsed, 3),
         "mb_per_s": round(mb / elapsed, 2),

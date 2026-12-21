@@ -1,8 +1,7 @@
 """Google Photos: where you look at photos, and the cloud home of phone photos.
 
 * **Check** asks Google Photos which exact files it already holds (phone photos
-  and edits synced from phones). A phone photo counts as backed up only after
-  this check, and only then does Drive backup skip it.
+  and edits synced from phones). Drive ZIP selection is independent of this check.
 * **Upload Finals** puts each photo's Final into a per-shoot album through the
   official API. Files Google Photos already holds are never uploaded again.
 * **Clean up** hides (Archives) copies that duplicate a Final: non-Final edits
@@ -142,7 +141,7 @@ class PhotosSync:
         return {"checked": len(entries), "present": len(found), "phone_not_in_photos": len(missing_phone)}
 
     def phone_not_backed_up(self) -> list[dict]:
-        """Phone originals Google Photos does not hold exactly; Drive backup keeps these."""
+        """Phone originals Google Photos does not hold exactly."""
         items = []
         with self.library.lock:
             for shoot, photo, record in self.library.all_files():

@@ -14,7 +14,7 @@ Every arrow makes another copy. Soon there are originals, selects, exports, "fin
 Kira replaces that with **one library** and lets files arrive by any route:
 
 ```text
-camera card ──┐                                        ┌─ Google Drive: exact backup of camera files and edits
+camera card ──┐                                        ┌─ Google Drive: shoot ZIPs with Finals and matching JPEGs
 phone (sync) ─┼─> Kira library (one folder per shoot) ─┤
 iPad edits ───┘     originals + edits side by side     └─ Google Photos: phone photos + your Finals
 ```
@@ -45,8 +45,8 @@ You can select all your Lightroom edits and send them again. Kira skips repeat u
 2. **Cull.** Select misses and click **Reject**.
 3. **Send to iPad.** Select keepers and click **Send to iPad**. The "Get from Kira" Shortcut pulls them into Lightroom (setup steps are on the iPad page).
 4. **Edit and send back.** In Lightroom: select the edits, then **Share → Share to… → Send to Kira**. Each edit lands next to its original as the next version. Edits that Photoshop or other desktop apps save into the shoot folder are picked up with **Rescan folder**; files dropped onto a shoot are sorted the same way.
-5. **Back up and share.** On **Cloud**, use **Back up to Drive** for file backups. **Upload Finals** separately publishes eligible Finals to Google Photos albums.
-6. **Wipe the card** once **Is it safe to wipe?** says every file is in the library and backed up.
+5. **Back up and share.** On **Cloud**, use **Back up to Drive** for shoot ZIPs. **Upload Finals** separately publishes eligible Finals to Google Photos albums.
+6. **Check before erasing the card.** Use **Is it safe to wipe?** to check individual source files. RAW files, videos and shots without Finals may have only one copy. Formatting also erases any backup ZIPs on the card.
 
 ## Import from Google Photos
 
@@ -62,9 +62,11 @@ By default, importing leaves Google Photos unchanged. To file imported items in 
 
 ## Google Drive and Google Photos
 
-- **Google Drive** backs up the files in your shoots, including RAW originals, videos, edits, sidecars and project files. Kira preserves previous versions and keeps backed-up files when you delete local copies. Use **Restore missing files** to recover tracked files from Drive.
+- **Back up to Drive** saves one ZIP per eligible shoot under `Kira Library/<year>/<shoot>.zip`. **Finals** holds the pinned still or newest edit. **Unedited** holds its matching original JPEG if available. An original pinned as the Final appears once. A RAW-only shot with a JPEG edit contributes just the edit. Photos without a usable Final, rejects, RAW files, videos (including Live Photo clips), earlier edits, sidecars and projects stay out.
+- The next backup updates changed ZIPs in place. A previous Final can disappear from the ZIP when you change your selection. Kira leaves existing individual Drive backups and ZIPs for shoots with no eligible files alone. **Rescan folder**, then **Restore missing files** recovers tracked files from verified ZIPs or earlier individual backups. You can also unzip an archive manually.
+- **Save backup ZIPs to an SD card** is optional. Choose the card root and click **Save ZIPs to card**. Kira writes under `Kira Backups`. Selecting **Include JPEGs without Finals too** uses a separate `Kira Backups - All JPEGs` folder. Both modes exclude rejected shots and reserve 25% of the card for the camera. Kira never counts a ZIP on the card as proof that the card can be erased.
 - **Google Photos** lets you import photos and videos into Kira and publish supported Finals to shoot albums. A Final is your pinned version or the latest edit. Kira skips RAW files, videos and phone originals when publishing.
-- **Check for exact copies** compares phone photos, edits and Google Photos imports with Google Photos. Drive backup skips a phone original or Live Photo clip only if Kira has verified an exact match. A similar or compressed copy does not qualify.
+- **Check for exact copies** compares phone photos, edits and Google Photos imports with Google Photos. These matches do not change what goes into a backup ZIP.
 - **Clean up** hides copies that duplicate a Final (other edits, phone originals you edited) by moving them to Google Photos' Archive. It runs only when you click **Hide**, shows the list first, and never deletes anything.
 
 Setup: create a Desktop-app OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the Drive, Photos Library and Photos Picker APIs enabled, and save its JSON as `google-oauth-client.json` beside `server.py`. Scanning, grid downloads, checking, clean-up and optional album filing also need **Sign in to Photos web**, which uses Google Photos' unofficial web interface; if that ever breaks, uploads and backup keep working.

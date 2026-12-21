@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -19,6 +20,7 @@ from unittest.mock import patch
 import av
 from PIL import Image, ImageDraw
 
+from kira import archives
 from kira.api import APP_ROOT, KiraHTTPServer
 from kira.app import KiraApp
 from kira.errors import KiraError
@@ -394,10 +396,9 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [second["id"]], "rejected": True})
         self.assertTrue((self.library_root / "2026" / "2026-07 NYC" / "_rejects" / "DSC00002.JPG").exists())
 
-        # Drive backup would carry every original, edit and reject.
-        wanted = set(self.app.drive.wanted())
-        self.assertIn("2026/2026-07 NYC/DSC00001_edit2.jpg", wanted)
-        self.assertIn("2026/2026-07 NYC/_rejects/DSC00002.JPG", wanted)
+        # Only the matching JPEG and pinned Final go to Drive, regardless of other edits or rejects.
+        [archive] = archives.plan(self.app.library)
+        self.assertEqual([m.name for m in archive.members], ["Finals/DSC00001_edit1.jpg", "Unedited/DSC00001.JPG"])
 
         # Only the pinned Final is waiting to go to Google Photos.
         todo, _ = self.app.photos.pending_finals()
@@ -416,19 +417,19 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertEqual(fake.archived, [plan["items"][0]["media_key"]])
         self.assertEqual(self.app.photos.cleanup_plan()["items"], [])
 
-    def test_phone_photos_rely_on_google_photos_only_after_a_check(self) -> None:
+    def test_phone_check_is_independent_of_drive_selection(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         make_photo(self.card / "IMG_0001.JPG", taken="2026:07:02 09:00:00", make="Apple", model="iPhone 15 Pro", seed=3)
         shoot_id = self.import_card("Phone")["shoot_id"]
         relative = "2026/Phone/IMG_0001.JPG"
-        self.assertIn(relative, self.app.drive.wanted())
+        self.assertEqual(archives.plan(self.app.library), [])
 
         fake = FakeWeb()
         fake.hold(self.library_root / relative)
         self.app.photos.web = fake
         result = self.app.photos.check()
         self.assertEqual(result["present"], 1)
-        self.assertNotIn(relative, self.app.drive.wanted())
+        self.assertEqual(archives.plan(self.app.library), [])
 
         # A cancelled or unreadable check cannot mark unexamined files absent.
         task = Task("check", "Check")
@@ -437,13 +438,15 @@ class LibraryWorkflowTest(unittest.TestCase):
         with patch.object(self.app.photos, "_google_hash", side_effect=OSError("unavailable")):
             with self.assertRaises(KiraError):
                 self.app.photos.check()
-        self.assertNotIn(relative, self.app.drive.wanted())
+        self.assertEqual(archives.plan(self.app.library), [])
 
         # A phone original is never uploaded again as a Final.
         shoot = self.request("GET", f"/api/shoots/{shoot_id}")
         photo_id = shoot["photos"][0]["id"]
         self.request("POST", f"/api/shoots/{shoot_id}/final", {"photo_id": photo_id, "name": "IMG_0001.JPG"})
         self.assertEqual(self.app.photos.pending_finals()[0], [])
+        [archive] = archives.plan(self.app.library)
+        self.assertEqual([m.name for m in archive.members], ["Finals/IMG_0001.JPG"])
 
     def test_move_photos_keeps_live_pairs_and_renames_on_stem_collision(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
@@ -1015,41 +1018,106 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertFalse(self.app.library.shoots)
         self.assertEqual(list(self.app.library.staging_path("x.jpg").parent.iterdir()), [])
 
-    def test_drive_backup_moves_instead_of_reuploading_and_never_overwrites(self) -> None:
+    def test_drive_zip_backup_update_and_restore(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
-        make_photo(self.card / "DSC00010.JPG", taken="2026:07:03 08:00:00", seed=4)
-        (self.card / "DSC00010.xmp").write_text("<x:xmpmeta>v1</x:xmpmeta>")
+        original = make_photo(self.card / "DSC00010.JPG", taken="2026:07:03 08:00:00", seed=4)
+        (self.card / "DSC00010.xmp").write_text("sidecar")
         shoot_id = self.import_card("Drive")["shoot_id"]
         drive = self.app.drive
-        calls: list[tuple] = []
+        library = self.app.library
+        shoot = library.shoot(shoot_id)
+        photo = next(iter(shoot["photos"].values()))
+        self.assertEqual(drive.status()["pending"], 0)
+        edit = make_photo(self.temp / "edit.jpg", taken="2026:07:03 08:00:00", seed=4, tint=20)
+        self.request("POST", "/api/ipad/receive?name=edit.jpg", raw=edit.read_bytes())
+        status = self.request("GET", "/api/google/status")["drive"]
+        self.assertEqual((status["pending"], status["finals"], status["unedited"]), (1, 1, 1))
+        self.assertEqual(status["pending_bytes"], original.stat().st_size + edit.stat().st_size)
+        saved = self.temp / "saved.zip"
+
+        def upload(path, name, parent, digest):
+            self.assertEqual((name, parent), ("Drive.zip", "folder:2026"))
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            shutil.copyfile(path, saved)
+            return "zip-id"
+
         drive._verify_root = lambda: None
         drive._folder = lambda relative: f"folder:{relative}"
-        drive._sync_manifest = lambda relative, path: None
-        drive._upload = lambda path, name, parent, digest: calls.append(("upload", parent, name)) or f"id-{len(calls)}"
-        drive._move = lambda file_id, old, new: calls.append(("move", old, new))
-        drive._rename_old = lambda file_id, name: calls.append(("rename", name))
-
-        report = drive.backup()
-        self.assertEqual(report["uploaded"], 2)
+        drive._upload = upload
+        drive._check_remote = lambda previous: True
+        self.assertEqual(drive.backup()["uploaded"], 1)
+        self.assertEqual(drive.backup()["unchanged"], 1)
         self.assertEqual(drive.status()["pending"], 0)
+        with zipfile.ZipFile(saved) as z:
+            self.assertEqual(z.namelist(), ["Finals/DSC00010_edit1.jpg", "Unedited/DSC00010.JPG"])
+            self.assertEqual(z.read("Unedited/DSC00010.JPG"), original.read_bytes())
+            self.assertEqual(z.read("Finals/DSC00010_edit1.jpg"), edit.read_bytes())
+        check = self.request("POST", "/api/import/check", {"source": str(self.card)})
+        self.assertEqual(check["backed_up"], 1)
+        self.assertFalse(check["safe_to_wipe"])  # sidecar was excluded
 
-        calls.clear()
-        photo_id = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]["id"]
-        self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [photo_id], "rejected": True})
-        report = drive.backup()
-        self.assertEqual(report, {**report, "uploaded": 0, "moved": 2})
-        self.assertIn(("move", "2026/Drive/DSC00010.JPG", "2026/Drive/_rejects/DSC00010.JPG"), calls)
+        edit2 = make_photo(self.temp / "edit2.jpg", taken="2026:07:03 08:00:00", seed=4, tint=60)
+        self.request("POST", "/api/ipad/receive?name=edit2.jpg", raw=edit2.read_bytes())
+        with patch.object(drive, "_upload_resumable", side_effect=OSError("interrupted")):
+            self.assertEqual(len(drive.backup()["failed"]), 1)
+        self.assertEqual(drive.status()["pending"], 1)
 
-        # An editor changes the sidecar: the old Drive copy is renamed and the new one uploaded beside it.
-        calls.clear()
-        sidecar = self.library_root / "2026" / "Drive" / "_rejects" / "DSC00010.xmp"
-        sidecar.chmod(0o666)
-        sidecar.write_text("<x:xmpmeta>v2</x:xmpmeta>")
-        time.sleep(2.1)
-        self.request("POST", f"/api/shoots/{shoot_id}/rescan")
-        drive.backup()
-        self.assertEqual(calls[0], ("rename", "2026/Drive/_rejects/DSC00010.xmp"))
-        self.assertEqual(calls[1][0], "upload")
+        def update(path, size, name, parent, digest, previous):
+            self.assertEqual(previous["file_id"], "zip-id")
+            return upload(path, name, parent, digest)
+
+        drive._upload_resumable = update
+        self.assertEqual(drive.backup()["updated"], 1)
+        records = library.state.execute("SELECT member FROM drive_members ORDER BY member")
+        self.assertEqual([r["member"] for r in records], ["Finals/DSC00010_edit2.jpg", "Unedited/DSC00010.JPG"])
+
+        for name in ["DSC00010.JPG", "DSC00010_edit2.jpg"]:
+            path = shoot["path"] / name
+            path.chmod(0o666)
+            path.unlink()
+        library.rescan(shoot_id)
+        self.assertTrue(drive.backup()["failed"])  # no downgrade to edit1 while edit2 is missing
+        self.assertEqual(len(drive.missing()), 2)
+        with patch.object(drive, "_download", return_value="bad"):
+            self.assertEqual(len(drive.restore()["failed"]), 2)
+
+        def download(file_id, path, **kwargs):
+            self.assertEqual(file_id, "zip-id")
+            shutil.copyfile(saved, path)
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        with patch.object(drive, "_download", side_effect=download) as fetch:
+            self.assertEqual(drive.restore()["restored"], 2)
+            fetch.assert_called_once()
+        self.assertEqual((shoot["path"] / "DSC00010_edit2.jpg").read_bytes(), edit2.read_bytes())
+        self.assertEqual((shoot["path"] / "DSC00010.JPG").read_bytes(), original.read_bytes())
+        self.assertEqual(drive.missing(), [])
+        self.assertEqual(library.effective_final(photo), "DSC00010_edit2.jpg")
+
+    def test_card_export_optional_all_jpegs_and_reserve(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        make_photo(self.card / "DSC00010.JPG", taken="2026:07:03 08:00:00", seed=4)
+        self.import_card("Card")
+        destination = self.temp / "backup"
+        destination.mkdir()
+        body = {"folder": str(destination)}
+        done = self.wait(self.request("POST", "/api/backup/card", body))
+        self.assertEqual(done["result"]["written"], 0)
+        body["all_jpegs"] = True
+        with patch("kira.archives.shutil.disk_usage") as usage:
+            usage.return_value.total = 1000000
+            usage.return_value.free = 250000
+            done = self.wait(self.request("POST", "/api/backup/card", body))
+            self.assertIn("25%", done["error"])
+            self.assertEqual(list(destination.iterdir()), [])
+            usage.return_value.free = 950000
+            done = self.wait(self.request("POST", "/api/backup/card", body))
+            self.assertEqual(done["result"]["written"], 1)
+            path = Path(done["result"]["folder"]) / "2026/Card.zip"
+            with zipfile.ZipFile(path) as z:
+                self.assertEqual(z.namelist(), ["Unedited/DSC00010.JPG"])
+            self.assertEqual(archives.export_card(self.app.library, destination, True)["unchanged"], 1)
+            self.assertEqual(self.app.library.state.execute("SELECT * FROM drive_sources"), [])
 
     def test_picker_import_files_photos_into_the_shoot_album_and_archives_them(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
