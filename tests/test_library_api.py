@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import shutil
+import struct
 import tempfile
 import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +22,7 @@ from unittest.mock import patch
 import av
 from PIL import Image, ImageDraw
 
+from kira import archives
 from kira.api import APP_ROOT, KiraHTTPServer
 from kira.app import KiraApp
 from kira.errors import KiraError
@@ -26,6 +31,7 @@ from kira.gphotos import google_hash_of
 from kira.gpindex import dedup_key_of
 from kira.library import Library
 from kira.main import STATIC_ROOT
+from kira.metadata import read_metadata
 from kira.tasks import Task
 
 
@@ -93,6 +99,14 @@ class FakeWeb:
 
     def status(self) -> dict:
         return {"connected": True}
+
+    def sync_final_album(self, title, desired, previous, *, prune):
+        before = set(self.albums.get(title, []))
+        managed = set(previous.get("keys", []))
+        after = (before - managed if prune else before) | set(desired)
+        self.albums[title] = sorted(after)
+        keys = set(desired) if prune else managed | set(desired)
+        return {"album": title, "keys": sorted(keys), "added": len(after - before), "removed": len(before - after)}
 
     def close(self) -> None:
         pass
@@ -242,6 +256,309 @@ class LibraryWorkflowTest(unittest.TestCase):
         changed = self.app.library.import_folder(other, report["shoot_id"])
         self.assertEqual(changed["counts"], {"duplicate": 2, "sidecar": 1})
 
+    def test_clear_ipad_outbox_preserves_download_history_for_returned_edits(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        make_photo(self.card / "DSC00001.JPG", taken="2026:07:01 10:00:00", seed=1)
+        make_photo(self.card / "DSC00002.JPG", taken="2026:07:01 10:05:00", seed=2)
+        shoot_id = self.import_card()["shoot_id"]
+        photos = self.request("GET", f"/api/shoots/{shoot_id}")["photos"]
+        photo_ids = {photo["stem"]: photo["id"] for photo in photos}
+        outbox = "/api/ipad/outbox"
+
+        self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": list(photo_ids.values())})
+        items = {item["stem"]: item for item in self.request("GET", outbox)["items"]}
+        downloaded = f"{outbox}/{items['DSC00001']['id']}"
+        pending = f"{outbox}/{items['DSC00002']['id']}"
+        self.request("GET", downloaded)
+        self.request("GET", pending)
+        # The iPad already has both, so sending again needs an explicit resend.
+        again = {"shoot_id": shoot_id, "photo_ids": list(photo_ids.values()), "format": "jpeg"}
+        skipped = self.request("POST", "/api/ipad/send", again)
+        self.assertEqual((skipped["queued"], sorted(skipped["on_ipad"])), (0, ["DSC00001", "DSC00002"]))
+        self.request("POST", "/api/ipad/send", {**again, "photo_ids": [photo_ids["DSC00002"]], "resend": True})
+        waiting = self.request("GET", f"{outbox}?state=waiting")["items"]
+        self.assertEqual(len(waiting), 1)
+
+        # Clearing marks sent entries cleared and cancels the waiting one.
+        self.assertEqual(self.request("DELETE", outbox)["cleared"], 3)
+        self.assertEqual(self.request("DELETE", outbox)["cleared"], 0)
+        self.assertEqual(self.request("GET", outbox)["items"], [])
+        self.assertEqual(self.request("GET", f"{outbox}?format=urls"), b"")
+        self.assertEqual(self.request("GET", "/api/library")["outbox_waiting"], 0)
+        for path in (downloaded, pending, f"{outbox}/{waiting[0]['id']}"):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.request("GET", path)
+            self.assertEqual(caught.exception.code, 404)
+
+        edit = make_photo(self.temp / "export.jpg", taken="2026:07:01 10:05:00", software="Lightroom", seed=2, tint=40)
+        returned = self.request("POST", "/api/ipad/receive?name=export.jpg", raw=edit.read_bytes())
+        self.assertEqual(returned["role"], "edit")
+        self.assertEqual(returned["photo_id"], photo_ids["DSC00002"])
+        self.assertFalse(any(shoot["name"] == "iPad inbox" for shoot in self.request("GET", "/api/library")["shoots"]))
+        # Clearing keeps the delivery record, so the iPad still counts as having it.
+        resend = {"shoot_id": shoot_id, "photo_ids": [photo_ids["DSC00002"]]}
+        self.assertEqual(self.request("POST", "/api/ipad/send", resend)["on_ipad"], ["DSC00002"])
+        queued = self.request("POST", "/api/ipad/send", {**resend, "resend": True})
+        self.assertEqual(queued["queued"], 1)
+
+    @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
+    def test_ipad_shortcuts_confirm_each_import_and_return_edits(self, _local_ip) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        originals = [make_photo(self.card / f"Photo {i}.JPG", taken=f"2026:07:01 10:0{i}:00", seed=i) for i in (1, 2)]
+        shoot_id = self.import_card()["shoot_id"]
+        photos = self.request("GET", f"/api/shoots/{shoot_id}")["photos"]
+        self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [p["id"] for p in photos]})
+        outbox = self.request("GET", "/api/ipad/outbox")
+        manifest = outbox["import_url"]
+        upload = outbox["return_url"]
+
+        # Use only the addresses passed to Shortcuts, without a browser authentication header.
+        def fetch(url, body=None):
+            with urllib.request.urlopen(url, data=body, timeout=10) as response:
+                return response.read()
+
+        self.assertEqual(fetch(manifest + "&limit=1&format=return").decode(), upload)
+        connect = manifest + "&connect=1"
+        with patch("kira.api.discover_local_ip", return_value="192.168.1.55"):
+            self.assertEqual(fetch(connect + "&format=return").decode(), upload.replace("127.0.0.1", "192.168.1.55"))
+        self.assertEqual(json.loads(fetch(connect)), [])
+        with self.assertRaises(urllib.error.HTTPError) as unauthorized:
+            fetch(self.base + "/api/ipad/import?connect=1&format=return")
+        self.assertEqual(unauthorized.exception.code, 401)
+        urls = json.loads(fetch(manifest + "&limit=0"))
+        self.assertEqual(len(urls), 2)
+        self.assertEqual(json.loads(fetch(manifest + "&limit=1")), urls[:1])
+        self.assertNotIn(self.token, manifest + upload + "".join(urls))
+        for url in (upload.replace("/ipad/receive", "/library"), manifest.replace("/import", "/outbox")):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                fetch(url)
+            self.assertEqual(caught.exception.code, 401)
+
+        self.assertEqual(fetch(urls[0]), originals[0].read_bytes())
+        self.assertEqual(json.loads(fetch(manifest)), urls)  # Interrupted before Lightroom confirmed.
+        fetch(urls[0], b"{}")
+        fetch(urls[0], b"{}")  # Retrying the confirmation only affects that photo.
+        self.assertEqual(json.loads(fetch(manifest)), urls[1:])
+        self.assertEqual(fetch(urls[1]), originals[1].read_bytes())
+        fetch(urls[1], b"")
+        self.assertEqual(json.loads(fetch(manifest)), [])
+        self.assertEqual(fetch(connect + "&format=return").decode(), upload)
+        self.assertEqual(json.loads(fetch(connect)), [])
+
+        for i in (1, 2):
+            edit = make_photo(
+                self.temp / "export.jpg", taken=f"2026:07:01 10:0{i}:00", software="Lightroom", seed=i, tint=35
+            )
+            self.assertEqual(fetch(upload, edit.read_bytes()).decode(), f"Saved Photo {i}_edit1.jpg")
+            self.assertIn("already in the library", fetch(upload, edit.read_bytes()).decode())
+        self.assertTrue(all(item["returned"] for item in self.request("GET", "/api/ipad/outbox")["items"]))
+
+    @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
+    def test_apple_photos_import_uses_one_camera_jpeg_and_leaves_raw_only_for_lightroom(self, _local_ip) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        make_photo(self.card / "Only.ARW", taken="2026:07:01 10:00:00", seed=1)
+        make_photo(self.card / "Pair.ARW", taken="2026:07:01 10:01:00", seed=2)
+        jpeg = make_photo(self.card / "Pair.JPG", taken="2026:07:01 10:01:00", seed=2, tint=5)
+        make_photo(self.card / "Last.JPG", taken="2026:07:01 10:02:00", seed=3)
+        shoot_id = self.import_card()["shoot_id"]
+        photos = self.request("GET", f"/api/shoots/{shoot_id}")["photos"]
+        ids = {photo["stem"]: photo["id"] for photo in photos}
+        self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": list(ids.values())})
+        outbox = self.request("GET", "/api/ipad/outbox")
+        self.assertEqual(outbox["photos_count"], 2)
+        manifest = outbox["import_url"]
+        apple = manifest + "&destination=photos"
+
+        def fetch(url, body=None):
+            with urllib.request.urlopen(url, data=body, timeout=10) as response:
+                return response.read()
+
+        self.assertIn("/Pair.ARW?", fetch(manifest).decode())
+        urls = json.loads(fetch(apple))
+        self.assertEqual(len(urls), 2)
+        self.assertEqual(json.loads(fetch(apple + "&limit=1")), urls[:1])
+        pair = next(url for url in urls if "/Pair.JPG?" in url)
+        self.assertEqual(fetch(pair), jpeg.read_bytes())
+        self.assertEqual(json.loads(fetch(apple)), urls)
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            fetch(pair.replace("/import/photos/", "/import/"))
+        self.assertEqual(denied.exception.code, 401)
+
+        # Explicitly queuing both formats still saves the paired JPEG only once.
+        self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [ids["Pair"]], "format": "jpeg"})
+        self.assertEqual(json.loads(fetch(apple)), urls)
+        fetch(pair, b"{}")
+        fetch(pair, b"{}")
+        with self.assertRaises(urllib.error.HTTPError) as stale:
+            fetch(pair)
+        self.assertEqual(stale.exception.code, 404)
+        self.assertEqual(json.loads(fetch(apple)), [url for url in urls if url != pair])
+        self.assertIn("/Only.ARW?", fetch(manifest).decode())
+        saved = self.request("GET", "/api/ipad/outbox?state=sent")["items"]
+        self.assertEqual([item["file_name"] for item in saved], ["Pair.JPG"])
+        # Photos saved the JPEG, so asking for the RAW again does not resend the photo.
+        again = self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [ids["Pair"], ids["Last"]]})
+        self.assertEqual((again["queued"], again["on_ipad"]), (0, ["Pair"]))
+
+    def test_repeat_lightroom_exports_do_not_create_versions_or_change_the_final(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Camera.JPG", taken=taken)
+        shoot_id = self.import_card()["shoot_id"]
+        shoot = f"/api/shoots/{shoot_id}"
+        upload = "/api/ipad/receive?name=export.jpg"
+
+        def export(number, tint):
+            return make_photo(
+                self.temp / "export.jpg", taken=taken, software=f"Adobe Lightroom {number}", tint=tint
+            ).read_bytes()
+
+        first = export(1, 20)
+        repeat = export(2, 20)
+        self.assertNotEqual(first, repeat)
+        result = self.request("POST", upload, raw=first)
+        self.assertEqual(result["file"], "Camera_edit1.jpg")
+        again = self.request("POST", "/api/ipad/receive?name=renamed", raw=repeat)
+        self.assertEqual((again["status"], again["file"]), ("duplicate", result["file"]))
+        second = self.request("POST", upload, raw=export(3, 21))
+        self.assertEqual(second["file"], "Camera_edit2.jpg")
+        older = self.request("POST", shoot + "/upload?name=older.jpg", raw=export(4, 20))
+        self.assertEqual((older["status"], older["file"]), ("duplicate", result["file"]))
+        photo = self.request("GET", shoot)["photos"][0]
+        self.assertEqual(photo["final"], second["file"])
+        self.assertEqual([f["role"] for f in photo["files"]], ["original", "edit", "edit"])
+        self.assertEqual(self.request("GET", "/api/ipad/received")["total"], 2)
+        self.assertEqual(len(list(self.app.library.all_files())), 3)
+        self.assertEqual(list((self.library_root / ".kira-staging").iterdir()), [])
+
+    def test_existing_edits_group_without_changing_files_and_keep_the_pinned_final(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Camera.JPG", taken=taken)
+        shoot_id = self.import_card()["shoot_id"]
+        shoot = f"/api/shoots/{shoot_id}"
+        lib = self.app.library
+        # Simulate older Kira versions that saved every metadata variant.
+        with patch.object(lib, "_repeat_upload", return_value=None):
+            for number in range(5):
+                path = make_photo(self.temp / "export.jpg", taken=taken, software=f"Lightroom {number}", tint=30)
+                result = self.request("POST", "/api/ipad/receive?name=export.jpg", raw=path.read_bytes())
+        lib.open(self.library_root)
+        with patch("kira.library.edit_pixel_digest", side_effect=AssertionError("grid should open first")):
+            self.assertTrue(self.request("GET", shoot + "?defer=1")["checking_edits"])
+        photo = self.request("GET", shoot)["photos"][0]
+        self.assertNotIn("checking_edits", self.request("GET", shoot + "?defer=1"))
+        self.assertEqual(photo["final"], "Camera_edit5.jpg")
+        self.assertEqual([r["name"] for r in photo["files"]], ["Camera.JPG", "Camera_edit5.jpg"])
+        self.assertEqual(len(photo["files"][1]["duplicates"]), 4)
+        selected = {"photo_id": result["photo_id"], "name": "Camera_edit1.jpg"}
+        pinned = self.request("POST", shoot + "/final", selected)
+        self.assertEqual([r["name"] for r in pinned["files"]], ["Camera.JPG", selected["name"]])
+        gallery = self.request("GET", "/api/ipad/received?limit=1")
+        self.assertEqual((gallery["total"], gallery["items"][0]["name"]), (1, selected["name"]))
+        self.assertEqual(len(list(lib.all_files())), 6)
+        with patch("kira.library.edit_pixel_digest", side_effect=AssertionError("already indexed")):
+            reopened = Library(self.data, self.temp / "unplugged")
+            try:
+                self.assertEqual(reopened.shoot_view(shoot_id)["photos"][0], pinned)
+            finally:
+                reopened.close()
+        self.request("POST", shoot + "/delete", selected)
+        after = self.request("GET", shoot)["photos"][0]
+        self.assertEqual(after["files"][1]["name"], "Camera_edit5.jpg")
+        self.assertEqual(len(after["files"][1]["duplicates"]), 3)
+
+    def test_received_gallery_tracks_saved_versions_across_shoots_and_review(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        gallery = "/api/ipad/received"
+        with self.assertRaises(urllib.error.HTTPError) as unauthorized:
+            urllib.request.urlopen(self.base + gallery, timeout=10)
+        self.assertEqual(unauthorized.exception.code, 401)
+        self.assertEqual(self.request("GET", gallery), {"items": [], "total": 0, "review_count": 0})
+
+        photos = []
+        for i in (1, 2):
+            taken = f"2026:07:0{i} 10:00:00"
+            make_photo(self.card / f"Photo{i}.JPG", taken=taken, seed=i)
+            shoot_id = self.import_card(f"Day {i}")["shoot_id"]
+            photo_id = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]["id"]
+            photos.append((shoot_id, photo_id))
+            self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [photo_id]})
+
+        upload = "/api/ipad/receive?name=export.jpg"
+        first = make_photo(self.temp / "a.jpg", taken="2026:07:01 10:00:00", seed=1, tint=20).read_bytes()
+        second = make_photo(self.temp / "b.jpg", taken="2026:07:02 10:00:00", seed=2, tint=30).read_bytes()
+        with patch("kira.library.utc_now", return_value="2026-07-02T10:00:00+00:00"):
+            self.request("POST", upload, raw=first)
+        self.assertEqual(self.request("POST", upload, raw=first)["status"], "duplicate")
+        lib = self.app.library
+        with patch.object(lib, "_classify_photo", return_value=lib._review([], "Test")):
+            review = self.request("POST", upload, raw=second)
+        self.assertEqual(self.request("GET", gallery)["review_count"], 1)
+        with patch("kira.library.utc_now", return_value="2026-07-02T10:01:00+00:00"):
+            lib.resolve_review(review["review_id"], "copy", *photos[1])
+        lib.state.execute(
+            "INSERT INTO drive_files VALUES (?,?,?,?)", ("saved.jpg", "id", hashlib.sha256(first).hexdigest(), "now")
+        )
+        self.request("DELETE", "/api/ipad/outbox")
+        result = self.request("GET", gallery)
+        self.assertEqual((result["total"], result["review_count"]), (2, 0))
+        copy, edit = result["items"]
+        self.assertEqual([copy["role"], edit["role"]], ["copy", "edit"])
+        self.assertEqual([copy["drive_backup"], edit["drive_backup"]], [False, True])
+        self.assertEqual((edit["width"], edit["height"]), (640, 480))
+        for item, ids, data in [(copy, photos[1], second), (edit, photos[0], first)]:
+            self.assertEqual((item["shoot_id"], item["photo_id"]), ids)
+            self.assertEqual(self.request("GET", f"/api/shoots/{ids[0]}/photos/{ids[1]}/{item['name']}"), data)
+        page = self.request("GET", gallery + "?limit=1")
+        self.assertEqual((page["total"], page["items"]), (2, [copy]))
+
+    def test_ipad_bulk_download_streams_one_zip_for_waiting_photos(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        original = make_photo(self.card / "DSC00001.JPG", taken="2026:07:01 10:00:00", seed=1)
+        first_bytes = original.read_bytes()
+        make_photo(self.card / "DSC00002.JPG", taken="2026:07:01 10:05:00", seed=2)
+        first_shoot = self.import_card()["shoot_id"]
+        first_photos = self.request("GET", f"/api/shoots/{first_shoot}")["photos"]
+        self.request("POST", "/api/ipad/send", {"shoot_id": first_shoot, "photo_ids": [p["id"] for p in first_photos]})
+        items = self.request("GET", "/api/ipad/outbox")["items"]
+        sent = next(item for item in items if item["stem"] == "DSC00002")
+        self.request("GET", f"/api/ipad/outbox/{sent['id']}")
+
+        second_bytes = make_photo(original, taken="2026:07:02 10:00:00", seed=3).read_bytes()
+        second_shoot = self.import_card("Day two")["shoot_id"]
+        second_photo = self.request("GET", f"/api/shoots/{second_shoot}")["photos"][0]
+        self.request("POST", "/api/ipad/send", {"shoot_id": second_shoot, "photo_ids": [second_photo["id"]]})
+
+        path = "/api/ipad/outbox.zip"
+        with self.assertRaises(urllib.error.HTTPError) as unauthorized:
+            urllib.request.urlopen(self.base + path, timeout=30)
+        self.assertEqual(unauthorized.exception.code, 401)
+        url = f"{self.base}{path}?token={self.token}"
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as response:
+            self.assertEqual(response.headers.get_content_type(), "application/zip")
+            self.assertIn("Kira Photos.zip", response.headers["Content-Disposition"])
+            self.assertEqual(response.read(), b"")
+        self.assertEqual(self.request("GET", "/api/library")["outbox_waiting"], 2)
+
+        with patch("kira.api.shutil.copyfileobj", side_effect=OSError("Connection lost")):
+            with self.assertRaises(http.client.IncompleteRead):
+                self.request("GET", path)
+        self.assertEqual(self.request("GET", "/api/library")["outbox_waiting"], 2)
+
+        # Exercise ZIP64 using small fixtures, and allow download clients to request a range.
+        with patch("zipfile.ZIP64_LIMIT", 1024):
+            payload = self.request("GET", path, headers={"Range": "bytes=0-"})
+        with zipfile.ZipFile(BytesIO(payload)) as archive:
+            names = archive.namelist()
+            self.assertEqual(set(names), {"DSC00001.JPG", "DSC00001 (2).JPG"})
+            self.assertCountEqual([archive.read(name) for name in names], [first_bytes, second_bytes])
+            self.assertIsNone(archive.testzip())
+        self.assertEqual(self.request("GET", "/api/library")["outbox_waiting"], 0)
+        with self.assertRaises(urllib.error.HTTPError) as empty:
+            self.request("GET", path)
+        self.assertEqual(empty.exception.code, 404)
+
     def test_full_round_trip(self) -> None:
         overview = self.request("GET", "/api/library")
         self.assertFalse(overview["configured"])
@@ -327,10 +644,9 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [second["id"]], "rejected": True})
         self.assertTrue((self.library_root / "2026" / "2026-07 NYC" / "_rejects" / "DSC00002.JPG").exists())
 
-        # Drive backup would carry every original, edit and reject.
-        wanted = set(self.app.drive.wanted())
-        self.assertIn("2026/2026-07 NYC/DSC00001_edit2.jpg", wanted)
-        self.assertIn("2026/2026-07 NYC/_rejects/DSC00002.JPG", wanted)
+        # Only the matching JPEG and pinned Final go to Drive, regardless of other edits or rejects.
+        [archive] = archives.plan(self.app.library)
+        self.assertEqual([m.name for m in archive.members], ["Finals/DSC00001_edit1.jpg", "Unedited/DSC00001.JPG"])
 
         # Only the pinned Final is waiting to go to Google Photos.
         todo, _ = self.app.photos.pending_finals()
@@ -349,19 +665,184 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertEqual(fake.archived, [plan["items"][0]["media_key"]])
         self.assertEqual(self.app.photos.cleanup_plan()["items"], [])
 
-    def test_phone_photos_rely_on_google_photos_only_after_a_check(self) -> None:
+        # Album sync has work even when there are no files left to upload.
+        fake.hold(folder / "DSC00001.JPG")
+        fake.hold(folder / "_rejects" / "DSC00002.JPG")
+        with patch.object(self.app.photos, "_upload_new", side_effect=AssertionError("already in Photos")):
+            result = self.app.photos.upload_finals()
+            self.assertEqual((result["uploaded"], result["albums"], result["added"]), (0, 2, 2))
+            self.assertEqual(fake.albums, {"★ All Finals": ["d-1"], "Finals · 2026-07 NYC": ["d-1"]})
+            self.assertEqual(self.app.photos.upload_finals()["added"], 0)
+            plan = self.app.photos.cleanup_plan()
+            self.assertEqual({item["reason"] for item in plan["items"]}, {"original", "rejected"})
+            self.app.library.set_final(shoot_id, first["id"], None)
+            self.assertEqual(self.app.photos.upload_finals()["removed"], 2)
+            self.assertEqual(fake.albums["★ All Finals"], ["d-0"])
+            self.app.library.set_rejected(shoot_id, [first["id"]], True)
+            self.assertEqual(self.app.photos.upload_finals()["removed"], 2)
+            self.assertEqual(fake.albums["★ All Finals"], [])
+            self.assertEqual(fake.archived, ["m-0"])
+
+    def test_ipad_auto_backup_keeps_one_uploader_in_both_orders(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Shot.JPG", taken=taken, size=(3600, 2400))
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        lib = self.app.library
+        shoot = lib.shoots[shoot_id]
+        photo = next(iter(shoot["photos"].values()))
+        photos = self.app.photos
+        fake = FakeWeb()
+        photos.web = fake
+        setting = "/api/photos/ipad-auto-backup"
+        with self.assertRaises(urllib.error.HTTPError) as invalid:
+            self.request("POST", setting, {"enabled": "false"})
+        self.assertEqual(invalid.exception.code, 400)
+        self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [photo["id"]]})
+        item = self.app.outbox.items("waiting")[0]
+        with patch("kira.ipad.utc_now", return_value=(datetime.now(UTC) - timedelta(minutes=1)).isoformat()):
+            self.app.outbox.confirm_photos(item["id"], item["file_name"])
+        self.app.outbox.set_replace_mode("fast")
+        self.request("POST", setting, {"enabled": True})
+
+        def receive(width):
+            edit = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", size=(width, width * 2 // 3))
+            result = self.request("POST", "/api/ipad/receive?name=Shot.jpg", raw=edit.read_bytes())
+            return shoot["path"] / result["file"]
+
+        with patch.object(photos, "_upload_new", side_effect=AssertionError("iPad edit sent twice")):
+            small = receive(2048)
+            self.assertEqual(photos.pending_finals()[0], [])
+            self.assertEqual(photos.status()["waiting_for_ipad"], 1)
+            self.assertEqual(photos.upload_finals()["waiting_for_ipad"], [{"shoot": "Trip", "file": small.name}])
+            self.assertFalse(fake.albums)
+            self.assertEqual(self.app.outbox.replacement_window()["count"], 0)
+            self.assertEqual(self.app.outbox.replacement_candidates(), {})
+            self.assertEqual(self.app.outbox.replacement_plan()[0]["status"], "waiting_full_size")
+            lib.set_final(shoot_id, photo["id"], small.name)
+            self.assertEqual(self.app.outbox.replacement_window()["count"], 1)
+            with patch.object(fake, "status", return_value={"connected": False}):
+                self.assertEqual(photos.upload_finals()["uploaded"], 0)
+            lib.set_final(shoot_id, photo["id"], None)
+
+            # A pre-existing small backup must stay in albums until the replacement arrives.
+            fake.hold(small)
+            self.assertEqual(photos.upload_finals()["added"], 2)
+            large = receive(3600)
+            self.assertEqual(self.app.outbox.replace_mode(), "exact")
+            self.assertEqual(self.app.outbox.replacement_window()["count"], 1)
+            self.assertEqual(photos.upload_finals()["removed"], 0)
+            self.assertEqual(fake.albums["★ All Finals"], ["d-0"])
+            self.assertIn("Finals/" + large.name, [m.name for m in archives.plan(lib)[0].members])
+            fake.hold(large)
+            self.assertEqual(photos.check_ipad_backups(Task("check", "check"))["confirmed"], 1)
+            self.assertEqual(photos.status()["waiting_for_ipad"], 0)
+            result = photos.upload_finals()
+            self.assertEqual((result["uploaded"], result["added"], result["removed"]), (0, 2, 2))
+            self.assertEqual(fake.albums["★ All Finals"], ["d-1"])
+            self.assertEqual(photos.upload_finals()["added"], 0)
+            self.assertEqual(fake.archived, [])
+
+        self.request("POST", setting, {"enabled": False})
+        self.assertEqual(self.app.outbox.replace_mode(), "fast")
+
+    def test_ipad_auto_backup_does_not_block_desktop_uploads(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        make_photo(self.card / "One.JPG", taken="2026:07:01 10:00:00")
+        make_photo(self.card / "Two.JPG", taken="2026:07:01 10:10:00", seed=1)
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        lib = self.app.library
+        for photo in lib.shoots[shoot_id]["photos"].values():
+            lib.set_final(shoot_id, photo["id"], photo["files"][0]["name"])
+        edit = make_photo(self.temp / "edit.jpg", taken="2026:07:01 10:00:00", software="Lightroom", tint=30)
+        result = self.request("POST", "/api/ipad/receive?name=One.jpg", raw=edit.read_bytes())
+        photo = next(p for p in lib.shoots[shoot_id]["photos"].values() if p["stem"] == "One")
+        lib.set_final(shoot_id, photo["id"], result["file"])
+        photos = self.app.photos
+        self.assertEqual(len(photos.pending_finals()[0]), 2)
+        lib.set_ipad_auto_backup(True)
+        with patch.object(photos, "_upload_new") as upload:
+            report = photos.upload_finals()
+            self.assertEqual([r["name"] for _, _, r in upload.call_args.args[0]], ["Two.JPG"])
+            self.assertEqual(len(report["waiting_for_ipad"]), 1)
+        lib.set_ipad_auto_backup(False)
+        self.assertEqual(len(photos.pending_finals()[0]), 2)
+
+    def test_ipad_archive_waits_for_larger_visible_final_and_skips_changed_edits(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        make_photo(self.card / "Shot.JPG", taken="2026:07:01 10:00:00")
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        library = self.app.library
+        shoot = library.shoots[shoot_id]
+        photo = next(iter(shoot["photos"].values()))
+        photos = self.app.photos
+        fake = FakeWeb()
+        photos.web = fake
+        fake.status = lambda: {"account": "owner", "connected": True}
+        task = Task("test", "iPad archive")
+        state = library.state
+        state.execute("INSERT INTO outbox VALUES ('item',?,?,'Shot.JPG','sent','now','now')", (shoot_id, photo["id"]))
+
+        def edit(number, width, color):
+            path = shoot["path"] / f"Shot_edit{number}.jpg"
+            Image.new("RGB", (width, width), color).save(path)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            photo["files"].append(
+                dict(name=path.name, role="edit", edit=number, source="ipad", width=width, height=width, sha256=digest)
+            )
+            return path, digest
+
+        small, old_sha = edit(1, 500, "red")
+        large, new_sha = edit(2, 1500, "red")
+        fake.hold(small)
+        state.execute("INSERT INTO gphotos_uploads VALUES (?,'id',NULL,'now')", (old_sha,))
+        state.execute("INSERT INTO ipad_replacements VALUES ('item',?,'verified',1)", (new_sha,))
+        self.assertFalse(photos.ipad_archive_enabled("owner"))
+        with patch.object(self.app, "check_ipad_backups") as check:
+            self.request("POST", "/api/photos/ipad-archive", {"enabled": True})
+            check.assert_called_once()
+        self.assertFalse(photos.ipad_archive_enabled("other"))
+        self.assertEqual(photos.archive_ipad_previews(task)["archived"], 0)
+        fake.hold(large)
+        photo["final"] = small.name
+        self.assertEqual(photos.archive_ipad_previews(task)["archived"], 0)
+        photo["final"] = None
+        different, changed_sha = edit(3, 1500, "blue")
+        fake.hold(different)
+        state.execute("INSERT INTO ipad_replacements VALUES ('item',?,'verified',1)", (changed_sha,))
+        self.assertEqual(photos.archive_ipad_previews(task)["archived"], 0)
+        photo["final"] = large.name
+
+        def archive(batch, account, still_valid):
+            self.assertEqual(account, "owner")
+            self.assertTrue(still_valid(batch))
+            photo["final"] = small.name
+            self.assertFalse(still_valid(batch))
+            photo["final"] = large.name
+            return fake.archive([p["old"] for p in batch])
+
+        fake.archive_ipad_previews = archive
+        self.assertEqual(photos.archive_ipad_previews(task)["archived"], 1)
+        self.assertEqual(photos.archive_ipad_previews(task)["archived"], 0)
+        self.assertEqual(fake.archived, ["m-0"])
+        self.assertTrue(photos._present(old_sha)["archived"])
+        self.assertFalse(photos._present(new_sha)["archived"])
+        self.request("POST", "/api/photos/ipad-archive", {"enabled": False})
+        self.assertFalse(photos.ipad_archive_enabled("owner"))
+
+    def test_phone_check_is_independent_of_drive_selection(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         make_photo(self.card / "IMG_0001.JPG", taken="2026:07:02 09:00:00", make="Apple", model="iPhone 15 Pro", seed=3)
         shoot_id = self.import_card("Phone")["shoot_id"]
         relative = "2026/Phone/IMG_0001.JPG"
-        self.assertIn(relative, self.app.drive.wanted())
+        self.assertEqual(archives.plan(self.app.library), [])
 
         fake = FakeWeb()
         fake.hold(self.library_root / relative)
         self.app.photos.web = fake
         result = self.app.photos.check()
         self.assertEqual(result["present"], 1)
-        self.assertNotIn(relative, self.app.drive.wanted())
+        self.assertEqual(archives.plan(self.app.library), [])
 
         # A cancelled or unreadable check cannot mark unexamined files absent.
         task = Task("check", "Check")
@@ -370,13 +851,15 @@ class LibraryWorkflowTest(unittest.TestCase):
         with patch.object(self.app.photos, "_google_hash", side_effect=OSError("unavailable")):
             with self.assertRaises(KiraError):
                 self.app.photos.check()
-        self.assertNotIn(relative, self.app.drive.wanted())
+        self.assertEqual(archives.plan(self.app.library), [])
 
         # A phone original is never uploaded again as a Final.
         shoot = self.request("GET", f"/api/shoots/{shoot_id}")
         photo_id = shoot["photos"][0]["id"]
         self.request("POST", f"/api/shoots/{shoot_id}/final", {"photo_id": photo_id, "name": "IMG_0001.JPG"})
         self.assertEqual(self.app.photos.pending_finals()[0], [])
+        [archive] = archives.plan(self.app.library)
+        self.assertEqual([m.name for m in archive.members], ["Finals/IMG_0001.JPG"])
 
     def test_move_photos_keeps_live_pairs_and_renames_on_stem_collision(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
@@ -443,6 +926,50 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertFalse(index.listing("2026-05")["items"])
         index._repair_cached_times()
         self.assertEqual(index.listing("all"), result)
+
+    def test_skipped_google_photos_items_leave_the_default_view_and_downloads(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        index = self.app.gphotos_index
+        index.web = FakeWeb()
+        index.state.executemany(
+            """INSERT INTO gp_items (media_key, file_name, size, taken_ms, local_time, dedup_key, thumbnail_url,
+                                     width, height, video, archived, owned, seen_at, status)
+               VALUES (?,?,10,0,?,?,?,0,0,0,0,1,'now',?)""",
+            [
+                ("shot", "Screenshot.PNG", "2026:03:01 10:00:00", "d1", "https://lh3.example/shot", "missing"),
+                ("keep", "IMG_1.JPG", "2026:03:01 09:00:00", "d2", "https://lh3.example/keep", "missing"),
+                ("known", "IMG_2.JPG", "2026:02:01 09:00:00", "d3", "https://lh3.example/known", "library"),
+            ],
+        )
+        index.state.set("gp_index_scanned_at", "now")
+
+        # Items already in the library can't be skipped; unknown keys are ignored.
+        changed = self.request("POST", "/api/gphotos/skip", {"media_keys": ["shot", "known", "gone"]})
+        self.assertEqual(changed, {"changed": 1})
+        listing = index.listing("all")
+        self.assertEqual([item["media_key"] for item in listing["items"]], ["keep", "known"])
+        self.assertEqual((listing["total_missing"], listing["totals"]["skipped"]), (1, 1))
+        march = next(month for month in listing["months"] if month["month"] == "2026-03")
+        self.assertEqual((march["missing"], march["skipped"], march["cover"]), (1, 1, "keep"))
+        skipped = index.listing("all", "skipped")["items"]
+        self.assertEqual([(item["media_key"], item["selectable"]) for item in skipped], [("shot", False)])
+        self.assertEqual(index.listing("all", kind="photo")["total_missing"], 1)
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            self.request("POST", "/api/gphotos/import", {"shoot_name": "Trip", "media_keys": ["shot"]})
+        self.assertEqual(refused.exception.code, 409)
+
+        # The mark outlives the snapshot a rescan replaces.
+        rows = [dict(row) for row in index.state.execute("SELECT * FROM gp_items")]
+        for row in rows:
+            row["video"], row["archived"], row["owned"] = bool(row["video"]), bool(row["archived"]), True
+        index._store(rows)
+        self.assertEqual(index.listing("all", "skipped")["items"][0]["media_key"], "shot")
+
+        self.request("POST", "/api/gphotos/skip", {"media_keys": ["shot"], "skipped": False})
+        self.assertEqual(index.listing("all")["total_missing"], 2)
+        with self.assertRaises(urllib.error.HTTPError) as invalid:
+            self.request("POST", "/api/gphotos/skip", {"media_keys": []})
+        self.assertEqual(invalid.exception.code, 400)
 
     def test_google_photos_items_are_matched_to_the_library_without_downloads(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
@@ -904,41 +1431,106 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertFalse(self.app.library.shoots)
         self.assertEqual(list(self.app.library.staging_path("x.jpg").parent.iterdir()), [])
 
-    def test_drive_backup_moves_instead_of_reuploading_and_never_overwrites(self) -> None:
+    def test_drive_zip_backup_update_and_restore(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
-        make_photo(self.card / "DSC00010.JPG", taken="2026:07:03 08:00:00", seed=4)
-        (self.card / "DSC00010.xmp").write_text("<x:xmpmeta>v1</x:xmpmeta>")
+        original = make_photo(self.card / "DSC00010.JPG", taken="2026:07:03 08:00:00", seed=4)
+        (self.card / "DSC00010.xmp").write_text("sidecar")
         shoot_id = self.import_card("Drive")["shoot_id"]
         drive = self.app.drive
-        calls: list[tuple] = []
+        library = self.app.library
+        shoot = library.shoot(shoot_id)
+        photo = next(iter(shoot["photos"].values()))
+        self.assertEqual(drive.status()["pending"], 0)
+        edit = make_photo(self.temp / "edit.jpg", taken="2026:07:03 08:00:00", seed=4, tint=20)
+        self.request("POST", "/api/ipad/receive?name=edit.jpg", raw=edit.read_bytes())
+        status = self.request("GET", "/api/google/status")["drive"]
+        self.assertEqual((status["pending"], status["finals"], status["unedited"]), (1, 1, 1))
+        self.assertEqual(status["pending_bytes"], original.stat().st_size + edit.stat().st_size)
+        saved = self.temp / "saved.zip"
+
+        def upload(path, name, parent, digest):
+            self.assertEqual((name, parent), ("Drive.zip", "folder:2026"))
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            shutil.copyfile(path, saved)
+            return "zip-id"
+
         drive._verify_root = lambda: None
         drive._folder = lambda relative: f"folder:{relative}"
-        drive._sync_manifest = lambda relative, path: None
-        drive._upload = lambda path, name, parent, digest: calls.append(("upload", parent, name)) or f"id-{len(calls)}"
-        drive._move = lambda file_id, old, new: calls.append(("move", old, new))
-        drive._rename_old = lambda file_id, name: calls.append(("rename", name))
-
-        report = drive.backup()
-        self.assertEqual(report["uploaded"], 2)
+        drive._upload = upload
+        drive._check_remote = lambda previous: True
+        self.assertEqual(drive.backup()["uploaded"], 1)
+        self.assertEqual(drive.backup()["unchanged"], 1)
         self.assertEqual(drive.status()["pending"], 0)
+        with zipfile.ZipFile(saved) as z:
+            self.assertEqual(z.namelist(), ["Finals/DSC00010_edit1.jpg", "Unedited/DSC00010.JPG"])
+            self.assertEqual(z.read("Unedited/DSC00010.JPG"), original.read_bytes())
+            self.assertEqual(z.read("Finals/DSC00010_edit1.jpg"), edit.read_bytes())
+        check = self.request("POST", "/api/import/check", {"source": str(self.card)})
+        self.assertEqual(check["backed_up"], 1)
+        self.assertFalse(check["safe_to_wipe"])  # sidecar was excluded
 
-        calls.clear()
-        photo_id = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]["id"]
-        self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [photo_id], "rejected": True})
-        report = drive.backup()
-        self.assertEqual(report, {**report, "uploaded": 0, "moved": 2})
-        self.assertIn(("move", "2026/Drive/DSC00010.JPG", "2026/Drive/_rejects/DSC00010.JPG"), calls)
+        edit2 = make_photo(self.temp / "edit2.jpg", taken="2026:07:03 08:00:00", seed=4, tint=60)
+        self.request("POST", "/api/ipad/receive?name=edit2.jpg", raw=edit2.read_bytes())
+        with patch.object(drive, "_upload_resumable", side_effect=OSError("interrupted")):
+            self.assertEqual(len(drive.backup()["failed"]), 1)
+        self.assertEqual(drive.status()["pending"], 1)
 
-        # An editor changes the sidecar: the old Drive copy is renamed and the new one uploaded beside it.
-        calls.clear()
-        sidecar = self.library_root / "2026" / "Drive" / "_rejects" / "DSC00010.xmp"
-        sidecar.chmod(0o666)
-        sidecar.write_text("<x:xmpmeta>v2</x:xmpmeta>")
-        time.sleep(2.1)
-        self.request("POST", f"/api/shoots/{shoot_id}/rescan")
-        drive.backup()
-        self.assertEqual(calls[0], ("rename", "2026/Drive/_rejects/DSC00010.xmp"))
-        self.assertEqual(calls[1][0], "upload")
+        def update(path, size, name, parent, digest, previous):
+            self.assertEqual(previous["file_id"], "zip-id")
+            return upload(path, name, parent, digest)
+
+        drive._upload_resumable = update
+        self.assertEqual(drive.backup()["updated"], 1)
+        records = library.state.execute("SELECT member FROM drive_members ORDER BY member")
+        self.assertEqual([r["member"] for r in records], ["Finals/DSC00010_edit2.jpg", "Unedited/DSC00010.JPG"])
+
+        for name in ["DSC00010.JPG", "DSC00010_edit2.jpg"]:
+            path = shoot["path"] / name
+            path.chmod(0o666)
+            path.unlink()
+        library.rescan(shoot_id)
+        self.assertTrue(drive.backup()["failed"])  # no downgrade to edit1 while edit2 is missing
+        self.assertEqual(len(drive.missing()), 2)
+        with patch.object(drive, "_download", return_value="bad"):
+            self.assertEqual(len(drive.restore()["failed"]), 2)
+
+        def download(file_id, path, **kwargs):
+            self.assertEqual(file_id, "zip-id")
+            shutil.copyfile(saved, path)
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        with patch.object(drive, "_download", side_effect=download) as fetch:
+            self.assertEqual(drive.restore()["restored"], 2)
+            fetch.assert_called_once()
+        self.assertEqual((shoot["path"] / "DSC00010_edit2.jpg").read_bytes(), edit2.read_bytes())
+        self.assertEqual((shoot["path"] / "DSC00010.JPG").read_bytes(), original.read_bytes())
+        self.assertEqual(drive.missing(), [])
+        self.assertEqual(library.effective_final(photo), "DSC00010_edit2.jpg")
+
+    def test_card_export_optional_all_jpegs_and_reserve(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        make_photo(self.card / "DSC00010.JPG", taken="2026:07:03 08:00:00", seed=4)
+        self.import_card("Card")
+        destination = self.temp / "backup"
+        destination.mkdir()
+        body = {"folder": str(destination)}
+        done = self.wait(self.request("POST", "/api/backup/card", body))
+        self.assertEqual(done["result"]["written"], 0)
+        body["all_jpegs"] = True
+        with patch("kira.archives.shutil.disk_usage") as usage:
+            usage.return_value.total = 1000000
+            usage.return_value.free = 250000
+            done = self.wait(self.request("POST", "/api/backup/card", body))
+            self.assertIn("25%", done["error"])
+            self.assertEqual(list(destination.iterdir()), [])
+            usage.return_value.free = 950000
+            done = self.wait(self.request("POST", "/api/backup/card", body))
+            self.assertEqual(done["result"]["written"], 1)
+            path = Path(done["result"]["folder"]) / "2026/Card.zip"
+            with zipfile.ZipFile(path) as z:
+                self.assertEqual(z.namelist(), ["Unedited/DSC00010.JPG"])
+            self.assertEqual(archives.export_card(self.app.library, destination, True)["unchanged"], 1)
+            self.assertEqual(self.app.library.state.execute("SELECT * FROM drive_sources"), [])
 
     def test_picker_import_files_photos_into_the_shoot_album_and_archives_them(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
@@ -1108,6 +1700,243 @@ class LibraryWorkflowTest(unittest.TestCase):
                 elif path == "/compare.js":
                     self.assertIn("KiraCompare", body)
 
+    @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
+    def test_kira_and_photos_only_saves_new_exports_to_the_camera_roll(self, _local_ip) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Photo.JPG", taken=taken)
+        shoot_id = self.import_card()["shoot_id"]
+        photo = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]
+        self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [photo["id"]]})
+        upload = self.request("GET", "/api/ipad/outbox")["return_url"] + "&photos=1"
+
+        def send(tint):
+            edit = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", tint=tint)
+            with urllib.request.urlopen(upload, data=edit.read_bytes(), timeout=10) as response:
+                return response.read().decode()
+
+        self.assertEqual(send(10), "Saved Photo_edit1.jpg in Kira")
+        self.assertEqual(send(10), "Already in Kira as Photo_edit1.jpg. Skipped Photos.")
+        self.assertEqual(send(30), "Saved Photo_edit2.jpg in Kira")
+        self.assertEqual(self.request("GET", "/api/ipad/received")["total"], 2)
+        lib = self.app.library
+        with patch.object(lib, "_classify_photo", return_value=lib._review([], "Test")):
+            self.assertRegex(send(50), r"^Saved .* in Kira for review$")
+
+    @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
+    def test_update_photos_only_pairs_verified_apple_photos_imports_with_verified_new_edits(self, _local_ip) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        original = make_photo(self.card / "Photo.JPG", taken=taken)
+        shoot_id = self.import_card()["shoot_id"]
+        photo_id = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]["id"]
+        self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [photo_id]})
+        outbox = self.request("GET", "/api/ipad/outbox")
+        plan = outbox["replace_url"]
+
+        def pairs():
+            box = self.app.outbox
+            return {
+                i["source"]: i["target"] for i in box.replacement_candidates().values() if box.replacement_verified(i)
+            }
+
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            urllib.request.urlopen(plan.replace("/replace", "/outbox"), timeout=10)
+        self.assertEqual(denied.exception.code, 401)
+        edit = make_photo(self.temp / "export.jpg", taken=taken, software="Lightroom", tint=30)
+        item = outbox["items"][0]
+        sent_at = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+        with patch("kira.ipad.utc_now", return_value=sent_at):
+            self.app.outbox.confirm_photos(item["id"], item["file_name"])
+        self.assertEqual(pairs(), {})
+        result = self.request("POST", "/api/ipad/receive?name=export.jpg", raw=edit.read_bytes())
+        self.request("DELETE", "/api/ipad/outbox")
+        expected = {hashlib.sha256(original.read_bytes()).hexdigest(): hashlib.sha256(edit.read_bytes()).hexdigest()}
+        self.assertEqual(pairs(), expected)
+
+        def fetch(address, body=None, content_type=None):
+            headers = {"Content-Type": content_type} if content_type else {}
+            req = urllib.request.Request(address, data=body, headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as response:
+                return response.read()
+
+        with patch("kira.ipad.sha256_file", side_effect=AssertionError("Only hash requested files")):
+            window = json.loads(fetch(plan))
+            self.assertEqual(self.request("GET", "/api/ipad/outbox")["replacement_counts"], {"pending": 1})
+        self.assertEqual(window["count"], 1)
+        self.assertTrue(window["start"].startswith("2026-06-29"))
+        self.assertTrue(window["end"].startswith("2026-07-03"))
+        match_url = window["match_url"]
+
+        # Token isolation: the import token cannot open the replace plan, the plan token cannot match.
+        for other in (
+            outbox["import_url"].replace("/import", "/replace"),
+            plan.replace("/replace?", "/replace/match?"),
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                fetch(other, b"{}" if "/match" in other else None)
+            self.assertEqual(denied.exception.code, 401)
+
+        # Match the original using orientation-swapped dimensions (tests EXIF rotation tolerance).
+        lib = self.app.library
+        shoot, photo = lib.photo(shoot_id, photo_id)
+        orig_rec = lib.file_record(photo, item["file_name"])
+        match_payload = json.dumps(
+            {
+                "names": "Other\nPhoto",
+                "widths": f"1000\n{orig_rec['height']}",
+                "heights": f"1000\n{orig_rec['width']}",
+                "exts": "PNG\nJPG",
+                "dates": "2026-07-01T08:00:00Z\n2026-07-01T10:00:00",
+            }
+        ).encode("utf-8")
+        with patch("kira.ipad.sha256_file", side_effect=AssertionError("Match uses metadata only")):
+            matched = json.loads(fetch(match_url, match_payload, "application/json"))
+        self.assertEqual(matched["indices"], [2])
+        self.assertEqual(len(matched["chunks"]), 1)
+
+        # Download the verified ZIP chunk and confirm exact edit bytes inside.
+        chunk_bytes = fetch(matched["chunks"][0])
+        with zipfile.ZipFile(BytesIO(chunk_bytes)) as archive:
+            self.assertEqual(archive.namelist(), ["Photo-Kira.jpg"])
+            self.assertEqual(archive.read("Photo-Kira.jpg"), edit.read_bytes())
+
+        # Corrupting either original or edit on disk rejects chunk download with 409.
+        for name in (item["file_name"], result["file"]):
+            path = lib.file_path(shoot, photo, lib.file_record(photo, name))
+            saved = path.read_bytes()
+            path.chmod(0o666)
+            path.write_bytes(b"corrupt")
+            self.assertEqual(pairs(), {})
+            with self.assertRaises(urllib.error.HTTPError) as damaged:
+                fetch(matched["chunks"][0])
+            self.assertEqual(damaged.exception.code, 409)
+            path.write_bytes(saved)
+
+        # Invalid stage rejected; saved/verified stages update replacement counts and clear pending.
+        with self.assertRaises(urllib.error.HTTPError) as invalid:
+            fetch(matched["done_url"] + "&stage=deleted", b"{}")
+        self.assertEqual(invalid.exception.code, 400)
+        for stage in ("saved", "verified"):
+            fetch(matched["done_url"] + "&stage=" + stage, b"{}")
+            self.assertEqual(json.loads(fetch(plan))["count"], 0)
+            self.assertEqual(self.request("GET", "/api/ipad/outbox")["replacement_counts"], {stage: 1})
+
+        # Retry resets status to pending while remembering saved=1 so edits are not re-downloaded.
+        self.request("POST", "/api/ipad/replace/retry", {})
+        self.assertEqual(json.loads(fetch(plan))["count"], 1)
+        rematched = json.loads(fetch(match_url, match_payload, "application/json"))
+        self.assertEqual(rematched["indices"], [2])
+        self.assertEqual(rematched["chunks"], [])
+
+        # Ambiguous duplicates (two matching originals) are never selected for deletion.
+        dup_payload = json.dumps(
+            {
+                "names": "Photo\nPhoto",
+                "widths": f"{orig_rec['width']}\n{orig_rec['width']}",
+                "heights": f"{orig_rec['height']}\n{orig_rec['height']}",
+                "exts": "JPG\nJPG",
+                "dates": "2026-07-01T10:00:00\n2026-07-01T10:00:00",
+            }
+        ).encode("utf-8")
+        ambig = json.loads(fetch(match_url, dup_payload, "application/json"))
+        self.assertEqual(ambig["indices"], [])
+        self.assertEqual(self.request("GET", "/api/ipad/outbox")["replacement_counts"], {"ambiguous": 1})
+
+        # Changing the final back to original invalidates chunk downloads.
+        self.request("POST", "/api/ipad/replace/retry", {})
+        photo["final"] = item["file_name"]
+        self.assertEqual(pairs(), {})
+        self.assertEqual(json.loads(fetch(plan))["count"], 0)
+        with self.assertRaises(urllib.error.HTTPError) as stale:
+            fetch(matched["chunks"][0])
+        self.assertEqual(stale.exception.code, 409)
+        photo["final"] = None
+        self.assertEqual(pairs(), expected)
+        lib.state.execute("DELETE FROM ipad_photo_saves")
+        self.assertEqual(pairs(), {})
+        self.assertEqual(json.loads(fetch(plan))["count"], 0)
+
+    @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
+    def test_ipad_update_limits_pending_edits_and_scopes_retry(self, _local_ip) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        plan = self.request("GET", "/api/ipad/outbox")["replace_url"]
+        candidates = [
+            dict(
+                id=str(i),
+                stem=f"Image {i}",
+                source="a" * 64,
+                target="b" * 64,
+                capture_time=f"2026:07:{1 + i:02d} 10:00:00",
+                capture_offset="+00:00",
+                sent_at="2026-07-10T10:00:00+00:00",
+                status="missing" if i == 0 else "pending",
+                saved=0,
+            )
+            for i in range(8)
+        ]
+        with patch.object(self.app.outbox, "replacement_plan", return_value=candidates):
+            with urllib.request.urlopen(plan, timeout=10) as response:
+                window = json.load(response)
+        self.assertEqual(window["count"], 7)
+        self.assertTrue(window["start"].startswith("2026-06-30"))
+        self.assertTrue(window["end"].startswith("2026-07-10"))
+        self.assertTrue(window["match_url"])
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            urllib.request.urlopen(plan.replace("/replace?", "/replace/retry?"), data=b"{}", timeout=10)
+        self.assertEqual(denied.exception.code, 401)
+        with self.assertRaises(urllib.error.HTTPError) as denied_mode:
+            urllib.request.urlopen(plan.replace("/replace?", "/replace/mode?"), data=b'{"mode":"fast"}', timeout=10)
+        self.assertEqual(denied_mode.exception.code, 401)
+        self.assertEqual(self.request("GET", "/api/ipad/outbox")["replace_mode"], "exact")
+        self.assertEqual(self.request("POST", "/api/ipad/replace/mode", {"mode": "fast"}), {"mode": "fast"})
+        self.assertEqual(self.request("GET", "/api/ipad/outbox")["replace_mode"], "fast")
+        self.assertEqual(self.request("POST", "/api/ipad/replace/mode", {"mode": "exact"}), {"mode": "exact"})
+
+    @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
+    def test_chunked_apple_photos_import_packs_zip_and_confirms_batch(self, _local_ip) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        first = make_photo(self.card / "One.JPG", taken="2026:07:01 10:00:00", seed=1)
+        second = make_photo(self.card / "Two.JPG", taken="2026:07:01 10:01:00", seed=2)
+        shoot_id = self.import_card()["shoot_id"]
+        photo_ids = [photo["id"] for photo in self.request("GET", f"/api/shoots/{shoot_id}")["photos"]]
+        self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": photo_ids})
+        manifest = self.request("GET", "/api/ipad/outbox")["import_url"]
+
+        def fetch(address, body=None):
+            with urllib.request.urlopen(address, data=body, timeout=10) as response:
+                return response.read()
+
+        chunk_urls = json.loads(fetch(manifest + "&destination=photos&mode=chunks"))
+        self.assertEqual(len(chunk_urls), 1)
+        raw_zip = fetch(chunk_urls[0])
+        with zipfile.ZipFile(BytesIO(raw_zip)) as archive:
+            self.assertEqual(sorted(archive.namelist()), ["One.JPG", "Two.JPG"])
+            self.assertEqual(archive.read("One.JPG"), first.read_bytes())
+            self.assertEqual(archive.read("Two.JPG"), second.read_bytes())
+        # Still waiting until POST confirmation succeeds.
+        self.assertEqual(self.request("GET", "/api/ipad/outbox")["photos_count"], 2)
+        fetch(chunk_urls[0], b"{}")
+        self.assertEqual(self.request("GET", "/api/ipad/outbox")["photos_count"], 0)
+        saved = self.app.library.state.execute("SELECT COUNT(*) FROM ipad_photo_saves")[0][0]
+        self.assertEqual(saved, 2)
+
+    def test_ipad_setup_downloads_signed_shortcuts_with_their_launch_names(self) -> None:
+        page = self.request("GET", "/").decode()
+        for name in ("Kira Photos", "Kira Import", "Send to Kira", "Kira + Photos", "Kira Cleanup"):
+            filename = f"{name}.shortcut"
+            path = "/shortcuts/" + filename.replace(" ", "%20")
+            self.assertIn(f'href="{path}"', page)
+            with urllib.request.urlopen(self.base + path, timeout=10) as response:
+                self.assertEqual(response.headers.get_filename(), filename)
+                self.assertEqual(response.headers.get_content_disposition(), "attachment")
+                payload = response.read()
+            self.assertTrue(payload.startswith(b"AEA1"))
+            self.assertEqual(payload, (STATIC_ROOT / "shortcuts" / filename).read_bytes())
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request("GET", "/shortcuts/other.shortcut")
+        self.assertEqual(caught.exception.code, 404)
+
     def test_wrong_token_is_rejected(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         with self.assertRaises(urllib.error.HTTPError) as caught:
@@ -1117,6 +1946,135 @@ class LibraryWorkflowTest(unittest.TestCase):
             finally:
                 self.token = token
         self.assertEqual(caught.exception.code, 401)
+
+    def test_corrupt_exif_falls_back_to_xmp_and_files_as_edit(self) -> None:
+        def jpeg_with_app1(path: Path, segments: list[bytes]) -> Path:
+            buf = BytesIO()
+            Image.new("RGB", (64, 48), (120, 80, 40)).save(buf, "JPEG", quality=90)
+            raw = buf.getvalue()
+            injected = b"".join(b"\xff\xe1" + struct.pack(">H", len(seg) + 2) + seg for seg in segments)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw[:2] + injected + raw[2:])
+            return path
+
+        def corrupt_exif() -> bytes:
+            exif = Image.Exif()
+            exif[271] = "\x06"
+            exif[272] = "\x00\x00\x00"
+            detail = exif.get_ifd(0x8769)
+            detail[36867] = "\x06\x00\x03\x01"
+            detail[36881] = "\x06"
+            detail[37521] = "163"
+            return b"Exif\x00\x00" + exif.tobytes().removeprefix(b"Exif\x00\x00")
+
+        adobe_xmp = (
+            b"http://ns.adobe.com/xap/1.0/\x00"
+            b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            b'<rdf:Description xmp:CreatorTool="Adobe Lightroom 12.0.11 (iOS)" '
+            b'xmp:CreateDate="2026-12-03T16:59:55.163-07:00" '
+            b'xmp:ModifyDate="2026-12-20T16:08:49+07:00">'
+            b"<xmpMM:DerivedFrom/></rdf:Description></rdf:RDF></x:xmpmeta>"
+        )
+        apple_xmp = (
+            b"http://ns.adobe.com/xap/1.0/\x00"
+            b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            b'<rdf:Description xmp:CreateDate="2026-12-03T16:59:55-07:00"/>'
+            b"</rdf:RDF></x:xmpmeta>"
+        )
+
+        # Adobe XMP followed by Apple XMP (without sub-seconds) must keep subsec, offset, software, and reject garbage.
+        export = jpeg_with_app1(self.temp / "IMG_2023.JPG", [corrupt_exif(), adobe_xmp, apple_xmp])
+        meta = read_metadata(export)
+        self.assertEqual(meta["capture_time"], "2026:12:03 16:59:55")
+        self.assertEqual(meta["subsec"], "163")
+        self.assertEqual(meta["offset"], "-07:00")
+        self.assertEqual(meta["software"], "Adobe Lightroom 12.0.11 (iOS)")
+        self.assertEqual((meta["make"], meta["model"], meta["edited"]), ("", "", True))
+
+        # Reversed packet order (Apple first, Adobe second) without EXIF subsec must still recover XMP sub-seconds.
+        no_subsec_exif = Image.Exif()
+        no_subsec_exif.get_ifd(0x8769)[36867] = "\x06"
+        reversed_export = jpeg_with_app1(self.temp / "IMG_2024.JPG", [no_subsec_exif.tobytes(), apple_xmp, adobe_xmp])
+        self.assertEqual(read_metadata(reversed_export)["subsec"], "163")
+
+        # Valid EXIF capture_time still takes precedence over a differing XMP CreateDate, while invalid offsets drop.
+        good_exif = Image.Exif()
+        good_exif[271] = "Apple"
+        good_exif[272] = "iPhone 15 Pro"
+        good_exif.get_ifd(0x8769)[36867] = "2026:11:01 10:00:00"
+        good_exif.get_ifd(0x8769)[36881] = "+99:00"
+        valid_file = jpeg_with_app1(self.temp / "valid.JPG", [good_exif.tobytes(), adobe_xmp])
+        valid_meta = read_metadata(valid_file)
+        self.assertEqual((valid_meta["capture_time"], valid_meta["offset"]), ("2026:11:01 10:00:00", ""))
+
+        # Ingesting the renamed corrupt-EXIF export with a wrong Google provenance date attaches it as an edit.
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        orig = self.card / "IMG_8495.JPG"
+        exif = Image.Exif()
+        exif[271], exif[272] = "Apple", "iPhone 15 Pro"
+        exif.get_ifd(0x8769)[36867] = "2026:12:03 16:59:55"
+        exif.get_ifd(0x8769)[37521] = "163"
+        exif.get_ifd(0x8769)[36881] = "-07:00"
+        orig.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 48), (20, 40, 60)).save(orig, "JPEG", quality=92, exif=exif.tobytes())
+        shoot_id = self.import_card("Sydney")["shoot_id"]
+
+        result = self.app.library.ingest_file(
+            export,
+            shoot_id,
+            source_kind="gphotos",
+            original_name="IMG_2023.JPG",
+            provenance={"capture_time": "2026:12:20 16:08:49"},
+        )
+        self.assertEqual((result["status"], result["file"]), ("edit", "IMG_8495_edit1.jpg"))
+
+    def test_google_photos_matches_renamed_photo_by_unique_time_and_subsec(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        for name, taken, subsec, seed in (
+            ("QSCY1514.JPG", "2026:06:22 14:07:30", "778", 1),
+            ("DUP_A.JPG", "2026:06:22 15:00:00", "250", 2),
+            ("DUP_B.JPG", "2026:06:22 15:00:00", "250", 3),
+        ):
+            path = self.card / name
+            exif = Image.Exif()
+            exif[271], exif[272] = "Apple", "iPhone 15 Pro"
+            exif.get_ifd(0x8769)[36867] = taken
+            exif.get_ifd(0x8769)[37521] = subsec
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (64, 48), (seed * 50, 90, 120)).save(path, "JPEG", quality=92, exif=exif.tobytes())
+        self.import_card("Phone")
+
+        def gp(key, name, local_time, taken_ms, *, video=False):
+            return {
+                "media_key": key,
+                "dedup_key": f"d-{key}",
+                "taken_ms": taken_ms,
+                "local_time": local_time,
+                "thumbnail_url": "",
+                "width": 64,
+                "height": 48,
+                "video": video,
+                "archived": False,
+                "owned": True,
+                "file_name": name,
+                "size": 123,
+                "original_quality": True,
+            }
+
+        items = [
+            gp("renamed", "52B4749C-UUID.HEIC", "2026:06:22 14:07:30", 1782137250778),
+            gp("zero_ms", "OTHER.JPG", "2026:06:22 14:07:30", 1782137250000),
+            gp("video", "CLIP.MOV", "2026:06:22 14:07:30", 1782137250778, video=True),
+            gp("ambig", "AMBIG.JPG", "2026:06:22 15:00:00", 1782140400250),
+        ]
+        counts = self.app.gphotos_index._match(items)
+        by_key = {item["media_key"]: item for item in items}
+        self.assertEqual(counts, {"library": 0, "similar": 1, "missing": 3})
+        self.assertEqual(by_key["renamed"]["status"], "similar")
+        self.assertEqual(json.loads(by_key["renamed"]["match"])["file"], "QSCY1514.JPG")
+        self.assertEqual(by_key["zero_ms"]["status"], "missing")
+        self.assertEqual(by_key["video"]["status"], "missing")
+        self.assertEqual(by_key["ambig"]["status"], "missing")
 
 
 if __name__ == "__main__":

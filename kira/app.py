@@ -32,13 +32,30 @@ class KiraApp:
         self.library = Library(self.root, Path(library_root) if library_root else None)
         self.auth = GoogleAuth(self.root, app_root)
         self.web = GooglePhotosWebService(self.root)
-        self.web.start_keepalive()
         self.drive = DriveBackup(self.library, self.auth)
         self.photos = PhotosSync(self.library, self.auth, self.web)
         self.gphotos_index = GooglePhotosIndex(self.library, self.photos)
         self.outbox = Outbox(self.library)
         self.sources = SourceBrowser(self.library)
         self.tasks = TaskRunner()
+        self.web.start_keepalive(self.check_ipad_backups)
+
+    def check_ipad_backups(self) -> None:
+        if not self.library.online or not (
+            self.library.ipad_auto_backup or self.photos.ipad_archive_enabled(self.web.status().get("account"))
+        ):
+            return
+        try:
+            self.tasks.start(
+                "photos-ipad-archive",
+                "Check iPad backups in Google Photos",
+                self.photos.check_ipad_backups,
+                conflicts=("photos-cleanup", "photos-check", "photos-upload", "gphotos-scan"),
+            )
+        except KiraError as exc:
+            if exc.status != HTTPStatus.CONFLICT:
+                raise
+            # A foreground operation is active. Retry at the next session check.
 
     @property
     def token(self) -> str:
@@ -75,6 +92,9 @@ class KiraApp:
 
     def close(self) -> None:
         try:
-            self.web.close()
+            self.outbox.close()
         finally:
-            self.library.close()
+            try:
+                self.web.close()
+            finally:
+                self.library.close()

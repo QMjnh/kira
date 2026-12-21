@@ -69,6 +69,7 @@
           <div>
             <h1>Library</h1>
             <p id="library-root" class="muted"></p>
+            <a href="#received">Recently received from iPad</a>
           </div>
           <div class="row desktop-only">
             <button id="empty-trash" class="quiet-button hidden" type="button">Empty trash</button>
@@ -162,7 +163,7 @@
             <h2 id="gp-title" class="hidden"></h2>
           </div>
           <p id="gp-summary" class="muted"></p>
-          <p class="muted small-text">Tick photos and videos to import together. Click a thumbnail to preview it. Live Photos include their motion clips.</p>
+          <p class="muted small-text">Tick photos and videos to import together, or skip ones that will never belong in a shoot, like screenshots. Click a thumbnail to preview it. Live Photos include their motion clips.</p>
           <div id="gp-result" class="result"></div>
           <div id="gp-import-result" class="result" role="status"></div>
           <div id="gp-toolbar" class="toolbar hidden">
@@ -181,6 +182,7 @@
                 <button type="button" data-gp-filter="missing">Not in library</button>
                 <button type="button" data-gp-filter="similar">Same shot, other file</button>
                 <button type="button" data-gp-filter="library">In library</button>
+                <button type="button" data-gp-filter="skipped">Skipped</button>
               </div>
             </div>
             <div class="row wrap gp-actions">
@@ -188,6 +190,7 @@
               <button id="gp-select-all" class="quiet-button small hidden" type="button"></button>
               <button id="gp-clear" class="quiet-button small hidden" type="button">Clear</button>
               <button id="gp-compare" class="quiet-button small hidden" type="button" title="Compare selected items side by side">Compare</button>
+              <button id="gp-skip" class="quiet-button small hidden" type="button" title="Set selected items aside as not for the library, such as screenshots. They leave this view and stay skipped after a rescan.">Skip</button>
               <button id="gp-add" class="primary-button small hidden" type="button" aria-haspopup="dialog" disabled>Review import</button>
               <button id="gp-stop" class="quiet-button small hidden" type="button">Stop download</button>
             </div>
@@ -244,51 +247,118 @@
         <p id="review-empty" class="empty hidden">Nothing to review.</p>
       </section>
 
+      <section id="view-received" class="view hidden">
+        <div class="view-head">
+          <div>
+            <a class="back-link" href="#ipad">← iPad transfers</a>
+            <h1>Recently received from iPad</h1>
+            <p class="muted" id="received-summary" aria-live="polite"></p>
+          </div>
+          <button class="quiet-button" id="received-refresh" type="button">Refresh</button>
+        </div>
+        <p class="notice warn hidden" id="received-offline">Library drive disconnected. Showing saved records.</p>
+        <p class="notice warn hidden" id="received-review"><a href="#review"></a></p>
+        <div id="received-groups"></div>
+        <button type="button" class="quiet-button hidden" id="received-more">Show older files</button>
+      </section>
+
       <!-- iPad -->
       <section id="view-ipad" class="view hidden">
-        <div class="view-head"><div><h1>iPad</h1><p class="muted">Photos go to Lightroom on the iPad and edits come straight back over Wi-Fi. Nothing passes through the Camera Roll or Google Photos.</p></div></div>
+        <div class="view-head">
+          <div><h1>iPad</h1><p class="muted">Edit in Apple Photos, Lightroom or both. Send the finished version from the last app you used.</p></div>
+          <a class="quiet-button" href="#received">Recently received from iPad →</a>
+        </div>
+        <div class="card stack desktop-only" id="ipad-setup">
+          <h2>Pair your iPad</h2>
+          <div class="pairing">
+            <img id="pair-qr" alt="Pairing QR code" width="148" height="148">
+            <div>Scan with the iPad camera, or open <b id="ipad-url"></b> and enter <b id="pair-code-display" class="code"></b>. On the iPad, add the two ready-made shortcuts.</div>
+          </div>
+        </div>
         <div class="grid-2">
           <div class="card stack">
-            <div class="row spread"><h2>Waiting to go to the iPad</h2><button id="outbox-clear" class="quiet-button small" type="button">Clear sent</button></div>
-            <div id="outbox-list" class="outbox-list"></div>
-            <p id="outbox-empty" class="empty hidden">Select photos in a shoot and click <b>Send to iPad</b>.</p>
-            <div id="ipad-device-actions" class="stack ipad-only">
-              <a id="ipad-download-all" class="primary-button link-button" href="#">Download all to Files</a>
-              <label class="primary-button file-button">Send edits to Kira<input id="ipad-upload" type="file" accept="image/*,.dng,.tif,.tiff,.psd" multiple></label>
+            <h2>Import on iPad</h2>
+            <p class="muted small-text" id="ipad-waiting"></p>
+            <p class="muted small-text desktop-only">Apple Photos uses the camera JPEG when a RAW is queued with a matching JPEG. Choose Lightroom on the iPad to import the RAW directly.</p>
+            <div class="row wrap ipad-only">
+              <label for="ipad-destination">Start in</label>
+              <select id="ipad-destination" class="small">
+                <option value="lightroom">Lightroom</option>
+                <option value="photos">Apple Photos</option>
+              </select>
+            </div>
+            <p id="ipad-photos-help" class="small-text ipad-only hidden">Use this for Photos edits first. To keep only the Lightroom result in Photos, start in Lightroom instead.</p>
+            <p id="ipad-lightroom-help" class="small-text ipad-only">Import originals, including RAWs, directly into Lightroom. Only the edits you export go into Apple Photos.</p>
+            <p id="ipad-photos-unavailable" class="small-text ipad-only hidden"></p>
+            <details class="ipad-only" id="ipad-shortcuts" open>
+              <summary><b>One-time shortcut setup</b></summary>
+              <p>Open the download in Safari’s Downloads list and tap <b>Add Shortcut</b>. Keep your existing <b>Send to Kira</b> shortcut if you already have it.</p>
+              <div class="row wrap">
+                <a id="ipad-get-photos" class="quiet-button small hidden" href="/shortcuts/Kira%20Photos.shortcut" download="Kira Photos.shortcut">Get Kira Photos</a>
+                <a id="ipad-get-lightroom" class="quiet-button small" href="/shortcuts/Kira%20Import.shortcut" download="Kira Import.shortcut">Get Kira Import</a>
+                <a class="quiet-button small" href="/shortcuts/Send%20to%20Kira.shortcut" download="Send to Kira.shortcut">Get Send to Kira</a>
+              </div>
+            </details>
+            <div id="ipad-batch-download" class="stack ipad-only hidden">
+              <div class="row wrap">
+                <select id="ipad-batch-size" class="small" aria-label="Photos per import">
+                  <option value="1">First photo</option>
+                  <option value="5" selected>Next 5</option>
+                  <option value="20">Next 20</option>
+                  <option value="0">All waiting</option>
+                </select>
+                <a id="ipad-import" class="primary-button">Save to Photos</a>
+              </div>
+              <p class="muted small-text">Photos arrive one at a time. Run again to continue the queue.</p>
+            </div>
+            <a id="ipad-download-all" class="ipad-only small-text hidden" download>Download as ZIP</a>
+          </div>
+          <div class="card stack">
+            <h2>Lightroom → Apple Photos</h2>
+            <div class="ipad-handoff">
+              <b>Keep one image in Photos</b>
+              <p>Start in <b>Lightroom</b>. Select your edits and tap <b>Share → Save copy to device</b> once. This goes straight to Photos. You can keep editing there.</p>
+              <p>For full size, use <b>Export as → JPG → Largest Available Dimensions → Save Image</b> instead. Keep capture metadata.</p>
+              <p class="muted">If the original is already in Photos, saving another copy leaves both images there.</p>
+            </div>
+            <p class="small-text"><b>Send the final once</b> · In Photos, tap <b>Share → Send to Kira</b>. If Lightroom is your last editor, choose <b>Send to Kira</b> in its export sheet.</p>
+            <details id="ipad-save-both">
+              <summary>Photos first or send to both</summary>
+              <p class="small-text">In Photos, tap <b>Done → Share → Lightroom</b>. Check your changes are visible before editing. The original stays in Photos.</p>
+              <p class="small-text">For new Lightroom exports, choose <b>Kira + Photos</b> instead of Send to Kira. It adds a separate copy to Apple Photos after Kira accepts the export. Repeats already in Kira are skipped. For those, use Lightroom’s <b>Save copy to device</b>.</p>
+              <a class="quiet-button small ipad-only" href="/shortcuts/Kira%20+%20Photos.shortcut" download="Kira + Photos.shortcut">Get Kira + Photos</a>
+            </details>
+            <div class="ipad-handoff" id="ipad-cleanup">
+              <b>Already have originals in Photos and edits in Kira?</b>
+              <p>Kira Cleanup matches all pending photos in one fast pass, downloads missing edits in batches, and previews the originals before removing them. It skips favorites, hidden photos and uncertain matches.</p>
+              <p class="ipad-only">Install the updated shortcut and choose <b>Replace</b> (delete any older duplicate copy in Shortcuts). Tap <b>Update Photos</b> here once. After that you can also run it from Shortcuts.</p>
+              <p>Review the originals before confirming removal. Edits can be smaller. Deletion syncs through iCloud Photos. Both files stay in Kira.</p>
+              <p id="ipad-replacement-status" aria-live="polite"></p>
+              <p id="ipad-backup-hint" class="muted small-text hidden">Google Photos backs up the exact file from this iPad. For a larger original, Update Photos waits for an export over 2048 px. To use a smaller edit, pin it as the Final in Kira.</p>
+              <div class="row wrap">
+                <label for="ipad-replace-mode">Edit transfer</label>
+                <select id="ipad-replace-mode" class="small">
+                  <option value="exact">Exact file (lossless)</option>
+                  <option value="fast">Fast full-res (~4× smaller over Wi-Fi)</option>
+                </select>
+              </div>
+              <div class="row wrap ipad-only">
+                <a class="quiet-button small" href="/shortcuts/Kira%20Cleanup.shortcut" download="Kira Cleanup.shortcut">Get updated Kira Cleanup</a>
+                <a id="ipad-run-cleanup" class="primary-button small hidden">Update Photos</a>
+                <button id="ipad-retry-cleanup" class="quiet-button small hidden" type="button">Recheck previous batch results</button>
+              </div>
+            </div>
+            <div class="stack ipad-only">
+              <p class="muted small-text">Already have edits or changed Wi-Fi? <a id="ipad-connect" class="hidden">Connect for uploads</a></p>
+              <label class="quiet-button file-button">Choose edited files<input id="ipad-upload" type="file" accept="image/*,.dng,.tif,.tiff,.psd" multiple></label>
               <div id="ipad-upload-result" class="result"></div>
             </div>
           </div>
-          <div class="card stack desktop-only" id="ipad-setup">
-            <h2>One-time setup</h2>
-            <div class="pairing">
-              <img id="pair-qr" alt="Pairing QR code" width="148" height="148">
-              <div>
-                <p>Scan with the iPad camera, or open <b id="ipad-url"></b> and enter <b id="pair-code-display" class="code"></b>.</p>
-              </div>
-            </div>
-            <details>
-              <summary><b>Shortcut 1: "Send to Kira"</b> (edits back from Lightroom)</summary>
-              <ol class="steps">
-                <li>Shortcuts app → <b>+</b> → name it <b>Send to Kira</b>. In its settings, turn on <b>Show in Share Sheet</b> and accept <b>Images</b> and <b>Files</b>.</li>
-                <li>Add <b>Repeat with Each</b> over <b>Shortcut Input</b>.</li>
-                <li>Inside it, add <b>Get Contents of URL</b>: URL = the address below followed by the <b>Name</b> of <b>Repeated Item</b>; Method <b>POST</b>; Request Body <b>File</b> = <b>Repeated Item</b>.</li>
-                <li>After the loop, add <b>Show Notification</b> "Sent to Kira".</li>
-              </ol>
-              <div class="copy-row"><code id="receive-url"></code><button class="quiet-button small" type="button" data-copy="receive-url">Copy</button></div>
-              <p class="muted">In Lightroom: select the edited photos → Share → <b>Share to…</b> → set size to <b>Full size</b> once → <b>Send to Kira</b>.</p>
-            </details>
-            <details>
-              <summary><b>Shortcut 2: "Get from Kira"</b> (photos to edit)</summary>
-              <ol class="steps">
-                <li>New shortcut <b>Get from Kira</b>. Add <b>Get Contents of URL</b> with the address below.</li>
-                <li>Add <b>Split Text</b> by <b>New Lines</b>, then <b>Repeat with Each</b> item.</li>
-                <li>Inside: <b>Get Contents of URL</b> (Repeat Item), then <b>Import to Lightroom</b>. If that action is missing or fails on your iOS, use <b>Save File</b> to a "Kira" folder instead and import it in Lightroom with Add Photos → From Files.</li>
-                <li>Optional: Automation → <b>When Lightroom is opened</b> → run Get from Kira.</li>
-              </ol>
-              <div class="copy-row"><code id="outbox-url"></code><button class="quiet-button small" type="button" data-copy="outbox-url">Copy</button></div>
-            </details>
-            <p class="muted">No Shortcuts? Open Kira in Safari on the iPad and use the buttons on this page instead.</p>
-          </div>
+        </div>
+        <div class="card stack">
+          <div class="row spread"><h2>iPad outbox</h2><button id="outbox-clear" class="quiet-button small" type="button">Clear outbox</button></div>
+          <div id="outbox-list" class="outbox-list"></div>
+          <p id="outbox-empty" class="empty hidden">Select photos in a shoot and click <b>Send to iPad</b>.</p>
         </div>
       </section>
 
@@ -304,33 +374,50 @@
         <div class="grid-2">
           <div class="card stack">
             <h2>Google Drive backup</h2>
-            <p class="muted small-text">Keep exact copies of originals, RAW files, edits, sidecars and project files. You can restore missing files from a backup.</p>
+            <p class="muted small-text">One ZIP per shoot with each Final and its unedited JPEG, when available. Kira updates changed ZIPs in place. RAW files, videos, earlier edits and rejected shots stay out.</p>
             <dl class="facts" id="drive-facts"></dl>
             <div class="row wrap">
-              <button id="drive-backup" class="primary-button" type="button">Back up to Drive</button>
+              <button id="drive-backup" class="primary-button" type="button" disabled>Back up to Drive</button>
               <button id="drive-restore" class="quiet-button hidden" type="button">Restore missing files</button>
             </div>
-            <p class="muted small-text">Kira skips a phone original or Live Photo clip only when it has confirmed an exact copy in Google Photos.</p>
+            <p class="muted small-text">Photos without a Final stay out of Drive backup. Check the card before erasing it.</p>
             <div id="drive-result" class="result"></div>
           </div>
           <div class="card stack">
             <h2>Google Photos albums</h2>
-            <p class="muted small-text">Upload each photo’s Final to its shoot album. The Final is your pinned version or the latest edit. RAW files and videos are skipped.</p>
+            <p class="muted small-text">Sync your pinned versions or latest edits to ★ All Finals and a private Finals · Shoot album for each shoot. Kira reuses exact matches and skips rejects, RAW files, videos and phone originals.</p>
             <dl class="facts" id="photos-facts"></dl>
+            <label class="row gp-organize"><input id="photos-ipad-backup" type="checkbox" disabled> Let the iPad handle Google Photos backup for iPad edits</label>
+            <p class="muted small-text">Save the finished edit to Apple Photos with Google Photos backup on. Kira will only add matching iPad edits to albums, even if you pinned them. Files sent only to Kira stay on the PC until you save them to Photos. Drive backup is separate.</p>
             <div class="row wrap">
-              <button id="photos-upload" class="primary-button" type="button">Upload Finals</button>
+              <button id="photos-upload" class="primary-button" type="button">Sync Finals</button>
               <button id="photos-check" class="quiet-button" type="button">Check for exact copies</button>
               <button id="web-signin" class="quiet-button" type="button">Sign in to Photos web</button>
             </div>
-            <p class="muted small-text">Checking compares phone photos, edits and imports with Google Photos. Checks and cleanup use a separate, unofficial Photos web session.</p>
+            <p class="muted small-text">Sync removes superseded and rejected entries from Finals albums only. Album updates, exact checks and cleanup require Photos web sign-in. Archiving is separate.</p>
+            <label class="row gp-organize"><input id="photos-ipad-archive" type="checkbox" disabled> Automatically archive smaller iPad edits</label>
+            <p class="muted small-text">Every 10 minutes while Kira is running, check for larger edits saved by Update Photos. Hide the smaller Kira upload only after Google Photos shows the matching larger edit. Originals and favorites stay visible.</p>
             <div id="photos-result" class="result"></div>
           </div>
         </div>
+        <details id="card-zip-options" class="card hidden">
+          <summary>Save backup ZIPs to an SD card</summary>
+          <div class="stack">
+            <p class="muted small-text">Choose the card root. Kira saves shoot ZIPs in its own folder and leaves at least 25% free for the camera. Formatting the card erases these backups.</p>
+            <div class="row wrap">
+              <input id="card-destination" type="text" aria-label="SD card destination" placeholder="Choose a card" readonly>
+              <button class="quiet-button" type="button" data-browse="card-destination">Browse…</button>
+              <button id="card-backup" class="primary-button" type="button" disabled>Save ZIPs to card</button>
+            </div>
+            <label class="row gp-organize"><input id="card-all" type="checkbox"> Include JPEGs without Finals too (larger backup in a separate folder)</label>
+            <div id="card-result" class="result"></div>
+          </div>
+        </details>
         <div class="card stack">
           <div class="row spread">
             <div>
               <h2>Clean up Google Photos</h2>
-              <p class="muted">Review older edits and phone originals before hiding them. Archive removes selected items from the timeline and keeps them in your Google account.</p>
+              <p class="muted">Review older edits, unedited originals with a Final and rejected photos. Archive hides selected items from the timeline and keeps them in your account.</p>
             </div>
             <button id="cleanup-plan" class="quiet-button" type="button">Find copies</button>
           </div>
@@ -342,6 +429,24 @@
         </div>
       </section>
     </main>
+
+    <dialog id="received-dialog" class="photo-dialog" aria-labelledby="received-name">
+      <div class="received-detail">
+        <div id="received-viewer" class="viewer"><img alt=""><video controls playsinline preload="metadata"></video><p class="viewer-none hidden"></p></div>
+        <div class="row spread wrap">
+          <div>
+            <b id="received-name"></b>
+            <p class="small-text muted" id="received-meta"></p>
+            <a class="small-text" id="received-shoot"></a>
+          </div>
+          <div class="row wrap">
+            <button class="quiet-button small" id="received-prev" type="button">Previous</button>
+            <button class="quiet-button small" id="received-next" type="button">Next</button>
+            <button class="quiet-button small" type="button" data-close>Close</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
 
     <!-- Photo detail -->
     <dialog id="photo-dialog" class="photo-dialog">
@@ -365,7 +470,7 @@
             <button id="move-photo" class="quiet-button small desktop-only" type="button" title="Move this photo to another shoot">Move to shoot</button>
             <button id="delete-version" class="danger-button small desktop-only" type="button">Move to trash</button>
           </div>
-          <p class="muted small-text">Nothing is overwritten. Each edit that comes back becomes the next version; the Final is the one shown in Google Photos.</p>
+          <p class="muted small-text">Each distinct edit becomes a version. Sending the same edit again keeps one version. The Final is the one shown in Google Photos.</p>
           <p class="muted small-text desktop-only">Keys: ← → next photo · Q quick edit · E to edit · X reject · U restore · F toggle Final</p>
         </aside>
       </div>
@@ -400,6 +505,7 @@
             <a id="gp-shoot" class="quiet-button small link-button hidden">Open in library</a>
           </div>
           <button id="gp-toggle" type="button" class="primary-button"></button>
+          <button id="gp-skip-one" type="button" class="quiet-button" title="Set aside as not for the library, such as a screenshot">Skip</button>
           <p id="gp-hint" class="muted small-text"></p>
         </aside>
       </div>

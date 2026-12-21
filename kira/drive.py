@@ -1,29 +1,19 @@
-"""Google Drive backup: a one-way, never-overwriting mirror of the library folders.
-
-Drive holds exact bytes of everything Kira keeps, except phone photos that Google
-Photos has already been confirmed to hold (their cloud home is Photos). Rules:
-
-* Every upload is verified against Drive's own SHA-256 of the stored bytes.
-* A file that changed locally is uploaded as a new Drive file; the old one is
-  renamed with a timestamp, never replaced.
-* A file that disappears locally is never deleted from Drive. It can be restored.
-* A file that only moved (for example into ``_rejects``) is moved on Drive too.
-"""
+"""Verified per-shoot ZIP backup and restore, including legacy individual Drive files."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import threading
-import time
 import uuid
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
 from urllib.parse import quote, urlencode
 
-from . import http_pool
+from . import archives, http_pool
 from .errors import KiraError
 from .google_auth import (
     DRIVE_SCOPE,
@@ -32,34 +22,20 @@ from .google_auth import (
     error_message,
     request_json,
     send_bytes,
-    send_file,
     upload_with_retries,
 )
-from .library import MANIFEST_NAME, Library
+from .library import Library
 from .media import sha256_file, utc_now
 
 DRIVE_API = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 ROOT_FOLDER_NAME = "Kira Library"
-PHONE_ROLES = {"original", "live"}
-DRIVE_UPLOAD_WORKERS = 8
 DRIVE_DOWNLOAD_WORKERS = 12
 MULTIPART_MAX_BYTES = 5 * 1024 * 1024
 RESUMABLE_CHUNK_SIZE = 16 * 1024 * 1024
 UPLOAD_FIELDS = "id,sha256Checksum,size"
-DB_FLUSH_EVERY = 25
 RESTORE_SAVE_EVERY = 50
-
-
-class _Work(NamedTuple):
-    """One file to bring up to date on Drive: moved from ``moved_from`` or uploaded (renaming ``previous_id``)."""
-
-    relative: str
-    path: Path
-    digest: str
-    moved_from: tuple[str, str] | None  # (file_id, old relative path)
-    previous_id: str | None
 
 
 def _changed_locally() -> KiraError:
@@ -76,41 +52,21 @@ class DriveBackup:
 
     # -- Planning -------------------------------------------------------------------
 
-    def _in_photos(self, digest: str) -> bool:
-        rows = self.library.state.execute("SELECT state FROM gphotos WHERE sha256=?", (digest,))
-        return bool(rows) and rows[0]["state"] == "present"
-
-    def wanted(self) -> dict[str, tuple[Path, str]]:
-        """Every file that should be on Drive: relative path -> (local path, sha256)."""
-        wanted: dict[str, tuple[Path, str]] = {}
-        with self.library.lock:
-            for shoot, photo, record in self.library.all_files():
-                phone = photo.get("origin") == "phone" and record["role"] in PHONE_ROLES
-                if phone and self._in_photos(record["sha256"]):
-                    continue
-                if record["role"] == "loose":
-                    continue
-                path = self.library.file_path(shoot, photo, record)
-                wanted[self.library.relative_path(shoot, photo, record)] = (path, record["sha256"])
-            for shoot in self.library.shoots.values():
-                for record in shoot.get("loose", []):
-                    if not record.get("missing"):
-                        path = shoot["path"] / record["name"]
-                        wanted[path.relative_to(self.library.root).as_posix()] = (path, record["sha256"])
-        return wanted
+    def _stored(self) -> dict[str, dict]:
+        return {row["shoot_id"]: dict(row) for row in self.state.execute("SELECT * FROM drive_archives")}
 
     def status(self) -> dict:
-        auth = self.auth.status()
-        if not self.library.root:
-            return {"connected": auth["drive"], "pending": 0, "backed_up": 0, "last_run": ""}
-        wanted = self.wanted()
-        stored = {row["relative_path"]: row["sha256"] for row in self.state.execute("SELECT * FROM drive_files")}
-        pending = [path for path, (_, digest) in wanted.items() if stored.get(path) != digest]
+        plans = archives.plan(self.library)
+        stored = self._stored()
+        pending = [a for a in plans if stored.get(a.shoot_id, {}).get("fingerprint") != a.fingerprint]
         return {
-            "connected": auth["drive"],
+            "connected": self.auth.status()["drive"],
             "pending": len(pending),
-            "pending_bytes": sum(_size(wanted[path][0]) for path in pending),
-            "backed_up": len(wanted) - len(pending),
+            "pending_bytes": sum(a.size for a in pending),
+            "backed_up": len(plans) - len(pending),
+            "finals": sum(m.name.startswith("Finals/") for a in plans for m in a.members),
+            "unedited": sum(m.name.startswith("Unedited/") for a in plans for m in a.members),
+            "total_bytes": sum(a.size for a in plans),
             "last_run": self.state.get("drive_last_run"),
             "last_error": self.state.get("drive_last_error"),
         }
@@ -167,6 +123,8 @@ class DriveBackup:
             self._folder_cache.clear()
         self.state.execute("DELETE FROM drive_folders")
         self.state.execute("DELETE FROM drive_files")
+        self.state.execute("DELETE FROM drive_archives")
+        self.state.execute("DELETE FROM drive_members")
 
     def _verify_uploaded(self, stored: dict, name: str, digest: str) -> str:
         file_id = stored["id"]
@@ -181,7 +139,9 @@ class DriveBackup:
     def _upload_multipart(self, data: bytes, name: str, parent: str, digest: str) -> str:
         """One request carrying metadata and bytes: the cheapest path for small files."""
         boundary = f"kira-{uuid.uuid4().hex}"
-        metadata = json.dumps({"name": name, "parents": [parent]}, separators=(",", ":")).encode("utf-8")
+        metadata = json.dumps(
+            {"name": name, "parents": [parent], "mimeType": "application/zip"}, separators=(",", ":")
+        ).encode("utf-8")
         body = b"".join(
             (
                 f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("ascii"),
@@ -200,18 +160,31 @@ class DriveBackup:
         )
         return self._verify_uploaded(json.loads(reply), name, digest)
 
-    def _upload_resumable(self, path: Path, size: int, name: str, parent: str, digest: str) -> str:
-        """Chunked upload that hashes as it reads, refusing to finish if the file changed mid-way."""
-        metadata = json.dumps({"name": name, "parents": [parent]}, separators=(",", ":")).encode("utf-8")
+    def _upload_resumable(
+        self, path: Path, size: int, name: str, parent: str, digest: str, previous: dict | None = None
+    ) -> str:
+        """Start a new Drive file or update the existing ZIP in place."""
+        fields = {"name": name, "mimeType": "application/zip"}
+        endpoint = DRIVE_UPLOAD
+        params = {"uploadType": "resumable", "fields": UPLOAD_FIELDS}
+        if previous:
+            endpoint += "/" + previous["file_id"]
+            old_folder = _parent(previous["relative_path"])
+            if self._folder(old_folder) != parent:
+                params.update(addParents=parent, removeParents=self._folder(old_folder))
+        else:
+            fields["parents"] = [parent]
+        metadata = json.dumps(fields).encode()
         _, headers, _ = upload_with_retries(
             lambda: send_bytes(
-                f"{DRIVE_UPLOAD}?uploadType=resumable&fields={UPLOAD_FIELDS}",
+                f"{endpoint}?{urlencode(params)}",
                 metadata,
                 {
                     "Authorization": f"Bearer {self._token()}",
                     "Content-Type": "application/json; charset=UTF-8",
                     "X-Upload-Content-Length": str(size),
                 },
+                method="PATCH" if previous else "POST",
                 timeout=60,
             )
         )
@@ -252,178 +225,94 @@ class DriveBackup:
             raise _changed_locally()
         return self._upload_multipart(data, name, parent, digest)
 
-    def _rename_old(self, file_id: str, name: str) -> None:
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        path = PurePosixPath(name)
-        request_json(
-            f"{DRIVE_API}/files/{file_id}?fields=id",
-            method="PATCH",
-            token=self._token(),
-            payload={"name": f"{path.stem}.{stamp}{path.suffix}"},
-        )
-
-    def _move(self, file_id: str, old: str, new: str) -> None:
-        query = urlencode(
-            {"addParents": self._folder(_parent(new)), "removeParents": self._folder(_parent(old)), "fields": "id"}
-        )
-        request_json(
-            f"{DRIVE_API}/files/{file_id}?{query}",
-            method="PATCH",
-            token=self._token(),
-            payload={"name": PurePosixPath(new).name},
-        )
-
     # -- Backup ---------------------------------------------------------------------
 
+    def _check_remote(self, previous: dict) -> bool:
+        """A deleted ZIP no longer counts. Never overwrite a ZIP edited outside Kira."""
+        try:
+            remote = request_json(
+                f"{DRIVE_API}/files/{previous['file_id']}?fields=trashed,sha256Checksum", token=self._token()
+            )
+        except GoogleError as exc:
+            if exc.status != 404:
+                raise
+            remote = {"trashed": True}
+        if not remote.get("trashed"):
+            if not remote.get("sha256Checksum"):
+                raise GoogleError("Drive did not return a ZIP checksum. Try again later.")
+            if remote["sha256Checksum"] == previous["sha256"]:
+                return True
+        with self.state.lock, self.state.connection as db:
+            db.execute("DELETE FROM drive_members WHERE shoot_id=?", (previous["shoot_id"],))
+            db.execute("DELETE FROM drive_archives WHERE shoot_id=?", (previous["shoot_id"],))
+        return False
+
+    def _save_archive(self, archive: archives.Archive, file_id: str, digest: str) -> None:
+        with self.state.lock, self.state.connection as db:
+            db.execute("DELETE FROM drive_members WHERE shoot_id=?", (archive.shoot_id,))
+            db.execute(
+                "INSERT OR REPLACE INTO drive_archives VALUES (?,?,?,?,?,?)",
+                (archive.shoot_id, file_id, archive.relative, archive.fingerprint, digest, utc_now()),
+            )
+            db.executemany(
+                "INSERT INTO drive_members VALUES (?,?,?)",
+                [(archive.shoot_id, m.name, m.digest) for m in archive.members],
+            )
+
     def backup(self, task=None) -> dict:
-        """Bring Drive up to date with the library. Safe to stop and run again at any time."""
-        root = self.library._require_online()
+        self.library._require_online()
         self.library.flush()
         self._verify_root()
-        wanted = self.wanted()
-        manifests = {
-            shoot["path"].joinpath(MANIFEST_NAME).relative_to(root).as_posix(): shoot["path"] / MANIFEST_NAME
-            for shoot in self.library.shoots.values()
-            if (shoot["path"] / MANIFEST_NAME).exists()
-        }
-        stored = {row["relative_path"]: dict(row) for row in self.state.execute("SELECT * FROM drive_files")}
-        by_sha: dict[str, list[str]] = {}
-        for relative, row in stored.items():
-            by_sha.setdefault(row["sha256"], []).append(relative)
-        todo = sorted(
-            relative for relative, (_, digest) in wanted.items() if stored.get(relative, {}).get("sha256") != digest
-        )
-        report = {"uploaded": 0, "moved": 0, "manifests": 0, "failed": [], "skipped_phone": 0}
-        total = len(todo) + len(manifests)
+        plans = archives.plan(self.library)
+        stored = self._stored()
+        report = {"uploaded": 0, "updated": 0, "unchanged": 0, "failed": []}
         self.state.set("drive_last_error", "")
-
-        # Plan moves vs uploads up front so worker threads never mutate shared lookup maps.
-        work: list[_Work] = []
-        folders = {_parent(relative) for relative in manifests}
-        for relative in todo:
-            path, digest = wanted[relative]
-            folders.add(_parent(relative))
-            moved_from = next((old for old in by_sha.get(digest, []) if old not in wanted and old in stored), None)
-            if moved_from:
-                by_sha[digest].remove(moved_from)
-                folders.add(_parent(moved_from))
-                work.append(_Work(relative, path, digest, (stored.pop(moved_from)["file_id"], moved_from), None))
-            else:
-                previous = stored.get(relative)
-                work.append(_Work(relative, path, digest, None, previous["file_id"] if previous else None))
-
-        fatal = threading.Event()
-
-        def stopped() -> bool:
-            return bool(task and task.cancelled.is_set()) or fatal.is_set()
-
-        # Create folders parent-first on one thread so Drive never gets two folders with the same name.
-        for folder in sorted(folders):
-            if stopped():
-                break
-            self._folder(folder)
-
-        upserts: list[tuple[str, str, str, str]] = []
-        deletes: list[tuple[str]] = []
-        completed = 0
-
-        def flush_db() -> None:
-            with self.state.lock, self.state.connection as db:
-                db.executemany("DELETE FROM drive_files WHERE relative_path=?", deletes)
-                db.executemany("INSERT OR REPLACE INTO drive_files VALUES (?,?,?,?)", upserts)
-            deletes.clear()
-            upserts.clear()
-
-        def sync(item: _Work) -> tuple[str, str] | None:
-            """Move or upload one file on a worker thread; returns (report key, Drive file id)."""
-            if stopped():
-                return None
-            if not item.path.is_file():
-                raise KiraError(HTTPStatus.NOT_FOUND, "missing on the library drive")
-            if item.moved_from:
-                if sha256_file(item.path) != item.digest:
-                    raise _changed_locally()
-                file_id, old = item.moved_from
-                self._move(file_id, old, item.relative)
-                return "moved", file_id
-            if item.previous_id:
-                self._rename_old(item.previous_id, item.relative)
-            name, parent = PurePosixPath(item.relative).name, self._folder(_parent(item.relative))
-            return "uploaded", self._upload(item.path, name, parent, item.digest)
-
-        def advance(relative: str) -> None:
-            nonlocal completed
-            completed += 1
+        # Stage one ZIP at a time on the library volume, even for a large initial backup.
+        for i, archive in enumerate(plans):
             if task:
-                task.progress(completed, total, relative)
-
-        workers = min(DRIVE_UPLOAD_WORKERS, max(1, len(work), len(manifests)))
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kira-drive-ul") as pool:
-            futures = {pool.submit(sync, item): item for item in work}
-            for future in as_completed(futures):
-                item = futures[future]
-                try:
-                    outcome = future.result()
-                except (GoogleError, KiraError, OSError) as exc:
-                    message = getattr(exc, "message", str(exc))
-                    report["failed"].append({"file": item.relative, "error": message})
-                    self.state.set("drive_last_error", f"{item.relative}: {message}")
-                    if isinstance(exc, GoogleError) and _fatal(message):
-                        fatal.set()
+                if task.cancelled.is_set():
+                    break
+                task.progress(i, len(plans), archive.relative)
+            staged = self.library.staging_path("backup.zip")
+            try:
+                previous = stored.get(archive.shoot_id)
+                if previous and not self._check_remote(previous):
+                    previous = None
+                if previous and previous["fingerprint"] == archive.fingerprint:
+                    report["unchanged"] += 1
+                    continue
+                if previous and archive.missing:
+                    members = self.state.execute(
+                        "SELECT sha256 FROM drive_members WHERE shoot_id=?", (archive.shoot_id,)
+                    )
+                    if any(row["sha256"] in archive.missing for row in members):
+                        raise KiraError(HTTPStatus.CONFLICT, "Restore missing files before updating this ZIP.")
+                archive.write(staged, task)
+                archive.verify(staged, task)
+                digest = sha256_file(staged)
+                if task and task.cancelled.is_set():
+                    break
+                parent = self._folder(_parent(archive.relative))
+                name = PurePosixPath(archive.relative).name
+                if previous:
+                    file_id = self._upload_resumable(staged, staged.stat().st_size, name, parent, digest, previous)
                 else:
-                    if outcome:
-                        kind, file_id = outcome
-                        if item.moved_from:
-                            deletes.append((item.moved_from[1],))
-                        upserts.append((item.relative, file_id, item.digest, utc_now()))
-                        report[kind] += 1
-                        if len(upserts) >= DB_FLUSH_EVERY:
-                            flush_db()
-                advance(item.relative)
-            flush_db()
-
-            if not stopped():
-                manifest_jobs = {
-                    pool.submit(self._sync_manifest, relative, path): relative for relative, path in manifests.items()
-                }
-                for future in as_completed(manifest_jobs):
-                    relative = manifest_jobs[future]
-                    try:
-                        future.result()
-                        report["manifests"] += 1
-                    except (GoogleError, OSError) as exc:
-                        report["failed"].append({"file": relative, "error": str(exc)})
-                    advance(relative)
-
-        if task:
-            task.progress(total, total, "")
+                    file_id = self._upload(staged, name, parent, digest)
+                self._save_archive(archive, file_id, digest)
+                report["updated" if previous else "uploaded"] += 1
+            except (GoogleError, KiraError, OSError, zipfile.BadZipFile) as exc:
+                if task and task.cancelled.is_set():
+                    break
+                report["failed"].append({"file": archive.relative, "error": str(exc)})
+                self.state.set("drive_last_error", f"{archive.relative}: {exc}")
+                if isinstance(exc, GoogleError) and _fatal(str(exc)):
+                    break
+            finally:
+                staged.unlink(missing_ok=True)
+        if task and not task.cancelled.is_set():
+            task.progress(len(plans), len(plans), "")
         self.state.set("drive_last_run", utc_now())
         return report
-
-    def _sync_manifest(self, relative: str, path: Path) -> None:
-        """Manifests are Kira's own bookkeeping, so they are updated in place on Drive."""
-        digest = sha256_file(path)
-        rows = self.state.execute("SELECT * FROM drive_files WHERE relative_path=?", (relative,))
-        if rows and rows[0]["sha256"] == digest:
-            return
-        if rows:
-            status, _, body = send_file(
-                f"{DRIVE_UPLOAD}/{rows[0]['file_id']}?uploadType=media&fields=id",
-                path,
-                {"Authorization": f"Bearer {self._token()}", "Content-Type": "application/json"},
-                method="PATCH",
-            )
-            if status == 404:
-                self.state.execute("DELETE FROM drive_files WHERE relative_path=?", (relative,))
-                return self._sync_manifest(relative, path)
-            if status not in {200, 201}:
-                raise GoogleError(error_message(body, status))
-            file_id = rows[0]["file_id"]
-        else:
-            file_id = self._upload(path, MANIFEST_NAME, self._folder(_parent(relative)), digest)
-        self.state.execute(
-            "INSERT OR REPLACE INTO drive_files VALUES (?,?,?,?)", (relative, file_id, digest, utc_now())
-        )
 
     # -- Restore --------------------------------------------------------------------
 
@@ -437,7 +326,7 @@ class DriveBackup:
                         if not record.get("missing"):
                             continue
                         rows = self.state.execute(
-                            "SELECT file_id FROM drive_files WHERE sha256=? LIMIT 1", (record["sha256"],)
+                            "SELECT * FROM drive_sources WHERE sha256=? LIMIT 1", (record["sha256"],)
                         )
                         found.append(
                             {
@@ -451,11 +340,63 @@ class DriveBackup:
 
     def restore(self, task=None) -> dict:
         self.library._require_online()
-        items = [item for item in self.missing() if item["restorable"]]
         report = {"restored": 0, "failed": []}
-        if not items:
-            return report
+        groups = {}
+        individual = []
+        for item in self.missing():
+            if not item["restorable"]:
+                continue
+            _, photo = self.library.photo(item["shoot_id"], item["photo_id"])
+            record = self.library.file_record(photo, item["name"])
+            rows = self.state.execute("SELECT * FROM drive_sources WHERE sha256=? LIMIT 1", (record["sha256"],))
+            if not rows:
+                continue
+            src = rows[0]
+            if src["member"] is None:
+                individual.append({**item, "file_id": src["file_id"], "size": record.get("size")})
+            else:
+                key = (src["file_id"], src["archive_sha"])
+                groups.setdefault(key, []).append((item, src["member"]))
 
+        # Download each archive only once. Extract only indexed members into fresh staging paths.
+        for i, ((file_id, expected), members) in enumerate(groups.items()):
+            if task:
+                if task.cancelled.is_set():
+                    return report
+                task.progress(i, len(groups), members[0][0]["name"])
+            path = self.library.staging_path("restore.zip")
+            try:
+                if self._download(file_id, path, cancelled=task.cancelled if task else None) != expected:
+                    raise GoogleError("Downloaded ZIP failed verification")
+                with zipfile.ZipFile(path) as archive:
+                    for item, member in members:
+                        if task and task.cancelled.is_set():
+                            return report
+                        staged = self.library.staging_path(item["name"])
+                        try:
+                            with archive.open(member) as src, staged.open("xb") as dest:
+                                shutil.copyfileobj(src, dest)
+                            self.library.restore_file(
+                                item["shoot_id"], item["photo_id"], item["name"], staged, save=False
+                            )
+                            report["restored"] += 1
+                        except (KiraError, KeyError, OSError, zipfile.BadZipFile) as exc:
+                            report["failed"].append({"file": item["name"], "error": str(exc)})
+                        finally:
+                            staged.unlink(missing_ok=True)
+            except (GoogleError, OSError, zipfile.BadZipFile) as exc:
+                report["failed"].extend({"file": item["name"], "error": str(exc)} for item, _ in members)
+            finally:
+                path.unlink(missing_ok=True)
+                self.library.flush()
+        if individual:
+            self._restore_individual(individual, report, task)
+        elif task:
+            task.progress(len(groups), len(groups), "")
+        return report
+
+    def _restore_individual(self, items: list[dict], report: dict, task) -> None:
+        """Earlier backups stored one Drive file per source file."""
         cancelled = task.cancelled if task else None
 
         def is_cancelled() -> bool:
@@ -465,13 +406,10 @@ class DriveBackup:
             """Download one file from Drive into staging, hashing it on the worker thread."""
             if is_cancelled():
                 raise GoogleError("Restore cancelled")
-            _, photo = self.library.photo(item["shoot_id"], item["photo_id"])
-            record = self.library.file_record(photo, item["name"])
-            rows = self.state.execute("SELECT file_id FROM drive_files WHERE sha256=? LIMIT 1", (record["sha256"],))
             staged = self.library.staging_path(item["name"])
             try:
                 digest = self._download(
-                    rows[0]["file_id"], staged, expected_size=record.get("size") or None, cancelled=cancelled
+                    item["file_id"], staged, expected_size=item["size"] or None, cancelled=cancelled
                 )
             except BaseException:
                 staged.unlink(missing_ok=True)
@@ -519,7 +457,6 @@ class DriveBackup:
             self.library.flush()
         if task:
             task.progress(len(items), len(items), "")
-        return report
 
     def _download(
         self,
@@ -557,13 +494,6 @@ class DriveBackup:
 def _parent(relative: str) -> str:
     parent = str(PurePosixPath(relative).parent)
     return "" if parent == "." else parent
-
-
-def _size(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except OSError:
-        return 0
 
 
 def _fatal(message: str) -> bool:

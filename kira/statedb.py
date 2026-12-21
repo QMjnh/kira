@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS receipts (
     source_key TEXT PRIMARY KEY, sha256 TEXT NOT NULL, imported_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS signatures (sha256 TEXT PRIMARY KEY, frequency TEXT NOT NULL, difference TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS edit_pixels (sha256 TEXT PRIMARY KEY, pixels TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS review (
     id TEXT PRIMARY KEY, created_at TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
     payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open'
@@ -25,6 +26,13 @@ CREATE TABLE IF NOT EXISTS review (
 CREATE TABLE IF NOT EXISTS outbox (
     id TEXT PRIMARY KEY, shoot_id TEXT NOT NULL, photo_id TEXT NOT NULL, file_name TEXT NOT NULL,
     state TEXT NOT NULL, queued_at TEXT NOT NULL, sent_at TEXT
+);
+CREATE TABLE IF NOT EXISTS ipad_photo_saves (
+    item_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ipad_replacements (
+    item_id TEXT NOT NULL, edit_sha TEXT NOT NULL, status TEXT NOT NULL, saved INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (item_id, edit_sha)
 );
 CREATE TABLE IF NOT EXISTS trash (
     id TEXT PRIMARY KEY, shoot_id TEXT NOT NULL, relative_path TEXT NOT NULL, trash_path TEXT NOT NULL,
@@ -34,6 +42,18 @@ CREATE TABLE IF NOT EXISTS drive_files (
     relative_path TEXT PRIMARY KEY, file_id TEXT NOT NULL, sha256 TEXT NOT NULL, verified_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS drive_folders (relative_path TEXT PRIMARY KEY, folder_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS drive_archives (
+    shoot_id TEXT PRIMARY KEY, file_id TEXT NOT NULL, relative_path TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, sha256 TEXT NOT NULL, verified_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drive_members (
+    shoot_id TEXT NOT NULL, member TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(shoot_id, member)
+);
+CREATE INDEX IF NOT EXISTS drive_members_sha ON drive_members(sha256);
+CREATE VIEW IF NOT EXISTS drive_sources AS
+    SELECT sha256, file_id, NULL AS member, NULL AS archive_sha FROM drive_files
+    UNION ALL
+    SELECT m.sha256, a.file_id, m.member, a.sha256 FROM drive_members m JOIN drive_archives a USING(shoot_id);
 CREATE TABLE IF NOT EXISTS gphotos (
     sha256 TEXT PRIMARY KEY, state TEXT NOT NULL, media_key TEXT, dedup_key TEXT,
     archived INTEGER NOT NULL DEFAULT 0, via TEXT NOT NULL, checked_at TEXT NOT NULL
@@ -58,6 +78,8 @@ CREATE TABLE IF NOT EXISTS gp_items (
     status TEXT NOT NULL DEFAULT 'unmatched', match TEXT, seen_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS gp_items_hash_size ON gp_items(dedup_key, size);
+-- Google Photos items the user set aside as not for the library. Kept across rescans.
+CREATE TABLE IF NOT EXISTS gp_skipped (media_key TEXT PRIMARY KEY, skipped_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS drive_files_sha ON drive_files(sha256);
 CREATE INDEX IF NOT EXISTS source_hashes_folder ON source_hashes(folder);
 """

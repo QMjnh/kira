@@ -125,6 +125,36 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _pixel_digest(image: Image.Image, profile: bytes = b"") -> str:
+    digest = hashlib.sha256()
+    digest.update(f"{image.width}x{image.height}\0{image.mode}\0".encode("ascii"))
+    digest.update(profile)
+    for top in range(0, image.height, 256):
+        strip = image.crop((0, top, image.width, min(top + 256, image.height)))
+        digest.update(strip.tobytes())
+    return digest.hexdigest()
+
+
+def edit_pixel_digest(path: Path) -> str | None:
+    """Compare single-frame exports without reducing precision or ignoring color profiles."""
+    try:
+        with Image.open(path) as image:
+            if image.format not in {"JPEG", "PNG", "WEBP"} or getattr(image, "n_frames", 1) != 1:
+                return None
+            if image.mode not in {"L", "LA", "RGB", "RGBA"} or "transparency" in image.info:
+                return None
+            # Pillow silently reduces 16-bit RGB PNGs to eight bits on load.
+            if image.format == "PNG":
+                with path.open("rb") as source:
+                    source.seek(24)
+                    if source.read(1) != b"\x08":
+                        return None
+            ImageOps.exif_transpose(image, in_place=True)
+            return _pixel_digest(image, image.info.get("icc_profile") or b"")
+    except (OSError, ValueError, SyntaxError, IndexError, TypeError):
+        return None
+
+
 @lru_cache(maxsize=4096)
 def _media_identity(resolved: str, size: int, mtime_ns: int, suffix: str) -> tuple[str, str]:
     path = Path(resolved)
@@ -135,12 +165,7 @@ def _media_identity(resolved: str, size: int, mtime_ns: int, suffix: str) -> tup
                 image = ImageOps.exif_transpose(opened)
                 mode = "RGBA" if "A" in image.getbands() else "RGB"
                 converted = image.convert(mode)
-                digest = hashlib.sha256()
-                digest.update(f"{converted.width}x{converted.height}\0{mode}\0".encode("ascii"))
-                for top in range(0, converted.height, 256):
-                    strip = converted.crop((0, top, converted.width, min(top + 256, converted.height)))
-                    digest.update(strip.tobytes())
-                identity = ("pixels", digest.hexdigest())
+                identity = ("pixels", _pixel_digest(converted))
         except (OSError, ValueError):
             pass
     if identity is None:
