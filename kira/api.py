@@ -653,7 +653,14 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_ipad_send(self, params: dict, query: dict) -> None:
         body = self._read_json()
         prefer = "jpeg" if body.get("format") == "jpeg" else "raw"
-        self._send_json(self.app.outbox.send(str(body.get("shoot_id", "")), _string_list(body, "photo_ids"), prefer))
+        self._send_json(
+            self.app.outbox.send(
+                str(body.get("shoot_id", "")),
+                _string_list(body, "photo_ids"),
+                prefer,
+                resend=body.get("resend") is True,
+            )
+        )
 
     def _h_ipad_outbox(self, params: dict, query: dict) -> None:
         items = self.app.outbox.items(_query(query, "state") or None)

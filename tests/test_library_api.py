@@ -271,7 +271,11 @@ class LibraryWorkflowTest(unittest.TestCase):
         pending = f"{outbox}/{items['DSC00002']['id']}"
         self.request("GET", downloaded)
         self.request("GET", pending)
-        self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [photo_ids["DSC00002"]]})
+        # The iPad already has both, so sending again needs an explicit resend.
+        again = {"shoot_id": shoot_id, "photo_ids": list(photo_ids.values()), "format": "jpeg"}
+        skipped = self.request("POST", "/api/ipad/send", again)
+        self.assertEqual((skipped["queued"], sorted(skipped["on_ipad"])), (0, ["DSC00001", "DSC00002"]))
+        self.request("POST", "/api/ipad/send", {**again, "photo_ids": [photo_ids["DSC00002"]], "resend": True})
         waiting = self.request("GET", f"{outbox}?state=waiting")["items"]
         self.assertEqual(len(waiting), 1)
 
@@ -291,7 +295,10 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertEqual(returned["role"], "edit")
         self.assertEqual(returned["photo_id"], photo_ids["DSC00002"])
         self.assertFalse(any(shoot["name"] == "iPad inbox" for shoot in self.request("GET", "/api/library")["shoots"]))
-        queued = self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [photo_ids["DSC00002"]]})
+        # Clearing keeps the delivery record, so the iPad still counts as having it.
+        resend = {"shoot_id": shoot_id, "photo_ids": [photo_ids["DSC00002"]]}
+        self.assertEqual(self.request("POST", "/api/ipad/send", resend)["on_ipad"], ["DSC00002"])
+        queued = self.request("POST", "/api/ipad/send", {**resend, "resend": True})
         self.assertEqual(queued["queued"], 1)
 
     @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
@@ -389,6 +396,9 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertIn("/Only.ARW?", fetch(manifest).decode())
         saved = self.request("GET", "/api/ipad/outbox?state=sent")["items"]
         self.assertEqual([item["file_name"] for item in saved], ["Pair.JPG"])
+        # Photos saved the JPEG, so asking for the RAW again does not resend the photo.
+        again = self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [ids["Pair"], ids["Last"]]})
+        self.assertEqual((again["queued"], again["on_ipad"]), (0, ["Pair"]))
 
     def test_repeat_lightroom_exports_do_not_create_versions_or_change_the_final(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})

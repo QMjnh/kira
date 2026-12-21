@@ -193,17 +193,27 @@ class Outbox:
         final = self.library.effective_final(photo)
         return self.library.file_record(photo, final) if final else None
 
-    def send(self, shoot_id: str, photo_ids: list[str], prefer: str = "raw") -> dict:
-        queued, skipped = 0, []
+    def send(self, shoot_id: str, photo_ids: list[str], prefer: str = "raw", resend: bool = False) -> dict:
+        queued, skipped, on_ipad = 0, [], []
         with self.library.lock:
             shoot = self.library.shoot(shoot_id)
             waiting = {
                 (row["photo_id"], row["file_name"])
                 for row in self.state.execute("SELECT photo_id, file_name FROM outbox WHERE state='waiting'")
             }
+            # Any delivered copy counts, RAW or JPEG: Photos saves the still even when the RAW was queued.
+            delivered = {
+                row["photo_id"]
+                for row in self.state.execute(
+                    "SELECT photo_id FROM outbox WHERE shoot_id=? AND sent_at IS NOT NULL", (shoot["id"],)
+                )
+            }
             for photo_id in photo_ids:
                 photo = shoot["photos"].get(str(photo_id))
                 if photo is None:
+                    continue
+                if photo["id"] in delivered and not resend:
+                    on_ipad.append(photo["stem"])
                     continue
                 if photo.get("kind") == "video":
                     skipped.append(photo["stem"])
@@ -219,7 +229,7 @@ class Outbox:
                     (uuid.uuid4().hex[:12], shoot["id"], photo["id"], record["name"], "waiting", utc_now()),
                 )
                 queued += 1
-        return {"queued": queued, "skipped": skipped, "waiting": len(self.items("waiting"))}
+        return {"queued": queued, "skipped": skipped, "on_ipad": on_ipad, "waiting": len(self.items("waiting"))}
 
     def items(self, state: str | None = None) -> list[dict]:
         sql = "SELECT * FROM outbox WHERE state!='cleared'"

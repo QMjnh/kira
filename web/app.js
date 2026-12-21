@@ -442,8 +442,17 @@
   });
 
   el('send-ipad').addEventListener('click', () => guarded(el('send-ipad'), async () => {
-    const result = await post('/api/ipad/send', {shoot_id: state.shoot.id, photo_ids: [...state.selected], format: el('send-format').value});
-    toast(`${plural(result.queued, 'photo')} waiting for the iPad${result.skipped.length ? ` (${result.skipped.length} skipped)` : ''}`);
+    const body = {shoot_id: state.shoot.id, photo_ids: [...state.selected], format: el('send-format').value};
+    let result = await post('/api/ipad/send', body);
+    // Everything picked was sent before. The iPad may have deleted them, so ask instead of doing nothing.
+    if (!result.queued && result.on_ipad.length && confirm(`${plural(result.on_ipad.length, 'photo is', 'photos are')} already on the iPad. Send again?`)) {
+      result = await post('/api/ipad/send', {...body, resend: true});
+    }
+    const notes = [
+      result.on_ipad.length ? `${result.on_ipad.length} already on the iPad` : '',
+      result.skipped.length ? `${result.skipped.length} skipped` : '',
+    ].filter(Boolean);
+    toast(`${plural(result.queued, 'photo')} waiting for the iPad${notes.length ? ` (${notes.join(', ')})` : ''}`);
     state.selected.clear();
     updateSelection();
     loadLibrary();
