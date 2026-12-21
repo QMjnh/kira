@@ -826,7 +826,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._start("photos-check", "Check what Google Photos holds", self.app.photos.check)
 
     def _h_photos_upload(self, params: dict, query: dict) -> None:
-        self._start("photos-upload", "Upload Finals to Google Photos", self.app.photos.upload_finals)
+        self._start("photos-upload", "Sync Finals with Google Photos", self.app.photos.upload_finals)
 
     def _h_cleanup_plan(self, params: dict, query: dict) -> None:
         self._start("photos-cleanup-plan", "Find copies to hide in Google Photos", self.app.photos.cleanup_plan)

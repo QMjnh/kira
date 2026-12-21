@@ -98,6 +98,14 @@ class FakeWeb:
     def status(self) -> dict:
         return {"connected": True}
 
+    def sync_final_album(self, title, desired, previous, *, prune):
+        before = set(self.albums.get(title, []))
+        managed = set(previous.get("keys", []))
+        after = (before - managed if prune else before) | set(desired)
+        self.albums[title] = sorted(after)
+        keys = set(desired) if prune else managed | set(desired)
+        return {"album": title, "keys": sorted(keys), "added": len(after - before), "removed": len(before - after)}
+
     def close(self) -> None:
         pass
 
@@ -416,6 +424,24 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.app.photos.cleanup_apply([plan["items"][0]["media_key"]])
         self.assertEqual(fake.archived, [plan["items"][0]["media_key"]])
         self.assertEqual(self.app.photos.cleanup_plan()["items"], [])
+
+        # Album sync has work even when there are no files left to upload.
+        fake.hold(folder / "DSC00001.JPG")
+        fake.hold(folder / "_rejects" / "DSC00002.JPG")
+        with patch.object(self.app.photos, "_upload_new", side_effect=AssertionError("already in Photos")):
+            result = self.app.photos.upload_finals()
+            self.assertEqual((result["uploaded"], result["albums"], result["added"]), (0, 2, 2))
+            self.assertEqual(fake.albums, {"★ All Finals": ["d-1"], "Finals · 2026-07 NYC": ["d-1"]})
+            self.assertEqual(self.app.photos.upload_finals()["added"], 0)
+            plan = self.app.photos.cleanup_plan()
+            self.assertEqual({item["reason"] for item in plan["items"]}, {"original", "rejected"})
+            self.app.library.set_final(shoot_id, first["id"], None)
+            self.assertEqual(self.app.photos.upload_finals()["removed"], 2)
+            self.assertEqual(fake.albums["★ All Finals"], ["d-0"])
+            self.app.library.set_rejected(shoot_id, [first["id"]], True)
+            self.assertEqual(self.app.photos.upload_finals()["removed"], 2)
+            self.assertEqual(fake.albums["★ All Finals"], [])
+            self.assertEqual(fake.archived, ["m-0"])
 
     def test_phone_check_is_independent_of_drive_selection(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})

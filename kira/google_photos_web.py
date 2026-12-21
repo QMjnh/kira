@@ -926,6 +926,77 @@ class GooglePhotosWebService:
         with self._client() as (client, payloads):
             return self._ensure_album(client, payloads, title)
 
+    @staticmethod
+    def _final_members(client, payloads, album: dict) -> dict[str, str]:
+        """Map content identities to album-specific item IDs, never library media IDs."""
+        members = {}
+        seen = set()
+        page_id = None
+        while True:
+            page = client.send_api_request(payloads.GetAlbumPage(album["media_key"], page_id=page_id)).data
+            if (
+                (page.media_key and page.media_key != album["media_key"])
+                or (page.title and page.title != album["title"])
+                or page.auth_key
+            ):
+                raise GooglePhotosWebError("Album identity or sharing changed. Check the album in Google Photos.")
+            for item in page.items:
+                if not item.dedup_key or not item.media_key or item.dedup_key in members:
+                    raise GooglePhotosWebError("Ambiguous album item. No further changes were made.")
+                members[item.dedup_key] = item.media_key
+            page_id = page.next_page_id
+            if not page_id:
+                return members
+            if page_id in seen:
+                raise GooglePhotosWebError("Google Photos returned a repeated album page.")
+            seen.add(page_id)
+
+    def sync_final_album(self, title: str, desired: dict[str, str], previous: dict, *, prune: bool) -> dict:
+        """Add missing Finals and remove only previously managed memberships from this private album."""
+        title = self._validated_album_title(title)
+        with self._client() as (client, payloads):
+            if previous:
+                matches = [a for a in self._list_albums(client, payloads) if a["title"].casefold() == title.casefold()]
+                if len(matches) != 1 or matches[0]["shared"] or matches[0]["media_key"] != previous["album"]:
+                    raise GooglePhotosWebError(
+                        "The managed album is missing, shared or ambiguous. Check Google Photos."
+                    )
+                album = matches[0]
+            else:
+                album = self._ensure_album(client, payloads, title, private_only=True)
+            managed = set(previous.get("keys", []))
+            members = self._final_members(client, payloads, album)
+            if not previous and members.keys() - desired.keys():
+                raise GooglePhotosWebError("This album already contains other photos. Rename it before syncing.")
+            missing = [key for key in desired if key not in members]
+
+            def verify(removed=()):
+                for attempt in range(self.VERIFY_ATTEMPTS):
+                    current = self._final_members(client, payloads, album)
+                    if desired.keys() <= current.keys() and current.keys().isdisjoint(removed):
+                        return current
+                    if attempt + 1 < self.VERIFY_ATTEMPTS:
+                        time.sleep(self.VERIFY_INTERVAL_SECONDS)
+                raise GooglePhotosWebError("Google did not confirm the album changes. Sync Finals again.")
+
+            for start in range(0, len(missing), self.MAX_MEDIA_ITEMS):
+                batch = [desired[key] for key in missing[start : start + self.MAX_MEDIA_ITEMS]]
+                client.send_api_request(payloads.AddItemsToExistingAlbum(batch, album["media_key"]))
+            if missing:
+                members = verify()
+            stale = sorted((managed - desired.keys()) & members.keys()) if prune else []
+            for start in range(0, len(stale), self.MAX_MEDIA_ITEMS):
+                batch = [members[key] for key in stale[start : start + self.MAX_MEDIA_ITEMS]]
+                client.send_api_request(payloads.RemoveItemsFromAlbum(batch))
+            if stale:
+                verify(stale)
+            return {
+                "album": album["media_key"],
+                "keys": sorted(desired.keys() if prune else managed | desired.keys()),
+                "added": len(missing),
+                "removed": len(stale),
+            }
+
     def organize(
         self, media_keys: list[str], album_title: str, archive: bool = False, resolved_album: dict | None = None
     ) -> dict:
@@ -1174,8 +1245,10 @@ class GooglePhotosWebService:
                         }
                     )
             next_page = str(page.next_page_id or "")
-            if not next_page or next_page in seen_pages:
+            if not next_page:
                 return albums
+            if next_page in seen_pages:
+                raise GooglePhotosWebError("Google Photos returned a repeated albums page.")
             seen_pages.add(next_page)
             page_id = next_page
 

@@ -2414,21 +2414,22 @@
     el('drive-restore').disabled = !drive.connected;
     const photos = status.photos;
     el('photos-facts').innerHTML = `
-      <dt>Finals to upload</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` · ${photos.skipped_finals} unsupported` : ''}</dd>
+      <dt>New uploads</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` · ${photos.skipped_finals} unsupported` : ''}</dd>
+      <dt>Album sync</dt><dd>${photos.web_signed_in ? 'Ready' : 'Sign in to Photos web'}</dd>
       <dt>Web session</dt><dd>${photos.web_signed_in ? `signed in${photos.web.account ? ` as ${escapeHtml(photos.web.account)}` : ''}` : 'not signed in'}</dd>
       <dt>Last check</dt><dd>${escapeHtml(when(photos.last_check))}</dd>
       ${photos.phone_not_in_photos ? `<dt>Phone originals without an exact match</dt><dd>${photos.phone_not_in_photos}</dd>` : ''}`;
-    el('photos-upload').disabled = !photos.upload_connected || !photos.pending_finals;
+    el('photos-upload').disabled = !photos.upload_connected || (!photos.web_signed_in && !photos.pending_finals);
+    el('photos-upload').textContent = photos.web_signed_in ? 'Sync Finals' : 'Upload only';
     el('photos-check').disabled = !photos.web_signed_in;
     el('cleanup-plan').disabled = !photos.web_signed_in;
     el('web-signin').textContent = photos.web_signed_in ? 'Sign out of Photos web' : 'Sign in to Photos web';
     const warn = (drive.pending || 0) + (status.missing || 0);
     setBadge('cloud-badge', warn);
     // A backup or upload can refresh Cloud while the user is choosing what to archive.
-    const previous = new Set(state.cleanup.map((item) => item.media_key));
     state.cleanup = plan?.items || [];
     state.cleanupChosen = new Set(state.cleanup.map((item) => item.media_key)
-      .filter((key) => !previous.has(key) || state.cleanupChosen.has(key)));
+      .filter((key) => state.cleanupChosen.has(key)));
     renderCleanup();
     if (!plan) el('cleanup-list').textContent = 'Could not load the saved selection. Click Find copies to try again.';
   }
@@ -2516,7 +2517,12 @@
     (r) => `<p class="notice ${r.failed.length ? 'warn' : 'ok'}">${plural(r.written, 'ZIP')} saved, ${r.unchanged} unchanged. ${escapeHtml(r.folder)}</p>${failures(r)}`,
     () => ({folder: el('card-destination').value, all_jpegs: el('card-all').checked}));
   cloudTask(el('drive-restore'), '/api/backup/restore', 'drive-result', (r) => `<p class="notice ok">${r.restored} files restored from Drive.</p>${failures(r)}`);
-  cloudTask(el('photos-upload'), '/api/photos/upload-finals', 'photos-result', (r) => `<p class="notice ok">${r.uploaded} Finals uploaded to their shoot albums.</p>${r.skipped.length ? `<p class="muted">${r.skipped.length} skipped: ${escapeHtml(r.skipped.slice(0, 3).map((s) => `${s.file} (${s.reason})`).join(', '))}</p>` : ''}${failures(r)}`);
+  cloudTask(el('photos-upload'), '/api/photos/upload-finals', 'photos-result', (r) => `
+    <p class="notice ${r.failed.length || r.album_warning ? 'warn' : 'ok'}">${plural(r.uploaded, 'new upload')} · ${plural(r.albums, 'album')} synced</p>
+    ${r.added || r.removed ? `<p>Album entries added: ${r.added} · removed: ${r.removed}. Nothing archived or deleted.</p>` : ''}
+    ${r.album_warning ? `<p class="notice warn">${escapeHtml(r.album_warning)}</p>` : ''}
+    ${r.skipped.length ? `<p class="muted">${r.skipped.length} skipped: ${escapeHtml(r.skipped.slice(0, 3).map((s) => `${s.file} (${s.reason})`).join(', '))}</p>` : ''}
+    ${failures(r)}`);
   cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Google Photos matched ${r.present} of ${r.checked} files exactly.</p>${r.phone_not_in_photos ? `<p class="notice warn">${plural(r.phone_not_in_photos, 'phone original')} without an exact match. Drive only includes JPEG originals paired with a Final.</p>` : ''}`);
 
   el('cleanup-plan').addEventListener('click', () => guarded(el('cleanup-plan'), async () => {
@@ -2525,7 +2531,7 @@
     watchTask(task, (done) => {
       if (done.state !== 'done') { el('cleanup-list').innerHTML = `<p class="error-text">${escapeHtml(done.error)}</p>`; return; }
       state.cleanup = done.result.items;
-      state.cleanupChosen = new Set(state.cleanup.map((item) => item.media_key));
+      state.cleanupChosen = new Set();
       if (!state.cleanup.length) { el('cleanup-list').innerHTML = '<p class="notice ok">No matching copies found to archive.</p>'; el('cleanup-actions').classList.add('hidden'); return; }
       renderCleanup();
     });

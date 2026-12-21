@@ -2,8 +2,8 @@
 
 * **Check** asks Google Photos which exact files it already holds (phone photos
   and edits synced from phones). Drive ZIP selection is independent of this check.
-* **Upload Finals** puts each photo's Final into a per-shoot album through the
-  official API. Files Google Photos already holds are never uploaded again.
+* **Sync Finals** uploads new files through the official API. The web session
+  reconciles both new and existing Finals in private albums without archiving.
 * **Clean up** hides (Archives) copies that duplicate a Final: non-Final edits
   and phone originals that were edited. It only runs on an explicit click,
   never deletes anything, and uses the unofficial web client.
@@ -17,6 +17,8 @@ import base64
 import hashlib
 import json
 import threading
+import time
+from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import datetime
 from http import HTTPStatus
@@ -48,6 +50,8 @@ BATCH_CREATE_SIZE = 50
 UPLOADABLE = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".webp", ".tif", ".tiff", ".gif", ".avif"}
 CLEANUP_REASONS = {
     "edit": "Edit that is not the Final",
+    "original": "Unedited original with a newer Final",
+    "rejected": "Rejected in Kira",
     "phone_original": "Phone original; its edit is the Final",
     "copy": "Lower-quality copy of a library photo",
     "old_final": "Earlier Final uploaded by Kira",
@@ -153,8 +157,7 @@ class PhotosSync:
 
     # -- Upload Finals ------------------------------------------------------------------
 
-    def pending_finals(self, shoot_id: str | None = None) -> tuple[list[tuple[dict, dict, dict]], list[dict]]:
-        uploads = {row["sha256"] for row in self.state.execute("SELECT sha256 FROM gphotos_uploads")}
+    def _eligible_finals(self, shoot_id: str | None = None) -> tuple[list[tuple[dict, dict, dict]], list[dict]]:
         todo, skipped = [], []
         with self.library.lock:
             shoots = [self.library.shoot(shoot_id)] if shoot_id else list(self.library.shoots.values())
@@ -166,7 +169,7 @@ class PhotosSync:
                     if not final:
                         continue
                     record = self.library.file_record(photo, final)
-                    if record.get("missing") or record["sha256"] in uploads or self._present(record["sha256"]):
+                    if record.get("missing"):
                         continue
                     if photo.get("origin") == "phone" and record["role"] == "original":
                         continue
@@ -180,24 +183,118 @@ class PhotosSync:
                     todo.append((shoot, photo, record))
         return todo, skipped
 
+    def _upload_plan(self, entries: list) -> list:
+        present = {r["sha256"] for r in self.state.execute("SELECT sha256 FROM gphotos WHERE state='present'")}
+        known = {r["sha256"] for r in self.state.execute("SELECT sha256 FROM gphotos_uploads")} | present
+        return [entry for entry in entries if entry[2]["sha256"] not in known]
+
+    def pending_finals(self, shoot_id: str | None = None) -> tuple[list, list[dict]]:
+        entries, skipped = self._eligible_finals(shoot_id)
+        return self._upload_plan(entries), skipped
+
+    def _match_finals(self, entries, task) -> dict[str, dict]:
+        paths = [(self.library.file_path(s, p, r), r["sha256"]) for s, p, r in entries]
+        matches = self._lookup(paths, task, "Checking Final ")
+        if matches:
+            now = utc_now()
+            self.state.executemany(
+                """INSERT INTO gphotos VALUES (?,'present',?,?,0,'lookup',?)
+                   ON CONFLICT(sha256) DO UPDATE SET state='present',media_key=excluded.media_key,
+                   dedup_key=excluded.dedup_key,checked_at=excluded.checked_at""",
+                [(digest, item["media_key"], item["dedup_key"], now) for digest, item in matches.items()],
+            )
+        return matches
+
     def upload_finals(self, task=None, shoot_id: str | None = None) -> dict:
-        self.library._require_online()
-        todo, skipped = self.pending_finals(shoot_id)
-        report = {"uploaded": 0, "skipped": skipped, "failed": []}
-        if not todo:
-            if task:
-                task.progress(0, 0, "")
+        root = self.library._require_online()
+        entries, skipped = self._eligible_finals(shoot_id)
+        report = {"uploaded": 0, "skipped": skipped, "failed": [], "albums": 0, "added": 0, "removed": 0}
+        connected = self.web.status().get("connected")
+        matches = self._match_finals(entries, task) if connected else {}
+        if task and task.cancelled.is_set():
+            return report
+        with self.library.lock:
+            if self.library.root != root:
+                raise KiraError(HTTPStatus.CONFLICT, "Library changed. Sync Finals again.")
+            todo = self._upload_plan(entries)
+        if todo:
+            self._upload_new(todo, report, task)
+        if not connected:
+            report["album_warning"] = "Sign in to Photos web and sync again to organize albums."
             return report
 
-        # Resolve every shoot's album before the workers start, so two uploads never both create it.
-        albums: dict[str, str] = {}
-        token = self.auth.access_token(PHOTOS_APPEND_SCOPE)
-        for shoot, _, _ in todo:
-            if task and task.cancelled.is_set():
-                return report
-            if shoot["id"] not in albums:
-                albums[shoot["id"]] = self._album(shoot, token)
+        # Allow time for new uploads to appear in the web index. Don't prune until replacements are confirmed.
+        unresolved = [e for e in entries if e[2]["sha256"] not in matches]
+        for delay in (0, 1, 3) if report["uploaded"] else ():
+            if not unresolved or (task and task.cancelled.is_set()):
+                break
+            time.sleep(delay)
+            matches.update(self._match_finals(unresolved, task))
+            unresolved = [e for e in unresolved if e[2]["sha256"] not in matches]
+        if unresolved:
+            report["album_warning"] = (
+                f"Could not confirm {len(unresolved)} Finals. Previous album entries were kept. Sync again."
+            )
+        if task and task.cancelled.is_set():
+            return report
+        current, _ = self._eligible_finals(shoot_id)
+        if [(s["id"], r["sha256"]) for s, _, r in entries] != [(s["id"], r["sha256"]) for s, _, r in current]:
+            report["album_warning"] = "The selection changed during upload. Sync again to update albums."
+            return report
+        self._sync_albums(current, matches, report, task, shoot_id, prune=not unresolved and not report["failed"])
+        return report
 
+    def _sync_albums(self, entries, matches, report, task, shoot_id, *, prune: bool) -> None:
+        with self.library.lock:
+            shoots = list(self.library.shoots.values())
+            names = Counter(s["name"].casefold() for s in shoots)
+            targets = {"all": ("★ All Finals", {})}
+            incomplete = set()
+            for shoot in shoots:
+                if shoot_id and shoot["id"] != shoot_id:
+                    continue
+                title = "Finals · " + shoot["name"]
+                if names[shoot["name"].casefold()] > 1:
+                    title += f" ({shoot['year']})"
+                targets[shoot["id"]] = (title, {})
+                if any(
+                    r.get("missing")
+                    for p in shoot["photos"].values()
+                    if not p.get("rejected")
+                    for r in p["files"]
+                    if r["role"] == "edit" or r["name"] == p.get("final")
+                ):
+                    incomplete.update(("all", shoot["id"]))
+            if not shoots:
+                return
+        for shoot, _, record in entries:
+            hit = matches.get(record["sha256"])
+            if hit:
+                for key in ("all", shoot["id"]):
+                    targets[key][1][hit["dedup_key"]] = hit["media_key"]
+        for i, (key, (title, desired)) in enumerate(targets.items()):
+            if task and task.cancelled.is_set():
+                break
+            state_key = f"final_album:{self.library.root}:{key}"
+            previous = json.loads(self.state.get(state_key) or "{}")
+            remove = prune and key not in incomplete and not (shoot_id and key == "all")
+            if not desired and (not previous.get("keys") or not remove):
+                continue
+            if task:
+                task.progress(i, len(targets), title)
+            try:
+                result = self.web.sync_final_album(title, desired, previous, prune=remove)
+            except GoogleError as exc:
+                report["failed"].append({"file": title, "error": str(exc)})
+                continue
+            self.state.set(state_key, json.dumps({"album": result["album"], "keys": result["keys"]}))
+            report["albums"] += 1
+            report["added"] += result["added"]
+            report["removed"] += result["removed"]
+        if task:
+            task.progress(len(targets), len(targets), "")
+
+    def _upload_new(self, todo, report, task) -> None:
         fatal = threading.Event()
         progress_lock = threading.Lock()
         completed = 0
@@ -226,22 +323,21 @@ class PhotosSync:
             upload_token = self._upload_bytes(path, self.auth.access_token(PHOTOS_APPEND_SCOPE))
             return _Uploaded(shoot, photo, record, path.name, upload_token)
 
-        def commit(album_id: str, batch: list[_Uploaded]) -> None:
-            """Create up to ``BATCH_CREATE_SIZE`` media items in one album with a single request."""
+        def commit(batch: list[_Uploaded]) -> None:
+            """Create up to ``BATCH_CREATE_SIZE`` media items with a single request."""
             try:
                 created = request_json(
                     f"{LIBRARY_API}/mediaItems:batchCreate",
                     method="POST",
                     token=self.auth.access_token(PHOTOS_APPEND_SCOPE),
                     payload={
-                        "albumId": album_id,
                         "newMediaItems": [
                             {
                                 "description": f"{item.shoot['name']} / {item.photo['stem']}"[:1000],
                                 "simpleMediaItem": {"uploadToken": item.upload_token, "fileName": item.file_name},
                             }
                             for item in batch
-                        ],
+                        ]
                     },
                 )
             except GoogleError as exc:
@@ -255,7 +351,7 @@ class PhotosSync:
                 result = results.get(item.upload_token, {})
                 media = result.get("mediaItem") or {}
                 if media.get("id"):
-                    uploads.append((item.record["sha256"], str(media["id"]), album_id, now))
+                    uploads.append((item.record["sha256"], str(media["id"]), None, now))
                     presence.append((item.record["sha256"], "present", None, None, 0, "upload", now))
                 else:
                     message = result.get("status", {}).get("message") or "Google Photos did not accept the upload"
@@ -267,9 +363,8 @@ class PhotosSync:
                     db.executemany("INSERT OR REPLACE INTO gphotos VALUES (?,?,?,?,?,?,?)", presence)
             advance(len(batch), batch[-1].record["name"])
 
-        # Byte uploads run in parallel; one committer thread creates media items album by album,
-        # so a batch is committed as soon as it fills while the next files are still uploading.
-        batches: dict[str, list[_Uploaded]] = {}
+        # Album membership is reconciled separately, including items already in Photos.
+        batch = []
         commits: list[Future] = []
         with (
             ThreadPoolExecutor(min(PHOTOS_UPLOAD_WORKERS, len(todo)), thread_name_prefix="kira-photos-ul") as uploader,
@@ -285,19 +380,17 @@ class PhotosSync:
                     continue
                 if uploaded is None:
                     continue
-                album_id = albums[uploaded.shoot["id"]]
-                batch = batches.setdefault(album_id, [])
                 batch.append(uploaded)
                 if len(batch) == BATCH_CREATE_SIZE:
-                    commits.append(committer.submit(commit, album_id, batches.pop(album_id)))
-            if not stopped():
-                commits.extend(committer.submit(commit, album_id, batch) for album_id, batch in batches.items())
+                    commits.append(committer.submit(commit, batch))
+                    batch = []
+            if not stopped() and batch:
+                commits.append(committer.submit(commit, batch))
             for future in commits:
                 future.result()
 
         if task:
             task.progress(len(todo), len(todo), "")
-        return report
 
     @staticmethod
     def _upload_bytes(path: Path, token: str) -> str:
@@ -314,18 +407,6 @@ class PhotosSync:
             raise GoogleError("Google Photos did not return an upload token")
         return body.decode("utf-8")
 
-    def _album(self, shoot: dict, token: str) -> str:
-        rows = self.state.execute("SELECT album_id FROM gphotos_albums WHERE shoot_id=?", (shoot["id"],))
-        if rows:
-            return rows[0]["album_id"]
-        created = request_json(
-            f"{LIBRARY_API}/albums", method="POST", token=token, payload={"album": {"title": shoot["name"]}}
-        )
-        self.state.execute(
-            "INSERT OR REPLACE INTO gphotos_albums VALUES (?,?,?)", (shoot["id"], created["id"], shoot["name"])
-        )
-        return created["id"]
-
     # -- Clean up -----------------------------------------------------------------------
 
     def cleanup_plan(self, task=None) -> dict:
@@ -337,20 +418,25 @@ class PhotosSync:
             for shoot in self.library.shoots.values():
                 for photo in shoot["photos"].values():
                     final = self.library.effective_final(photo)
-                    if not final:
+                    rejected = photo.get("rejected")
+                    if not final and not rejected:
                         continue
-                    final_record = self.library.file_record(photo, final)
+                    final_record = self.library.file_record(photo, final) if final and not rejected else None
+                    if final_record and final_record.get("missing"):
+                        continue
                     for record in photo["files"]:
-                        if record.get("missing") or record["name"] == final:
+                        if record.get("missing") or format_group(record["name"]) != "still":
                             continue
-                        if record["sha256"] == final_record["sha256"]:
+                        if final_record and record["sha256"] == final_record["sha256"]:
                             continue
                         reason = None
-                        if record["role"] == "edit":
+                        if rejected and record["role"] in {"original", "edit", "copy"}:
+                            reason = "rejected"
+                        elif record["role"] == "edit":
                             reason = "old_final" if record["sha256"] in uploads else "edit"
-                        elif record["role"] == "original" and photo.get("origin") == "phone":
-                            reason = "phone_original" if final_record["role"] == "edit" else None
-                        elif record["role"] == "copy" and format_group(record["name"]) == "still":
+                        elif record["role"] == "original" and final_record and final_record["role"] == "edit":
+                            reason = "phone_original" if photo.get("origin") == "phone" else "original"
+                        elif record["role"] == "copy":
                             reason = "copy"
                         if reason:
                             candidates.append(
@@ -366,6 +452,8 @@ class PhotosSync:
                                     "path": self.library.file_path(shoot, photo, record),
                                 }
                             )
+        protected = {r["sha256"] for _, _, r in self._eligible_finals()[0]}
+        candidates = [item for item in candidates if item["sha256"] not in protected]
         found = self._lookup([(item["path"], item["sha256"]) for item in candidates], task, "Looking up ")
         if task and task.cancelled.is_set():
             return {"cancelled": True}
@@ -388,6 +476,18 @@ class PhotosSync:
         chosen = [item for item in plan["items"] if item["media_key"] in set(media_keys)]
         if not chosen:
             raise KiraError(HTTPStatus.BAD_REQUEST, "Nothing selected; review the clean-up list again")
+        with self.library.lock:
+            for item in chosen:
+                _, photo = self.library.photo(item["shoot_id"], item["photo_id"])
+                record = self.library.file_record(photo, item["name"])
+                final = self.library.effective_final(photo)
+                if (
+                    record["sha256"] != item["sha256"]
+                    or record.get("missing")
+                    or bool(photo.get("rejected")) != (item["reason"] == "rejected")
+                    or (not photo.get("rejected") and (not final or final == record["name"]))
+                ):
+                    raise KiraError(HTTPStatus.CONFLICT, "Photo selection changed. Find copies again before archiving.")
         archived: list[str] = []
         for start in range(0, len(chosen), GooglePhotosWebService.MAX_MEDIA_ITEMS):
             if task and task.cancelled.is_set():

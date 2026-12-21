@@ -32,6 +32,14 @@ class FakePayloads:
         return FakePayload("albums", page_id=page_id, page_size=page_size)
 
     @staticmethod
+    def GetAlbumPage(media_key, page_id=None):
+        return FakePayload("members", media_key=media_key, page_id=page_id)
+
+    @staticmethod
+    def RemoveItemsFromAlbum(keys):
+        return FakePayload("remove", keys=keys)
+
+    @staticmethod
     def GetItemInfo(media_key):
         return FakePayload("info", media_key=media_key)
 
@@ -86,6 +94,7 @@ class FakeClient:
         self.global_data = {"oPEP7c": "photographer@example.com"}
         self.session = FakeSession()
         self.added_album = False
+        self.members = {"old": "album-old", "manual": "album-manual"}
         self.album_title = "Trips"
         self.album_exists = type(self).include_existing_album
         self.archived = False
@@ -125,6 +134,17 @@ class FakeClient:
                     else [],
                     next_page_id=None,
                 )
+            elif payload.kind == "members":
+                data = SimpleNamespace(
+                    media_key="album-1",
+                    title=self.album_title,
+                    auth_key=None,
+                    next_page_id=None,
+                    items=[SimpleNamespace(dedup_key=k, media_key=v) for k, v in self.members.items()],
+                )
+            elif payload.kind == "remove":
+                self.members = {k: v for k, v in self.members.items() if v not in payload.keys}
+                data = []
             elif payload.kind == "info":
                 archived = self.archived
                 if archived and type(self).archive_visibility_delay:
@@ -145,6 +165,8 @@ class FakeClient:
                 data = [["album-1"]]
             elif payload.kind in {"add_existing", "add_shared", "add_new"}:
                 self.added_album = True
+                for key in payload.media_keys:
+                    self.members[key] = f"album-{key}"
                 if payload.kind == "add_new":
                     self.album_title = payload.album_title
                 data = []
@@ -542,6 +564,32 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         album = self.service.ensure_album("Trips")
 
         self.assertEqual(album["media_key"], "album-1")
+
+    def test_final_album_verifies_before_pruning_only_managed_album_items(self) -> None:
+        self.service.import_session(self.cookies)
+        previous = {"album": "album-1", "keys": ["old"]}
+        result = self.service.sync_final_album("Trips", {"new": "new"}, previous, prune=True)
+        client = FakeClient.instances[-1]
+        self.assertEqual((result["added"], result["removed"]), (1, 1))
+        self.assertEqual(client.members, {"new": "album-new", "manual": "album-manual"})
+        self.assertEqual([call.keys for call in client.calls if call.kind == "remove"], [["album-old"]])
+        self.assertEqual(
+            [call.kind for call in client.calls], ["albums", "members", "add_existing", "members", "remove", "members"]
+        )
+        self.service.sync_final_album("Trips", {"old": "old"}, previous, prune=True)
+        self.assertEqual([c.kind for c in FakeClient.instances[-1].calls], ["albums", "members"])
+        self.service.VERIFY_ATTEMPTS = 1
+        with self.assertRaisesRegex(GooglePhotosWebError, "did not confirm"):
+            self.service.sync_final_album("Trips", {"unconfirmed": "new"}, previous, prune=True)
+        self.assertFalse(any(c.kind == "remove" for c in FakeClient.instances[-1].calls))
+
+    def test_final_album_refuses_shared_ambiguous_or_unrelated_album(self) -> None:
+        self.service.import_session(self.cookies)
+        for option in ("duplicate_existing_album", "existing_album_shared"):
+            with patch.object(FakeClient, option, True), self.assertRaises(GooglePhotosWebError):
+                self.service.sync_final_album("Trips", {"new": "new"}, {}, prune=True)
+        with self.assertRaisesRegex(GooglePhotosWebError, "other photos"):
+            self.service.sync_final_album("Trips", {"new": "new"}, {}, prune=True)
 
     def test_shared_existing_album_uses_shared_add_call(self) -> None:
         self.service.import_session(self.cookies)
