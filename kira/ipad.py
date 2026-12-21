@@ -170,11 +170,15 @@ class Outbox:
         self._prefetch_pool.shutdown(wait=False, cancel_futures=True)
 
     def replace_mode(self) -> str:
+        if self.library.ipad_auto_backup:
+            return "exact"  # The Photos hash must match the same Final on the PC.
         return "fast" if self.state.get("ipad_replace_mode") == "fast" else "exact"
 
     def set_replace_mode(self, mode: str) -> str:
         if mode not in {"exact", "fast"}:
             raise KiraError(HTTPStatus.BAD_REQUEST, "Mode must be 'exact' or 'fast'")
+        if mode == "fast" and self.library.ipad_auto_backup:
+            raise KiraError(HTTPStatus.CONFLICT, "iPad auto-backup uses exact files for Google Photos matching.")
         self.state.set("ipad_replace_mode", mode)
         return mode
 
@@ -298,11 +302,12 @@ class Outbox:
                         (state, utc_now(), name, candidate["id"]),
                     )
 
-    def replacement_candidates(self) -> dict[str, dict]:
+    def replacement_candidates(self, *, include_held: bool = False) -> dict[str, dict]:
         """Build a small catalog-only index. Verify file bytes separately, on demand."""
         since = (datetime.now(UTC) - timedelta(days=HINT_DAYS)).replace(microsecond=0).isoformat()
         candidates = {}
         with self.library.lock:
+            ipad_backup = self.library.ipad_auto_backup
             for row in self.state.execute(
                 """SELECT o.*, s.sha256 FROM outbox o JOIN ipad_photo_saves s ON o.id=s.item_id
                    WHERE o.state IN ('sent','cleared') AND o.sent_at>=? ORDER BY o.sent_at, o.id""",
@@ -323,8 +328,19 @@ class Outbox:
                     continue
                 if any(Path(f["name"]).suffix.lower() not in {".jpg", ".jpeg"} for f in (original, final)):
                     continue
+                # Lightroom's small export can arrive before the full export. Don't put
+                # both on the camera roll. Pinning the small edit explicitly accepts it.
+                held = (
+                    ipad_backup
+                    and not photo.get("final")
+                    and 0 < max(final.get("width") or 0, final.get("height") or 0) <= 2048
+                    and max(original.get("width") or 0, original.get("height") or 0) > 2048
+                )
+                if held and not include_held:
+                    continue
                 capture = photo.get("capture") or {}
                 candidates[original["sha256"]] = {
+                    "held": held,
                     "id": row["id"],
                     "stem": Path(original["name"]).stem,
                     "source": original["sha256"],
@@ -348,9 +364,11 @@ class Outbox:
             (row["item_id"], row["edit_sha"]): (row["status"], row["saved"])
             for row in self.state.execute("SELECT * FROM ipad_replacements")
         }
-        items = self.replacement_candidates().values()
+        items = self.replacement_candidates(include_held=True).values()
         for item in items:
             item["status"], item["saved"] = seen.get((item["id"], item["target"]), ("pending", 0))
+            if item["held"] and item["status"] == "pending":
+                item["status"] = "waiting_full_size"
         return sorted(items, key=lambda item: (item["added_at"], item["id"]), reverse=True)
 
     def replacement_window(self, limit: int = REPLACE_BATCH_LIMIT) -> dict:
@@ -578,6 +596,8 @@ class Outbox:
             batch = self._replace_batches.get(batch_id)
             if not batch or chunk_index < 0 or chunk_index >= len(batch["chunks"]):
                 raise KiraError(HTTPStatus.NOT_FOUND, "Replacement batch expired. Run Update Photos again.")
+            if batch["fast"] and self.library.ipad_auto_backup:
+                raise KiraError(HTTPStatus.CONFLICT, "Backup settings changed. Run Update Photos again.")
             future: Future | None = batch["prefetch"].pop(chunk_index, None)
             entries = batch["chunks"][chunk_index]
             fast = batch["fast"]

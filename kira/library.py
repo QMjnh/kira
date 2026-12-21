@@ -320,6 +320,17 @@ class Library:
                     if not record.get("missing"):
                         yield shoot, photo, record
 
+    @property
+    def ipad_auto_backup(self) -> bool:
+        # The upload guard must survive web sign-out and upload-only mode.
+        return bool(self.root and self.state.get(f"ipad_auto_backup:{self.root}") == "1")
+
+    def set_ipad_auto_backup(self, enabled: bool) -> None:
+        with self.lock:
+            if not self.root:
+                raise KiraError(HTTPStatus.CONFLICT, "Choose a library first.")
+            self.state.set(f"ipad_auto_backup:{self.root}", "1" if enabled else "0")
+
     @staticmethod
     def effective_final(photo: dict) -> str | None:
         """The pinned Final, otherwise the newest edit; unedited photos have none."""

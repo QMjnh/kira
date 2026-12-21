@@ -2407,10 +2407,12 @@
   let ipadRequest = 0;
   async function loadIpad() {
     const request = ++ipadRequest;
-    const {items, import_url, photos_count, replace_url, replace_mode, replacement_counts} = await api('/api/ipad/outbox');
+    const {items, import_url, photos_count, replace_url, replace_mode, replacement_counts, ipad_auto_backup} = await api('/api/ipad/outbox');
     if (request !== ipadRequest) return;
     const modeSelect = el('ipad-replace-mode');
+    el('ipad-backup-hint').classList.toggle('hidden', !ipad_auto_backup);
     if (modeSelect) {
+      modeSelect.disabled = !!ipad_auto_backup;
       modeSelect.value = replace_mode === 'fast' ? 'fast' : 'exact';
       modeSelect.onchange = () => guarded(modeSelect, async () => {
         await post('/api/ipad/replace/mode', {mode: modeSelect.value});
@@ -2423,10 +2425,11 @@
       verified: 'pairs verified for preview', present: 'edit already in Photos', missing: 'no eligible filename match',
       changed: 'original bytes did not match', ambiguous: 'ambiguous matches', saved: 'saved but unverified',
       checking: 'lookup started', failed: 'download started but unverified',
+      waiting_full_size: 'waiting for a larger export or a pinned Final',
     };
     const results = Object.entries(labels).filter(([key]) => counts[key]).map(([key, label]) => `${counts[key]} ${label}`);
     el('ipad-replacement-status').textContent = [`${pending} pending`, ...results].join(' · ');
-    el('ipad-retry-cleanup').classList.toggle('hidden', pending > 0 || !Object.keys(labels).some(key => counts[key]));
+    el('ipad-retry-cleanup').classList.toggle('hidden', pending > 0 || !Object.keys(labels).some(key => key !== 'waiting_full_size' && counts[key]));
     update.classList.toggle('hidden', !replace_url || pending === 0);
     if (replace_url && pending) {
       update.textContent = `Update Photos (${Math.min(200, pending)})`;
@@ -2565,6 +2568,7 @@
     const photos = status.photos;
     el('photos-facts').innerHTML = `
       <dt>New uploads</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` · ${photos.skipped_finals} unsupported` : ''}</dd>
+      ${photos.ipad_auto_backup ? `<dt>iPad edits awaiting confirmation</dt><dd>${photos.waiting_for_ipad}</dd>` : ''}
       <dt>Album sync</dt><dd>${photos.web_signed_in ? 'Ready' : 'Sign in to Photos web'}</dd>
       <dt>Web session</dt><dd>${photos.web_signed_in ? `signed in${photos.web.account ? ` as ${escapeHtml(photos.web.account)}` : ''}` : 'not signed in'}</dd>
       <dt>Last check</dt><dd>${escapeHtml(when(photos.last_check))}</dd>
@@ -2572,6 +2576,11 @@
     el('photos-upload').disabled = !photos.upload_connected || (!photos.web_signed_in && !photos.pending_finals);
     el('photos-upload').textContent = photos.web_signed_in ? 'Sync Finals' : 'Upload only';
     el('photos-check').disabled = !photos.web_signed_in;
+    el('photos-ipad-backup').checked = !!photos.ipad_auto_backup;
+    el('photos-ipad-backup').disabled = typeof photos.ipad_auto_backup !== 'boolean';
+    el('photos-ipad-archive').checked = !!photos.ipad_archive;
+    el('photos-ipad-archive').disabled = typeof photos.ipad_archive !== 'boolean' ||
+      (!photos.ipad_archive && (!photos.web_signed_in || !photos.web.account));
     el('cleanup-plan').disabled = !photos.web_signed_in;
     el('web-signin').textContent = photos.web_signed_in ? 'Sign out of Photos web' : 'Sign in to Photos web';
     const warn = (drive.pending || 0) + (status.missing || 0);
@@ -2671,9 +2680,27 @@
     <p class="notice ${r.failed.length || r.album_warning ? 'warn' : 'ok'}">${plural(r.uploaded, 'new upload')} · ${plural(r.albums, 'album')} synced</p>
     ${r.added || r.removed ? `<p>Album entries added: ${r.added} · removed: ${r.removed}. Nothing archived or deleted.</p>` : ''}
     ${r.album_warning ? `<p class="notice warn">${escapeHtml(r.album_warning)}</p>` : ''}
+    ${r.waiting_for_ipad?.length ? `<details class="notice warn"><summary>${plural(r.waiting_for_ipad.length, 'iPad edit')} awaiting an exact match in Google Photos</summary>
+      <p>Save the final export to Apple Photos once. After Google Photos finishes backing up, sync again to update the albums.</p>
+      <ul>${r.waiting_for_ipad.map(item => `<li>${escapeHtml(item.shoot)} · ${escapeHtml(item.file)}</li>`).join('')}</ul></details>` : ''}
     ${r.skipped.length ? `<p class="muted">${r.skipped.length} skipped: ${escapeHtml(r.skipped.slice(0, 3).map((s) => `${s.file} (${s.reason})`).join(', '))}</p>` : ''}
     ${failures(r)}`);
   cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Google Photos matched ${r.present} of ${r.checked} files exactly.</p>${r.phone_not_in_photos ? `<p class="notice warn">${plural(r.phone_not_in_photos, 'phone original')} without an exact match. Drive only includes JPEG originals paired with a Final.</p>` : ''}`);
+
+  el('photos-ipad-backup').addEventListener('change', async (event) => {
+    const checkbox = event.currentTarget;
+    const enabled = checkbox.checked;
+    const result = await guarded(checkbox, () => post('/api/photos/ipad-auto-backup', {enabled}));
+    checkbox.checked = result ? result.enabled : !enabled;
+    if (result) await guarded(null, loadCloud);
+  });
+
+  el('photos-ipad-archive').addEventListener('change', async (event) => {
+    const checkbox = event.currentTarget;
+    const enabled = checkbox.checked;
+    const result = await guarded(checkbox, () => post('/api/photos/ipad-archive', {enabled}));
+    checkbox.checked = result ? result.enabled : !enabled;
+  });
 
   el('cleanup-plan').addEventListener('click', () => guarded(el('cleanup-plan'), async () => {
     const task = await post('/api/photos/cleanup/plan');

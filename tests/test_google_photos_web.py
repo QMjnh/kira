@@ -374,6 +374,62 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.assertIn(b"other-path", normalized)
         self.assertIn(b"new", normalized)
 
+    def test_ipad_archive_rechecks_account_favorite_visibility_and_selection(self) -> None:
+        pair = {
+            "old": {"media_key": "a", "dedup_key": "da"},
+            "new": {"media_key": "b", "dedup_key": "db"},
+            "description": "Trip / Shot",
+        }
+        info = {
+            k: SimpleNamespace(
+                media_key=k,
+                dedup_key="d" + k,
+                is_archived=False,
+                is_partial_upload=False,
+                is_favorite=False,
+                description_full="Trip / Shot",
+                timestamp=123,
+                trash_timestamp=None,
+                live_photo_duration=None,
+                video_duration=None,
+                is_original_quality=True,
+                res_width=w,
+                res_height=w,
+            )
+            for k, w in (("a", 500), ("b", 2000))
+        }
+        archived = []
+
+        def rpc(requests):
+            if not isinstance(requests, list):
+                archived.extend(requests.dedup_keys)
+                info["a"].is_archived = True
+                return
+            return [SimpleNamespace(response_id=r.payload_id, data=info[r.media_key]) for r in reversed(requests)]
+
+        client = SimpleNamespace(send_api_request=rpc, global_data={"oPEP7c": "account"})
+        with patch.object(self.service, "_client") as context:
+            context.return_value.__enter__.return_value = (client, FakePayloads)
+            archive = self.service.archive_ipad_previews
+            with self.assertRaises(GooglePhotosWebError):
+                archive([pair], "other", bool)
+            for key, field, value in (
+                ("a", "is_favorite", True),
+                ("b", "is_archived", True),
+                ("b", "trash_timestamp", 1),
+                ("b", "timestamp", 999),
+                ("b", "is_partial_upload", True),
+                ("a", "description_full", "personal"),
+                ("b", "dedup_key", "other"),
+                ("b", "res_width", 400),
+            ):
+                with patch.object(info[key], field, value):
+                    self.assertEqual(archive([pair], "account", bool), [])
+            self.assertEqual(archive([pair], "account", lambda _: False), [])
+            self.assertEqual(archived, [])
+            self.assertEqual(archive([pair], "account", bool), ["a"])
+            self.assertEqual(archived, ["da"])
+
     def test_disconnect_during_verification_cannot_restore_the_connection(self) -> None:
         verifying, release = threading.Event(), threading.Event()
         browser = SimpleNamespace(

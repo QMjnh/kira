@@ -334,6 +334,7 @@
               <p class="ipad-only">Install the updated shortcut and choose <b>Replace</b> (delete any older duplicate copy in Shortcuts). Tap <b>Update Photos</b> here once. After that you can also run it from Shortcuts.</p>
               <p>Review the originals before confirming removal. Edits can be smaller. Deletion syncs through iCloud Photos. Both files stay in Kira.</p>
               <p id="ipad-replacement-status" aria-live="polite"></p>
+              <p id="ipad-backup-hint" class="muted small-text hidden">Google Photos backs up the exact file from this iPad. For a larger original, Update Photos waits for an export over 2048 px. To use a smaller edit, pin it as the Final in Kira.</p>
               <div class="row wrap">
                 <label for="ipad-replace-mode">Edit transfer</label>
                 <select id="ipad-replace-mode" class="small">
@@ -386,12 +387,16 @@
             <h2>Google Photos albums</h2>
             <p class="muted small-text">Sync your pinned versions or latest edits to ★ All Finals and a private Finals · Shoot album for each shoot. Kira reuses exact matches and skips rejects, RAW files, videos and phone originals.</p>
             <dl class="facts" id="photos-facts"></dl>
+            <label class="row gp-organize"><input id="photos-ipad-backup" type="checkbox" disabled> Let the iPad handle Google Photos backup for iPad edits</label>
+            <p class="muted small-text">Save the finished edit to Apple Photos with Google Photos backup on. Kira will only add matching iPad edits to albums, even if you pinned them. Files sent only to Kira stay on the PC until you save them to Photos. Drive backup is separate.</p>
             <div class="row wrap">
               <button id="photos-upload" class="primary-button" type="button">Sync Finals</button>
               <button id="photos-check" class="quiet-button" type="button">Check for exact copies</button>
               <button id="web-signin" class="quiet-button" type="button">Sign in to Photos web</button>
             </div>
             <p class="muted small-text">Sync removes superseded and rejected entries from Finals albums only. Album updates, exact checks and cleanup require Photos web sign-in. Archiving is separate.</p>
+            <label class="row gp-organize"><input id="photos-ipad-archive" type="checkbox" disabled> Automatically archive smaller iPad edits</label>
+            <p class="muted small-text">Every 10 minutes while Kira is running, check for larger edits saved by Update Photos. Hide the smaller Kira upload only after Google Photos shows the matching larger edit. Originals and favorites stay visible.</p>
             <div id="photos-result" class="result"></div>
           </div>
         </div>

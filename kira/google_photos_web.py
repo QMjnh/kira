@@ -123,14 +123,15 @@ class GooglePhotosWebService:
         if self._signin_thread:
             self._signin_thread.join(timeout=10)
 
-    def start_keepalive(self) -> None:
+    def start_keepalive(self, on_connected=None) -> None:
         """Refresh the saved sign-in in the background so it outlasts Google's short cookie life."""
 
         def run() -> None:
             while True:
                 try:
                     self.refresh_session()
-                    self.verify_session()
+                    if self.verify_session() and on_connected and not self._keepalive_stop.is_set():
+                        on_connected()
                 except Exception:
                     pass
                 if self._keepalive_stop.wait(self.ROTATE_EVERY_SECONDS):
@@ -562,6 +563,60 @@ class GooglePhotosWebService:
             except Exception as exc:
                 raise GooglePhotosWebError(f"Google Photos Archive failed: {exc}") from exc
             keys = [item["media_key"] for item in items]
+            self._verify_archive(client, payloads, keys)
+            return keys
+
+    def archive_ipad_previews(self, pairs: list[dict], account: str, still_valid) -> list[str]:
+        """Recheck both items and archive only the old upload in the same signed-in session."""
+        if not pairs or not account:
+            return []
+        with self._client() as (client, payloads):
+            if client.global_data.get("oPEP7c") != account:
+                raise GooglePhotosWebError("Google Photos account changed. Check the iPad archive setting.")
+            requests = {
+                item["media_key"]: payloads.GetItemInfo(item["media_key"])
+                for pair in pairs
+                for item in (pair["old"], pair["new"])
+            }
+            responses = client.send_api_request(list(requests.values()))
+            by_id = {r.response_id: r.data for r in responses}
+
+            def visible(item):
+                key = item["media_key"]
+                info = by_id.get(requests[key].payload_id)
+                if (
+                    info
+                    and info.media_key == key
+                    and info.dedup_key == item["dedup_key"]
+                    and info.is_archived is False
+                    and not info.is_partial_upload
+                    and not info.trash_timestamp
+                    and info.video_duration is None
+                    and info.live_photo_duration is None
+                    and info.is_original_quality
+                ):
+                    return info
+                return None
+
+            selected = []
+            for pair in pairs:
+                old, new = visible(pair["old"]), visible(pair["new"])
+                if (
+                    old
+                    and new
+                    and old.dedup_key != new.dedup_key
+                    and old.is_favorite is False
+                    and old.description_full == pair["description"]
+                    and old.timestamp is not None
+                    and old.timestamp == new.timestamp
+                    and 0 < (old.res_width or 0) < (new.res_width or 0)
+                    and 0 < (old.res_height or 0) < (new.res_height or 0)
+                ):
+                    selected.append(pair)
+            if not selected or self._keepalive_stop.is_set() or not still_valid(selected):
+                return []
+            keys = [pair["old"]["media_key"] for pair in selected]
+            client.send_api_request(payloads.SetArchive([pair["old"]["dedup_key"] for pair in selected]))
             self._verify_archive(client, payloads, keys)
             return keys
 

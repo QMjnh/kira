@@ -676,6 +676,153 @@ class LibraryWorkflowTest(unittest.TestCase):
             self.assertEqual(fake.albums["★ All Finals"], [])
             self.assertEqual(fake.archived, ["m-0"])
 
+    def test_ipad_auto_backup_keeps_one_uploader_in_both_orders(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Shot.JPG", taken=taken, size=(3600, 2400))
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        lib = self.app.library
+        shoot = lib.shoots[shoot_id]
+        photo = next(iter(shoot["photos"].values()))
+        photos = self.app.photos
+        fake = FakeWeb()
+        photos.web = fake
+        setting = "/api/photos/ipad-auto-backup"
+        with self.assertRaises(urllib.error.HTTPError) as invalid:
+            self.request("POST", setting, {"enabled": "false"})
+        self.assertEqual(invalid.exception.code, 400)
+        self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [photo["id"]]})
+        item = self.app.outbox.items("waiting")[0]
+        with patch("kira.ipad.utc_now", return_value=(datetime.now(UTC) - timedelta(minutes=1)).isoformat()):
+            self.app.outbox.confirm_photos(item["id"], item["file_name"])
+        self.app.outbox.set_replace_mode("fast")
+        self.request("POST", setting, {"enabled": True})
+
+        def receive(width):
+            edit = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", size=(width, width * 2 // 3))
+            result = self.request("POST", "/api/ipad/receive?name=Shot.jpg", raw=edit.read_bytes())
+            return shoot["path"] / result["file"]
+
+        with patch.object(photos, "_upload_new", side_effect=AssertionError("iPad edit sent twice")):
+            small = receive(2048)
+            self.assertEqual(photos.pending_finals()[0], [])
+            self.assertEqual(photos.status()["waiting_for_ipad"], 1)
+            self.assertEqual(photos.upload_finals()["waiting_for_ipad"], [{"shoot": "Trip", "file": small.name}])
+            self.assertFalse(fake.albums)
+            self.assertEqual(self.app.outbox.replacement_window()["count"], 0)
+            self.assertEqual(self.app.outbox.cleanup_pairs(), {})
+            self.assertEqual(self.app.outbox.replacement_plan()[0]["status"], "waiting_full_size")
+            lib.set_final(shoot_id, photo["id"], small.name)
+            self.assertEqual(self.app.outbox.replacement_window()["count"], 1)
+            with patch.object(fake, "status", return_value={"connected": False}):
+                self.assertEqual(photos.upload_finals()["uploaded"], 0)
+            lib.set_final(shoot_id, photo["id"], None)
+
+            # A pre-existing small backup must stay in albums until the replacement arrives.
+            fake.hold(small)
+            self.assertEqual(photos.upload_finals()["added"], 2)
+            large = receive(3600)
+            self.assertEqual(self.app.outbox.replace_mode(), "exact")
+            self.assertEqual(self.app.outbox.replacement_window()["count"], 1)
+            self.assertEqual(photos.upload_finals()["removed"], 0)
+            self.assertEqual(fake.albums["★ All Finals"], ["d-0"])
+            self.assertIn("Finals/" + large.name, [m.name for m in archives.plan(lib)[0].members])
+            fake.hold(large)
+            self.assertEqual(photos.check_ipad_backups(Task("check", "check"))["confirmed"], 1)
+            self.assertEqual(photos.status()["waiting_for_ipad"], 0)
+            result = photos.upload_finals()
+            self.assertEqual((result["uploaded"], result["added"], result["removed"]), (0, 2, 2))
+            self.assertEqual(fake.albums["★ All Finals"], ["d-1"])
+            self.assertEqual(photos.upload_finals()["added"], 0)
+            self.assertEqual(fake.archived, [])
+
+        self.request("POST", setting, {"enabled": False})
+        self.assertEqual(self.app.outbox.replace_mode(), "fast")
+
+    def test_ipad_auto_backup_does_not_block_desktop_uploads(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        make_photo(self.card / "One.JPG", taken="2026:07:01 10:00:00")
+        make_photo(self.card / "Two.JPG", taken="2026:07:01 10:10:00", seed=1)
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        lib = self.app.library
+        for photo in lib.shoots[shoot_id]["photos"].values():
+            lib.set_final(shoot_id, photo["id"], photo["files"][0]["name"])
+        edit = make_photo(self.temp / "edit.jpg", taken="2026:07:01 10:00:00", software="Lightroom", tint=30)
+        result = self.request("POST", "/api/ipad/receive?name=One.jpg", raw=edit.read_bytes())
+        photo = next(p for p in lib.shoots[shoot_id]["photos"].values() if p["stem"] == "One")
+        lib.set_final(shoot_id, photo["id"], result["file"])
+        photos = self.app.photos
+        self.assertEqual(len(photos.pending_finals()[0]), 2)
+        lib.set_ipad_auto_backup(True)
+        with patch.object(photos, "_upload_new") as upload:
+            report = photos.upload_finals()
+            self.assertEqual([r["name"] for _, _, r in upload.call_args.args[0]], ["Two.JPG"])
+            self.assertEqual(len(report["waiting_for_ipad"]), 1)
+        lib.set_ipad_auto_backup(False)
+        self.assertEqual(len(photos.pending_finals()[0]), 2)
+
+    def test_ipad_archive_waits_for_larger_visible_final_and_skips_changed_edits(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        make_photo(self.card / "Shot.JPG", taken="2026:07:01 10:00:00")
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        library = self.app.library
+        shoot = library.shoots[shoot_id]
+        photo = next(iter(shoot["photos"].values()))
+        photos = self.app.photos
+        fake = FakeWeb()
+        photos.web = fake
+        fake.status = lambda: {"account": "owner", "connected": True}
+        task = Task("test", "iPad archive")
+        state = library.state
+        state.execute("INSERT INTO outbox VALUES ('item',?,?,'Shot.JPG','sent','now','now')", (shoot_id, photo["id"]))
+
+        def edit(number, width, color):
+            path = shoot["path"] / f"Shot_edit{number}.jpg"
+            Image.new("RGB", (width, width), color).save(path)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            photo["files"].append(
+                dict(name=path.name, role="edit", edit=number, source="ipad", width=width, height=width, sha256=digest)
+            )
+            return path, digest
+
+        small, old_sha = edit(1, 500, "red")
+        large, new_sha = edit(2, 1500, "red")
+        fake.hold(small)
+        state.execute("INSERT INTO gphotos_uploads VALUES (?,'id',NULL,'now')", (old_sha,))
+        state.execute("INSERT INTO ipad_replacements VALUES ('item',?,'verified',1)", (new_sha,))
+        self.assertFalse(photos.ipad_archive_enabled("owner"))
+        with patch.object(self.app, "check_ipad_backups") as check:
+            self.request("POST", "/api/photos/ipad-archive", {"enabled": True})
+            check.assert_called_once()
+        self.assertFalse(photos.ipad_archive_enabled("other"))
+        self.assertEqual(photos.archive_ipad_previews(task)["archived"], 0)
+        fake.hold(large)
+        photo["final"] = small.name
+        self.assertEqual(photos.archive_ipad_previews(task)["archived"], 0)
+        photo["final"] = None
+        different, changed_sha = edit(3, 1500, "blue")
+        fake.hold(different)
+        state.execute("INSERT INTO ipad_replacements VALUES ('item',?,'verified',1)", (changed_sha,))
+        self.assertEqual(photos.archive_ipad_previews(task)["archived"], 0)
+        photo["final"] = large.name
+
+        def archive(batch, account, still_valid):
+            self.assertEqual(account, "owner")
+            self.assertTrue(still_valid(batch))
+            photo["final"] = small.name
+            self.assertFalse(still_valid(batch))
+            photo["final"] = large.name
+            return fake.archive([p["old"] for p in batch])
+
+        fake.archive_ipad_previews = archive
+        self.assertEqual(photos.archive_ipad_previews(task)["archived"], 1)
+        self.assertEqual(photos.archive_ipad_previews(task)["archived"], 0)
+        self.assertEqual(fake.archived, ["m-0"])
+        self.assertTrue(photos._present(old_sha)["archived"])
+        self.assertFalse(photos._present(new_sha)["archived"])
+        self.request("POST", "/api/photos/ipad-archive", {"enabled": False})
+        self.assertFalse(photos.ipad_archive_enabled("owner"))
+
     def test_phone_check_is_independent_of_drive_selection(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         make_photo(self.card / "IMG_0001.JPG", taken="2026:07:02 09:00:00", make="Apple", model="iPhone 15 Pro", seed=3)

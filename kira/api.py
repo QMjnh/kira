@@ -119,6 +119,8 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "gphotos", "thumbnail"), ("GET", "HEAD"), "_h_gphotos_thumbnail", True),
     (("api", "gphotos", "video"), ("GET", "HEAD"), "_h_gphotos_video", True),
     (("api", "photos", "check"), ("POST",), "_h_photos_check", True),
+    (("api", "photos", "ipad-archive"), ("POST",), "_h_ipad_archive", True),
+    (("api", "photos", "ipad-auto-backup"), ("POST",), "_h_ipad_auto_backup", True),
     (("api", "photos", "upload-finals"), ("POST",), "_h_photos_upload", True),
     (("api", "photos", "cleanup", "plan"), ("POST",), "_h_cleanup_plan", True),
     (("api", "photos", "cleanup"), ("GET",), "_h_cleanup_get", True),
@@ -674,6 +676,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "cleanup_url": self._shortcut_url(base, "/api/ipad/cleanup"),
                 "replace_url": self._shortcut_url(base, "/api/ipad/replace"),
                 "replace_mode": self.app.outbox.replace_mode(),
+                "ipad_auto_backup": self.app.library.ipad_auto_backup,
                 "replacement_counts": counts,
                 "import_url": self._shortcut_url(base, "/api/ipad/import"),
                 "return_url": self._return_url(base),
@@ -1096,6 +1099,25 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def _h_photos_check(self, params: dict, query: dict) -> None:
         self._start("photos-check", "Check what Google Photos holds", self.app.photos.check)
+
+    def _h_ipad_archive(self, params: dict, query: dict) -> None:
+        enabled = self._read_json().get("enabled")
+        if not isinstance(enabled, bool):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose whether to archive smaller iPad edits.")
+        self.app.photos.set_ipad_archive(enabled)
+        if enabled:
+            self.app.check_ipad_backups()
+        self._send_json({"enabled": enabled})
+
+    def _h_ipad_auto_backup(self, params: dict, query: dict) -> None:
+        enabled = self._read_json().get("enabled")
+        if not isinstance(enabled, bool):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose who backs up iPad edits.")
+        with self.app.tasks.lock:
+            if any(t.kind == "photos-upload" and t.state == "running" for t in self.app.tasks.tasks.values()):
+                raise KiraError(HTTPStatus.CONFLICT, "Wait for the current Google Photos upload to finish.")
+            self.app.library.set_ipad_auto_backup(enabled)
+        self._send_json({"enabled": enabled})
 
     def _h_photos_upload(self, params: dict, query: dict) -> None:
         self._start("photos-upload", "Sync Finals with Google Photos", self.app.photos.upload_finals)

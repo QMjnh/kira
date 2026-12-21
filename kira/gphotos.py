@@ -7,6 +7,8 @@
 * **Clean up** hides (Archives) copies that duplicate a Final: non-Final edits
   and phone originals that were edited. It only runs on an explicit click,
   never deletes anything, and uses the unofficial web client.
+* Optional iPad cleanup archives a smaller Kira upload only after the larger
+  matching edit from Update Photos is visible in the same Google account.
 * **Google Photos import** combines picker and grid selections in GooglePhotosIndex.
   Only an explicit request adds filed items to an album and archives them.
 """
@@ -22,9 +24,12 @@ from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import datetime
 from http import HTTPStatus
+from io import BytesIO
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, urlencode
+
+from PIL import Image, ImageChops, ImageOps, ImageStat
 
 from . import http_pool
 from .errors import KiraError
@@ -183,14 +188,27 @@ class PhotosSync:
                     todo.append((shoot, photo, record))
         return todo, skipped
 
-    def _upload_plan(self, entries: list) -> list:
+    def _upload_plan(self, entries: list, matches: dict | None = None) -> tuple[list, list]:
+        """Keep iPad-owned edits eligible for album matching, never for a second upload."""
+        ipad_backup = self.library.ipad_auto_backup
         present = {r["sha256"] for r in self.state.execute("SELECT sha256 FROM gphotos WHERE state='present'")}
         known = {r["sha256"] for r in self.state.execute("SELECT sha256 FROM gphotos_uploads")} | present
-        return [entry for entry in entries if entry[2]["sha256"] not in known]
+        confirmed = matches if matches is not None else present
+        todo, waiting = [], []
+        for entry in entries:
+            record = entry[2]
+            digest = record["sha256"]
+            if ipad_backup and record.get("source") == "ipad" and record["role"] == "edit":
+                if digest not in confirmed:
+                    waiting.append(entry)
+            elif digest not in known:
+                todo.append(entry)
+        return todo, waiting
 
     def pending_finals(self, shoot_id: str | None = None) -> tuple[list, list[dict]]:
         entries, skipped = self._eligible_finals(shoot_id)
-        return self._upload_plan(entries), skipped
+        todo, _ = self._upload_plan(entries)
+        return todo, skipped
 
     def _match_finals(self, entries, task) -> dict[str, dict]:
         paths = [(self.library.file_path(s, p, r), r["sha256"]) for s, p, r in entries]
@@ -216,7 +234,8 @@ class PhotosSync:
         with self.library.lock:
             if self.library.root != root:
                 raise KiraError(HTTPStatus.CONFLICT, "Library changed. Sync Finals again.")
-            todo = self._upload_plan(entries)
+            todo, waiting = self._upload_plan(entries, matches if connected else None)
+        report["waiting_for_ipad"] = [{"shoot": s["name"], "file": r["name"]} for s, _, r in waiting]
         if todo:
             self._upload_new(todo, report, task)
         if not connected:
@@ -224,7 +243,8 @@ class PhotosSync:
             return report
 
         # Allow time for new uploads to appear in the web index. Don't prune until replacements are confirmed.
-        unresolved = [e for e in entries if e[2]["sha256"] not in matches]
+        deferred = {r["sha256"] for _, _, r in waiting}
+        unresolved = [e for e in entries if e[2]["sha256"] not in matches and e[2]["sha256"] not in deferred]
         for delay in (0, 1, 3) if report["uploaded"] else ():
             if not unresolved or (task and task.cancelled.is_set()):
                 break
@@ -267,17 +287,34 @@ class PhotosSync:
                     incomplete.update(("all", shoot["id"]))
             if not shoots:
                 return
-        for shoot, _, record in entries:
+        # A delayed iPad backup must not remove the last version from its albums.
+        # Keep only that photo's previous managed memberships, so other Finals can still change.
+        keep = set()
+        for shoot, photo, record in entries:
             hit = matches.get(record["sha256"])
             if hit:
                 for key in ("all", shoot["id"]):
                     targets[key][1][hit["dedup_key"]] = hit["media_key"]
+            elif prune:
+                keep.update(r["sha256"] for r in photo["files"])
+        retained = (
+            {
+                row["dedup_key"]
+                for row in self.state.execute("SELECT sha256, dedup_key FROM gphotos WHERE dedup_key IS NOT NULL")
+                if row["sha256"] in keep
+            }
+            if keep
+            else set()
+        )
         for i, (key, (title, desired)) in enumerate(targets.items()):
             if task and task.cancelled.is_set():
                 break
             state_key = f"final_album:{self.library.root}:{key}"
             previous = json.loads(self.state.get(state_key) or "{}")
             remove = prune and key not in incomplete and not (shoot_id and key == "all")
+            held = retained.intersection(previous.get("keys", [])) if remove else set()
+            if held:
+                previous["keys"] = sorted(set(previous["keys"]) - held)
             if not desired and (not previous.get("keys") or not remove):
                 continue
             if task:
@@ -287,7 +324,9 @@ class PhotosSync:
             except GoogleError as exc:
                 report["failed"].append({"file": title, "error": str(exc)})
                 continue
-            self.state.set(state_key, json.dumps({"album": result["album"], "keys": result["keys"]}))
+            self.state.set(
+                state_key, json.dumps({"album": result["album"], "keys": sorted(held.union(result["keys"]))})
+            )
             report["albums"] += 1
             report["added"] += result["added"]
             report["removed"] += result["removed"]
@@ -408,6 +447,126 @@ class PhotosSync:
         return body.decode("utf-8")
 
     # -- Clean up -----------------------------------------------------------------------
+
+    def ipad_archive_enabled(self, account: str | None) -> bool:
+        return bool(account and self.library.root and self.state.get(f"ipad_archive:{self.library.root}") == account)
+
+    def set_ipad_archive(self, enabled: bool) -> None:
+        account = self.web.status().get("account")
+        if not self.library.root or (enabled and not account):
+            raise KiraError(HTTPStatus.CONFLICT, "Choose a library and sign in to Photos web first.")
+        self.state.set(f"ipad_archive:{self.library.root}", account if enabled else "")
+
+    def _ipad_previews(self) -> dict:
+        """Only Kira-uploaded small iPad exports superseded by a verified Update Photos save."""
+        saved = self.state.execute(
+            """SELECT o.shoot_id, o.photo_id, r.edit_sha FROM ipad_replacements r
+               JOIN outbox o ON o.id=r.item_id WHERE r.saved=1 AND r.status='verified'"""
+        )
+        uploaded = {
+            r["sha256"]
+            for r in self.state.execute(
+                """SELECT u.sha256 FROM gphotos_uploads u LEFT JOIN gphotos g USING(sha256)
+               WHERE coalesce(g.archived,0)=0"""
+            )
+        }
+        pairs = {}
+        with self.library.lock:
+            protected = {r["sha256"] for _, _, r in self._eligible_finals()[0]}
+            for row in saved:
+                shoot = self.library.shoots.get(row["shoot_id"])
+                photo = shoot and shoot["photos"].get(row["photo_id"])
+                if not photo or photo.get("rejected") or any(r["role"] == "live" for r in photo["files"]):
+                    continue
+                edits = [
+                    r
+                    for r in photo["files"]
+                    if r["role"] == "edit"
+                    and r.get("source") == "ipad"
+                    and not r.get("missing")
+                    and Path(r["name"]).suffix.lower() in {".jpg", ".jpeg"}
+                ]
+                final = self.library.effective_final(photo)
+                new = next((r for r in edits if r["name"] == final and r["sha256"] == row["edit_sha"]), None)
+                if not new:
+                    continue
+                for old in edits:
+                    digest = old["sha256"]
+                    if (
+                        digest in uploaded
+                        and digest not in protected
+                        and old.get("edit", 0) < new.get("edit", 0)
+                        and 0 < (old.get("width") or 0) < (new.get("width") or 0)
+                        and 0 < (old.get("height") or 0) < (new.get("height") or 0)
+                        and max(old["width"], old["height"]) <= 2048
+                    ):
+                        pairs[digest] = (shoot, photo, old, new)
+        return pairs
+
+    def check_ipad_backups(self, task) -> dict:
+        """Refresh pending iPad matches without uploading or changing album membership."""
+        confirmed = 0
+        if self.library.ipad_auto_backup and self.library.online:
+            _, waiting = self._upload_plan(self._eligible_finals()[0])
+            if waiting:
+                confirmed = len(self._match_finals(waiting, task))
+        if task.cancelled.is_set():
+            return {"cancelled": True}
+        return {"confirmed": confirmed, **self.archive_ipad_previews(task)}
+
+    def archive_ipad_previews(self, task) -> dict:
+        account = self.web.status().get("account")
+        root = self.library.root
+        if not self.library.online or not self.ipad_archive_enabled(account):
+            return {"archived": 0}
+        candidates = self._ipad_previews()
+        paths = {
+            r["sha256"]: self.library.file_path(s, p, r) for s, p, old, new in candidates.values() for r in (old, new)
+        }
+        matches = self._lookup([(path, digest) for digest, path in paths.items()], task, "Checking iPad edit ")
+        pairs = []
+        for digest, (shoot, photo, _, new) in candidates.items():
+            if task.cancelled.is_set():
+                return {"archived": 0}
+            target = new["sha256"]
+            if digest not in matches or target not in matches:
+                continue
+            if _same_ipad_export(paths[digest], digest, paths[target], target):
+                pairs.append(
+                    {
+                        "digest": digest,
+                        "target": target,
+                        "old": matches[digest],
+                        "new": matches[target],
+                        "description": f"{shoot['name']} / {photo['stem']}"[:1000],
+                    }
+                )
+
+        def still_valid(selected):
+            if task.cancelled.is_set() or self.library.root != root or not self.ipad_archive_enabled(account):
+                return False
+            current = self._ipad_previews()
+            return all(p["digest"] in current and current[p["digest"]][3]["sha256"] == p["target"] for p in selected)
+
+        count = 0
+        size = GooglePhotosWebService.INFO_BATCH_SIZE // 2
+        for start in range(0, len(pairs), size):
+            batch = pairs[start : start + size]
+            done = set(self.web.archive_ipad_previews(batch, account, still_valid))
+            now = utc_now()
+            with self.state.lock, self.state.connection as db:
+                for pair in batch:
+                    if pair["old"]["media_key"] not in done:
+                        continue
+                    for key, digest in (("old", pair["digest"]), ("new", pair["target"])):
+                        item = pair[key]
+                        db.execute(
+                            "INSERT OR REPLACE INTO gphotos VALUES (?,'present',?,?,?,'lookup',?)",
+                            (digest, item["media_key"], item["dedup_key"], int(key == "old"), now),
+                        )
+                    db.execute("UPDATE gp_items SET archived=1 WHERE media_key=?", (pair["old"]["media_key"],))
+            count += len(done)
+        return {"archived": count}
 
     def cleanup_plan(self, task=None) -> dict:
         """List what clean-up would hide. Nothing changes until :meth:`cleanup_apply`."""
@@ -629,19 +788,45 @@ class PhotosSync:
     def status(self) -> dict:
         auth = self.auth.status()
         web = self.web.status()
-        pending, skipped = self.pending_finals() if self.library.root else ([], [])
+        entries, skipped = self._eligible_finals() if self.library.root else ([], [])
+        pending, waiting = self._upload_plan(entries)
         plan = json.loads(self.state.get("gphotos_cleanup_plan") or '{"items": []}')
         return {
             "upload_connected": auth["photos_upload"],
             "picker_connected": auth["photos_picker"],
             "web_signed_in": bool(web.get("connected") or web.get("signed_in")),
             "web": web,
+            "ipad_archive": self.ipad_archive_enabled(web.get("account")),
+            "ipad_auto_backup": self.library.ipad_auto_backup,
+            "waiting_for_ipad": len(waiting),
             "pending_finals": len(pending),
             "skipped_finals": len(skipped),
             "cleanup_waiting": len(plan.get("items", [])),
             "last_check": self.state.get("gphotos_last_check"),
             "phone_not_in_photos": len(self.phone_not_backed_up()) if self.library.root else 0,
         }
+
+
+def _same_ipad_export(old: Path, old_sha: str, new: Path, new_sha: str) -> bool:
+    """Check actual file bytes and color as well as composition before hiding a smaller export."""
+
+    def preview(path, digest):
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError("File changed")
+        with Image.open(BytesIO(raw)) as image:
+            ratio = image.width / image.height
+            image.draft("RGB", (256, 256))
+            return ratio, ImageOps.exif_transpose(image).convert("RGB").resize((128, 128), Image.Resampling.LANCZOS)
+
+    try:
+        a, left = preview(old, old_sha)
+        b, right = preview(new, new_sha)
+    except (OSError, ValueError):
+        return False
+    # Allow rounding on resize and small JPEG differences, but skip crops and color changes.
+    diff = ImageStat.Stat(ImageChops.difference(left, right))
+    return abs(a / b - 1) < 0.002 and max(diff.mean) <= 4 and max(diff.rms) <= 6
 
 
 def _picked_name(item: dict) -> str:
