@@ -332,10 +332,7 @@ def cleanup_photos() -> list[dict]:
             "Operator": 1003,
             "Property": "Date Taken",
             "Removable": True,
-            "Values": {
-                "Date": attachment(start_date),
-                "AnotherDate": attachment(end_date),
-            },
+            "Values": {"Date": attachment(start_date), "AnotherDate": attachment(end_date)},
         },
         {"Operator": 4, "Property": "Is Favorite", "Removable": True, "Values": {"Unit": 4, "Bool": False}},
         {"Operator": 4, "Property": "Is Hidden", "Removable": True, "Values": {"Unit": 4, "Bool": False}},
@@ -385,11 +382,7 @@ def cleanup_photos() -> list[dict]:
             WFInput=attachment(chunks),
         ),
         action("downloadurl", WFURL=text(REPEAT_ITEM), WFHTTPMethod="GET", UUID=identifier("chunk-zip")),
-        action(
-            "unzip",
-            WFArchive=attachment(output("chunk-zip", "Contents of URL")),
-            UUID=identifier("chunk-files"),
-        ),
+        action("unzip", WFArchive=attachment(output("chunk-zip", "Contents of URL")), UUID=identifier("chunk-files")),
         *count("expected-count", chunk_files),
         *equal("empty-chunk", "expected-count", "0", stop("Stopped: downloaded batch was empty. Nothing was deleted.")),
         action("savetocameraroll", WFInput=attachment(chunk_files), UUID=identifier("chunk-saved")),
@@ -401,13 +394,13 @@ def cleanup_photos() -> list[dict]:
             stop("Stopped: could not save all edited photos to Photos. Nothing was deleted."),
             compare=text(ref("expected-count")),
         ),
-        action("repeat.each", GroupingIdentifier=identifier("chunks-group"), WFControlFlowMode=2, UUID=identifier("chunks-done")),
         action(
-            "downloadurl",
-            WFURL=text(ref("done-url"), "&stage=saved"),
-            WFHTTPMethod="POST",
-            WFHTTPBodyType="JSON",
+            "repeat.each",
+            GroupingIdentifier=identifier("chunks-group"),
+            WFControlFlowMode=2,
+            UUID=identifier("chunks-done"),
         ),
+        action("downloadurl", WFURL=text(ref("done-url"), "&stage=saved"), WFHTTPMethod="POST", WFHTTPBodyType="JSON"),
     ]
 
     return [
@@ -428,10 +421,7 @@ def cleanup_photos() -> list[dict]:
             UUID=identifier("start-date"),
         ),
         action(
-            "date",
-            WFDateActionMode="Specified Date",
-            WFDateActionDate=text(ref("end")),
-            UUID=identifier("end-date"),
+            "date", WFDateActionMode="Specified Date", WFDateActionDate=text(ref("end")), UUID=identifier("end-date")
         ),
         action("nothing"),
         action(
@@ -448,12 +438,7 @@ def cleanup_photos() -> list[dict]:
             },
             UUID=identifier("window"),
         ),
-        *branch(
-            "no-window",
-            window,
-            101,
-            stop("No eligible photos found in that date range. Nothing deleted."),
-        ),
+        *branch("no-window", window, 101, stop("No eligible photos found in that date range. Nothing deleted.")),
         *extract_column("Name", "names"),
         *extract_column("Width", "widths"),
         *extract_column("Height", "heights"),
@@ -522,10 +507,7 @@ def cleanup_photos() -> list[dict]:
         ),
         action("deletephotos", photos=attachment(originals)),
         action(
-            "downloadurl",
-            WFURL=text(ref("done-url"), "&stage=verified"),
-            WFHTTPMethod="POST",
-            WFHTTPBodyType="JSON",
+            "downloadurl", WFURL=text(ref("done-url"), "&stage=verified"), WFHTTPMethod="POST", WFHTTPBodyType="JSON"
         ),
         action("showresult", Text=text(ref("orig-count"), " originals moved to Recently Deleted.")),
     ]

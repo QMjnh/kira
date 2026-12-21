@@ -401,7 +401,10 @@ class Outbox:
         self.state.executemany(
             """INSERT INTO ipad_replacements VALUES (?,?,?,?)
                ON CONFLICT(item_id, edit_sha) DO UPDATE SET status=excluded.status, saved=max(saved,excluded.saved)""",
-            [(item_id, target, status, int(status in {"saved", "verified", "present"})) for item_id, target, status in rows],
+            [
+                (item_id, target, status, int(status in {"saved", "verified", "present"}))
+                for item_id, target, status in rows
+            ],
         )
 
     def match_replacements(self, payload: dict, limit: int = REPLACE_BATCH_LIMIT) -> dict:
@@ -586,9 +589,7 @@ class Outbox:
             if idx not in prefetch:
                 entries = batch["chunks"][idx]
                 fast = batch["fast"]
-                prefetch[idx] = self._prefetch_pool.submit(
-                    self._build_replacement_chunk_bytes, entries, idx, fast=fast
-                )
+                prefetch[idx] = self._prefetch_pool.submit(self._build_replacement_chunk_bytes, entries, idx, fast=fast)
 
     def get_replacement_chunk(self, batch_id: str, chunk_index: int) -> tuple[bytes, str]:
         """Return one verified in-RAM ZIP chunk and prefetch upcoming chunks concurrently."""

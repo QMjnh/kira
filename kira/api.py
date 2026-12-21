@@ -82,7 +82,12 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "tasks", "{task_id}", "cancel"), ("POST",), "_h_task_cancel", True),
     (("api", "ipad", "send"), ("POST",), "_h_ipad_send", False),
     (("api", "ipad", "import"), ("GET",), "_h_ipad_import", False),
-    (("api", "ipad", "import", "photos", "chunk", "{batch_id}", "{chunk}"), ("GET", "HEAD", "POST"), "_h_ipad_photos_chunk", False),
+    (
+        ("api", "ipad", "import", "photos", "chunk", "{batch_id}", "{chunk}"),
+        ("GET", "HEAD", "POST"),
+        "_h_ipad_photos_chunk",
+        False,
+    ),
     (("api", "ipad", "import", "{item_id}", "{name}"), ("GET", "HEAD", "POST"), "_h_ipad_import_item", False),
     (("api", "ipad", "import", "photos", "{item_id}", "{name}"), ("GET", "HEAD", "POST"), "_h_ipad_photos_item", False),
     (("api", "ipad", "outbox"), ("GET",), "_h_ipad_outbox", False),
