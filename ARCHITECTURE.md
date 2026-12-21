@@ -56,7 +56,7 @@ Every route (card import, browser drop, iPad upload, Google Photos grid and pick
 
 Originals, edits and copies are set read-only. A rescan keeps an overwritten tracked file as a new edit. Sidecars and project files keep their exact names; their previous state goes to the library trash. Manifests are the source of truth; a cache under the data dir lets you browse while the library drive is unplugged.
 
-After matching an iPad or browser upload to a photo, Kira checks for an identical existing edit before allocating a version. Single-frame JPEG, 8-bit PNG and WebP edits use full-resolution, orientation-corrected pixel hashes including the color profile. Unsupported files retain byte matching. SQLite caches these comparisons by file SHA-256. Shoot views group existing matches per photo, preferring the Final and then the latest edit. Manifests, backup and file operations still track each physical file.
+After matching an iPad or browser upload to a photo, Kira checks for an identical existing edit before allocating a version. Single-frame JPEG, 8-bit PNG and WebP edits use full-resolution, orientation-corrected pixel hashes including the color profile. Unsupported files retain byte matching. SQLite caches these comparisons by file SHA-256. Shoot and received views group existing matches per photo, preferring the Final and then the latest edit. Manifests, backup and file operations still track each physical file.
 
 ## Sync rules
 

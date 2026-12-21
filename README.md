@@ -37,14 +37,20 @@ G:\Kira Library\2026\2026-07 NYC\
 
 Versions are never overwritten or renamed. One version per photo is the **Final**: the newest edit unless you pin another.
 
-You can select all your Lightroom edits and send them again. Kira skips repeat uploads of the same edit, even if the filename or export metadata changed. It compares the full image and color profile within each photo. A crop, a color change or a different resolution still gets its own version. Existing identical edits appear once in the shoot. Kira keeps those files on disk and shows the Final when it belongs to the group.
+You can select all your Lightroom edits and send them again. Kira skips repeat uploads of the same edit, even if the filename or export metadata changed. It compares the full image and color profile within each photo. A crop, a color change or a different resolution still gets its own version. Existing identical edits appear once in the shoot and in **Recently received from iPad**. Kira keeps those files on disk and shows the Final when it belongs to the group.
 
 ## A shoot, end to end
 
 1. **Import.** Plug in the card, open **Import** and choose **Folder or card**, pick the card folder and name the shoot. Kira copies only new files and verifies every byte. For photos and videos already in Google Photos, choose **Google Photos** under **Import**.
 2. **Cull.** Select misses and click **Reject**.
-3. **Send to iPad.** Select keepers and click **Send to iPad**. The "Get from Kira" Shortcut pulls them into Lightroom (setup steps are on the iPad page).
-4. **Edit and send back.** In Lightroom: select the edits, then **Share → Share to… → Send to Kira**. Each edit lands next to its original as the next version. Edits that Photoshop or other desktop apps save into the shoot folder are picked up with **Rescan folder**; files dropped onto a shoot are sorted the same way.
+3. **Send to iPad.** Select keepers and click **Send to iPad**. On the paired iPad, open Kira’s **iPad** page and choose **Start in**. Kira remembers this choice. Add the import shortcut for that editor and **Send to Kira** once from Safari’s Downloads list. Pick a batch size, start the import and confirm your PC. Shortcuts remembers the upload address in `Kira-Return.txt`. If the PC changes address, import again or tap **Connect for uploads**.
+   - **Lightroom** is the default for new devices. **Kira Import** puts the queued originals, including RAWs, straight into Lightroom. To keep one item in Apple Photos, select the finished images in Lightroom and use **Share → Save copy to device** once. For full size, use **Export as → JPG → Largest Available Dimensions → Save Image** instead. Include capture metadata. Continue editing in Photos if you like. This handoff works without the PC.
+   - **Apple Photos** uses **Kira Photos** to save the camera JPEG for a paired RAW and JPEG. RAW-only files stay queued. To continue in Lightroom, tap **Done → Share → Lightroom** and check that the Photos changes are visible. Lightroom exports create a new item when saved to Photos.
+4. **Send the final once.** In Apple Photos, tap **Done → Share → Send to Kira**. If you finish in Lightroom, choose **Share → Export as → JPG → Largest Available Dimensions**, include capture metadata and select **Send to Kira**. Check **Recently received from iPad**. Keep the Lightroom photo if you need its editable adjustments.
+   - **Send to both at once.** The optional **Kira + Photos** shortcut uploads new exports to Kira and saves a separate Photos item, including for files sent to Review. It skips repeats detected by Kira.
+   - **Existing Photos originals with edits already in Kira.** Install the updated **Kira Cleanup** and choose **Replace** if prompted. Tap **Update Photos** on Kira’s iPad page once to connect. After that you can also launch it from Shortcuts. Each run checks up to five camera JPEGs saved through Kira Photos in the last 60 days with a newer iPad JPEG marked Final. It looks up the filename in Photos, checks the original bytes, verifies both PC files and downloads missing edits. Favorites, hidden photos, known Live Photos and ambiguous matches are skipped.
+   - **Before removal**, the shortcut verifies both Photos items and previews only the originals. Confirm only if you are happy with the edits, which can be lower resolution. Removal affects synced iCloud Photos devices. Both files stay in Kira. Lightroom is unchanged. The iPad page counts verified pairs even if you cancel removal. Renaming or re-encoding may prevent verification. After the queue finishes, use **Recheck previous batch results** to retry. A reported save prevents a second download into Photos on retry.
+   - **Desktop editors.** Edits saved into a shoot folder are picked up with **Rescan folder**. Files dropped onto a shoot are sorted the same way.
 5. **Back up and share.** On **Cloud**, use **Back up to Drive** for shoot ZIPs. **Sync Finals** separately publishes and organizes eligible Finals in Google Photos.
 6. **Check before erasing the card.** Use **Is it safe to wipe?** to check individual source files. RAW files, videos and shots without Finals may have only one copy. Formatting also erases any backup ZIPs on the card.
 
@@ -98,7 +104,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 ## Keeping your photos private
 
-Pairing is required: an unpaired device cannot use Kira just by finding the desktop on the network. But traffic between the desktop and iPad is not encrypted, so use Kira on a trusted home network or a private hotspot — not hotel, café, or school Wi-Fi. Keep the desktop awake until transfers finish. Tokens and sessions stay on your desktop.
+Pairing is required. Traffic between the desktop and iPad is unencrypted, so use Kira on a trusted home network or a private hotspot. Keep the desktop awake until transfers finish. Keep the Shortcuts files private. `Kira-Return.txt` allows uploads and `Kira-Cleanup.txt` allows retrieval of eligible edits. These files may sync through iCloud Drive.
 
 ---
 

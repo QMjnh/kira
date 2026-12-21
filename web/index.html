@@ -69,6 +69,7 @@
           <div>
             <h1>Library</h1>
             <p id="library-root" class="muted"></p>
+            <a href="#received">Recently received from iPad</a>
           </div>
           <div class="row desktop-only">
             <button id="empty-trash" class="quiet-button hidden" type="button">Empty trash</button>
@@ -246,51 +247,117 @@
         <p id="review-empty" class="empty hidden">Nothing to review.</p>
       </section>
 
+      <section id="view-received" class="view hidden">
+        <div class="view-head">
+          <div>
+            <a class="back-link" href="#ipad">← iPad transfers</a>
+            <h1>Recently received from iPad</h1>
+            <p class="muted" id="received-summary" aria-live="polite"></p>
+          </div>
+          <button class="quiet-button" id="received-refresh" type="button">Refresh</button>
+        </div>
+        <p class="notice warn hidden" id="received-offline">Library drive disconnected. Showing saved records.</p>
+        <p class="notice warn hidden" id="received-review"><a href="#review"></a></p>
+        <div id="received-groups"></div>
+        <button type="button" class="quiet-button hidden" id="received-more">Show older files</button>
+      </section>
+
       <!-- iPad -->
       <section id="view-ipad" class="view hidden">
-        <div class="view-head"><div><h1>iPad</h1><p class="muted">Photos go to Lightroom on the iPad and edits come straight back over Wi-Fi. Nothing passes through the Camera Roll or Google Photos.</p></div></div>
+        <div class="view-head">
+          <div><h1>iPad</h1><p class="muted">Edit in Apple Photos, Lightroom or both. Send the finished version from the last app you used.</p></div>
+          <a class="quiet-button" href="#received">Recently received from iPad →</a>
+        </div>
+        <div class="card stack desktop-only" id="ipad-setup">
+          <h2>Pair your iPad</h2>
+          <div class="pairing">
+            <img id="pair-qr" alt="Pairing QR code" width="148" height="148">
+            <div>Scan with the iPad camera, or open <b id="ipad-url"></b> and enter <b id="pair-code-display" class="code"></b>. On the iPad, add the two ready-made shortcuts.</div>
+          </div>
+        </div>
         <div class="grid-2">
           <div class="card stack">
-            <div class="row spread"><h2>Waiting to go to the iPad</h2><button id="outbox-clear" class="quiet-button small" type="button">Clear sent</button></div>
-            <div id="outbox-list" class="outbox-list"></div>
-            <p id="outbox-empty" class="empty hidden">Select photos in a shoot and click <b>Send to iPad</b>.</p>
-            <div id="ipad-device-actions" class="stack ipad-only">
-              <a id="ipad-download-all" class="primary-button link-button" href="#">Download all to Files</a>
-              <label class="primary-button file-button">Send edits to Kira<input id="ipad-upload" type="file" accept="image/*,.dng,.tif,.tiff,.psd" multiple></label>
+            <h2>Import on iPad</h2>
+            <p class="muted small-text" id="ipad-waiting"></p>
+            <p class="muted small-text desktop-only">Apple Photos uses the camera JPEG when a RAW is queued with a matching JPEG. Choose Lightroom on the iPad to import the RAW directly.</p>
+            <div class="row wrap ipad-only">
+              <label for="ipad-destination">Start in</label>
+              <select id="ipad-destination" class="small">
+                <option value="lightroom">Lightroom</option>
+                <option value="photos">Apple Photos</option>
+              </select>
+            </div>
+            <p id="ipad-photos-help" class="small-text ipad-only hidden">Use this for Photos edits first. To keep only the Lightroom result in Photos, start in Lightroom instead.</p>
+            <p id="ipad-lightroom-help" class="small-text ipad-only">Import originals, including RAWs, directly into Lightroom. Only the edits you export go into Apple Photos.</p>
+            <p id="ipad-photos-unavailable" class="small-text ipad-only hidden"></p>
+            <details class="ipad-only" id="ipad-shortcuts" open>
+              <summary><b>One-time shortcut setup</b></summary>
+              <p>Open the download in Safari’s Downloads list and tap <b>Add Shortcut</b>. Keep your existing <b>Send to Kira</b> shortcut if you already have it.</p>
+              <div class="row wrap">
+                <a id="ipad-get-photos" class="quiet-button small hidden" href="/shortcuts/Kira%20Photos.shortcut" download="Kira Photos.shortcut">Get Kira Photos</a>
+                <a id="ipad-get-lightroom" class="quiet-button small" href="/shortcuts/Kira%20Import.shortcut" download="Kira Import.shortcut">Get Kira Import</a>
+                <a class="quiet-button small" href="/shortcuts/Send%20to%20Kira.shortcut" download="Send to Kira.shortcut">Get Send to Kira</a>
+              </div>
+            </details>
+            <div id="ipad-batch-download" class="stack ipad-only hidden">
+              <div class="row wrap">
+                <select id="ipad-batch-size" class="small" aria-label="Photos per import">
+                  <option value="1">First photo</option>
+                  <option value="5" selected>Next 5</option>
+                  <option value="20">Next 20</option>
+                  <option value="0">All waiting</option>
+                </select>
+                <a id="ipad-import" class="primary-button">Save to Photos</a>
+              </div>
+              <p class="muted small-text">Photos arrive one at a time. Run again to continue the queue.</p>
+            </div>
+            <a id="ipad-download-all" class="ipad-only small-text hidden" download>Download as ZIP</a>
+          </div>
+          <div class="card stack">
+            <h2>Lightroom → Apple Photos</h2>
+            <div class="ipad-handoff">
+              <b>Keep one image in Photos</b>
+              <p>Start in <b>Lightroom</b>. Select your edits and tap <b>Share → Save copy to device</b> once. This goes straight to Photos. You can keep editing there.</p>
+              <p>For full size, use <b>Export as → JPG → Largest Available Dimensions → Save Image</b> instead. Keep capture metadata.</p>
+              <p class="muted">If the original is already in Photos, saving another copy leaves both images there.</p>
+            </div>
+            <p class="small-text"><b>Send the final once</b> · In Photos, tap <b>Share → Send to Kira</b>. If Lightroom is your last editor, choose <b>Send to Kira</b> in its export sheet.</p>
+            <details id="ipad-save-both">
+              <summary>Photos first or send to both</summary>
+              <p class="small-text">In Photos, tap <b>Done → Share → Lightroom</b>. Check your changes are visible before editing. The original stays in Photos.</p>
+              <p class="small-text">For new Lightroom exports, choose <b>Kira + Photos</b> instead of Send to Kira. It adds a separate copy to Apple Photos after Kira accepts the export. Repeats already in Kira are skipped. For those, use Lightroom’s <b>Save copy to device</b>.</p>
+              <a class="quiet-button small ipad-only" href="/shortcuts/Kira%20+%20Photos.shortcut" download="Kira + Photos.shortcut">Get Kira + Photos</a>
+            </details>
+            <div class="ipad-handoff" id="ipad-cleanup">
+              <b>Already have originals in Photos and edits in Kira?</b>
+              <p>Kira Cleanup matches all pending photos in one fast pass, downloads missing edits in batches, and previews the originals before removing them. It skips favorites, hidden photos and uncertain matches.</p>
+              <p class="ipad-only">Install the updated shortcut and choose <b>Replace</b> (delete any older duplicate copy in Shortcuts). Tap <b>Update Photos</b> here once. After that you can also run it from Shortcuts.</p>
+              <p>Review the originals before confirming removal. Edits can be smaller. Deletion syncs through iCloud Photos. Both files stay in Kira.</p>
+              <p id="ipad-replacement-status" aria-live="polite"></p>
+              <div class="row wrap">
+                <label for="ipad-replace-mode">Edit transfer</label>
+                <select id="ipad-replace-mode" class="small">
+                  <option value="exact">Exact file (lossless)</option>
+                  <option value="fast">Fast full-res (~4× smaller over Wi-Fi)</option>
+                </select>
+              </div>
+              <div class="row wrap ipad-only">
+                <a class="quiet-button small" href="/shortcuts/Kira%20Cleanup.shortcut" download="Kira Cleanup.shortcut">Get updated Kira Cleanup</a>
+                <a id="ipad-run-cleanup" class="primary-button small hidden">Update Photos</a>
+                <button id="ipad-retry-cleanup" class="quiet-button small hidden" type="button">Recheck previous batch results</button>
+              </div>
+            </div>
+            <div class="stack ipad-only">
+              <p class="muted small-text">Already have edits or changed Wi-Fi? <a id="ipad-connect" class="hidden">Connect for uploads</a></p>
+              <label class="quiet-button file-button">Choose edited files<input id="ipad-upload" type="file" accept="image/*,.dng,.tif,.tiff,.psd" multiple></label>
               <div id="ipad-upload-result" class="result"></div>
             </div>
           </div>
-          <div class="card stack desktop-only" id="ipad-setup">
-            <h2>One-time setup</h2>
-            <div class="pairing">
-              <img id="pair-qr" alt="Pairing QR code" width="148" height="148">
-              <div>
-                <p>Scan with the iPad camera, or open <b id="ipad-url"></b> and enter <b id="pair-code-display" class="code"></b>.</p>
-              </div>
-            </div>
-            <details>
-              <summary><b>Shortcut 1: "Send to Kira"</b> (edits back from Lightroom)</summary>
-              <ol class="steps">
-                <li>Shortcuts app → <b>+</b> → name it <b>Send to Kira</b>. In its settings, turn on <b>Show in Share Sheet</b> and accept <b>Images</b> and <b>Files</b>.</li>
-                <li>Add <b>Repeat with Each</b> over <b>Shortcut Input</b>.</li>
-                <li>Inside it, add <b>Get Contents of URL</b>: URL = the address below followed by the <b>Name</b> of <b>Repeated Item</b>; Method <b>POST</b>; Request Body <b>File</b> = <b>Repeated Item</b>.</li>
-                <li>After the loop, add <b>Show Notification</b> "Sent to Kira".</li>
-              </ol>
-              <div class="copy-row"><code id="receive-url"></code><button class="quiet-button small" type="button" data-copy="receive-url">Copy</button></div>
-              <p class="muted">In Lightroom: select the edited photos → Share → <b>Share to…</b> → set size to <b>Full size</b> once → <b>Send to Kira</b>.</p>
-            </details>
-            <details>
-              <summary><b>Shortcut 2: "Get from Kira"</b> (photos to edit)</summary>
-              <ol class="steps">
-                <li>New shortcut <b>Get from Kira</b>. Add <b>Get Contents of URL</b> with the address below.</li>
-                <li>Add <b>Split Text</b> by <b>New Lines</b>, then <b>Repeat with Each</b> item.</li>
-                <li>Inside: <b>Get Contents of URL</b> (Repeat Item), then <b>Import to Lightroom</b>. If that action is missing or fails on your iOS, use <b>Save File</b> to a "Kira" folder instead and import it in Lightroom with Add Photos → From Files.</li>
-                <li>Optional: Automation → <b>When Lightroom is opened</b> → run Get from Kira.</li>
-              </ol>
-              <div class="copy-row"><code id="outbox-url"></code><button class="quiet-button small" type="button" data-copy="outbox-url">Copy</button></div>
-            </details>
-            <p class="muted">No Shortcuts? Open Kira in Safari on the iPad and use the buttons on this page instead.</p>
-          </div>
+        </div>
+        <div class="card stack">
+          <div class="row spread"><h2>iPad outbox</h2><button id="outbox-clear" class="quiet-button small" type="button">Clear outbox</button></div>
+          <div id="outbox-list" class="outbox-list"></div>
+          <p id="outbox-empty" class="empty hidden">Select photos in a shoot and click <b>Send to iPad</b>.</p>
         </div>
       </section>
 
@@ -357,6 +424,24 @@
         </div>
       </section>
     </main>
+
+    <dialog id="received-dialog" class="photo-dialog" aria-labelledby="received-name">
+      <div class="received-detail">
+        <div id="received-viewer" class="viewer"><img alt=""><video controls playsinline preload="metadata"></video><p class="viewer-none hidden"></p></div>
+        <div class="row spread wrap">
+          <div>
+            <b id="received-name"></b>
+            <p class="small-text muted" id="received-meta"></p>
+            <a class="small-text" id="received-shoot"></a>
+          </div>
+          <div class="row wrap">
+            <button class="quiet-button small" id="received-prev" type="button">Previous</button>
+            <button class="quiet-button small" id="received-next" type="button">Next</button>
+            <button class="quiet-button small" type="button" data-close>Close</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
 
     <!-- Photo detail -->
     <dialog id="photo-dialog" class="photo-dialog">

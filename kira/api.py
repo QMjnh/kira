@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import html
 import ipaddress
 import json
@@ -10,12 +11,15 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import socket
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import qrcode
@@ -77,11 +81,26 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "tasks", "{task_id}"), ("GET",), "_h_task", False),
     (("api", "tasks", "{task_id}", "cancel"), ("POST",), "_h_task_cancel", True),
     (("api", "ipad", "send"), ("POST",), "_h_ipad_send", False),
+    (("api", "ipad", "import"), ("GET",), "_h_ipad_import", False),
+    (("api", "ipad", "import", "photos", "chunk", "{batch_id}", "{chunk}"), ("GET", "HEAD", "POST"), "_h_ipad_photos_chunk", False),
+    (("api", "ipad", "import", "{item_id}", "{name}"), ("GET", "HEAD", "POST"), "_h_ipad_import_item", False),
+    (("api", "ipad", "import", "photos", "{item_id}", "{name}"), ("GET", "HEAD", "POST"), "_h_ipad_photos_item", False),
     (("api", "ipad", "outbox"), ("GET",), "_h_ipad_outbox", False),
+    (("api", "ipad", "outbox"), ("DELETE",), "_h_ipad_clear_all", False),
+    (("api", "ipad", "outbox.zip"), ("GET", "HEAD"), "_h_ipad_outbox_zip", False),
     (("api", "ipad", "outbox", "clear"), ("POST",), "_h_ipad_outbox_clear", False),
     (("api", "ipad", "outbox", "{item_id}"), ("GET", "HEAD"), "_h_ipad_outbox_file", False),
     (("api", "ipad", "outbox", "{item_id}"), ("DELETE",), "_h_ipad_outbox_remove", False),
     (("api", "ipad", "receive"), ("POST", "PUT"), "_h_ipad_receive", False),
+    (("api", "ipad", "received"), ("GET",), "_h_ipad_received", False),
+    (("api", "ipad", "cleanup"), ("GET",), "_h_ipad_cleanup", False),
+    (("api", "ipad", "replace"), ("GET",), "_h_ipad_replace", False),
+    (("api", "ipad", "replace", "retry"), ("POST",), "_h_ipad_retry", False),
+    (("api", "ipad", "replace", "mode"), ("POST",), "_h_ipad_replace_mode", False),
+    (("api", "ipad", "replace", "match"), ("POST",), "_h_ipad_replace_match", False),
+    (("api", "ipad", "replace", "batch", "{batch_id}", "{chunk}"), ("GET", "HEAD"), "_h_ipad_replace_batch", False),
+    (("api", "ipad", "replace", "done", "{batch_id}"), ("POST",), "_h_ipad_replace_done", False),
+    (("api", "ipad", "replace", "{item_id}", "{digest}", "{name}"), ("GET", "POST"), "_h_ipad_replacement", False),
     (("api", "ipad", "setup"), ("GET",), "_h_ipad_setup", True),
     (("api", "google", "status"), ("GET",), "_h_google_status", True),
     (("api", "google", "connect"), ("POST",), "_h_google_connect", True),
@@ -118,6 +137,11 @@ STATIC_PATHS = {
     "/quick_edit.js",
     "/sha256.js",
     "/styles.css",
+    "/shortcuts/Kira%20Import.shortcut",
+    "/shortcuts/Kira%20Photos.shortcut",
+    "/shortcuts/Kira%20+%20Photos.shortcut",
+    "/shortcuts/Kira%20Cleanup.shortcut",
+    "/shortcuts/Send%20to%20Kira.shortcut",
 }
 MEDIA_ROOT = APP_ROOT / "media"
 MEDIA_FILES = {"/media/kira_light.png", "/media/kira_k_light.png"}
@@ -241,9 +265,31 @@ class KiraHTTPServer(ThreadingHTTPServer):
                 lease.release_request()
 
 
+class _ChunkedBody:
+    """A sequential HTTP response body for zipfile's unseekable output mode."""
+
+    def __init__(self, output: BinaryIO) -> None:
+        self.output = output
+
+    def write(self, data: bytes) -> int:
+        if data:
+            self.output.write(f"{len(data):X}\r\n".encode("ascii"))
+            self.output.write(data)
+            self.output.write(b"\r\n")
+        return len(data)
+
+    def flush(self) -> None:
+        self.output.flush()
+
+    def finish(self) -> None:
+        self.output.write(b"0\r\n\r\n")
+        self.flush()
+
+
 class KiraRequestHandler(BaseHTTPRequestHandler):
     server: KiraHTTPServer
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     @property
     def app(self) -> KiraApp:
@@ -329,7 +375,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
         except (ValueError, TypeError, json.JSONDecodeError):
             self._send_json({"error": "Invalid request"}, status=HTTPStatus.BAD_REQUEST)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
             return
         except Exception as exc:  # pragma: no cover - last-resort server protection
             print(f"Unhandled request error: {exc!r}")
@@ -615,13 +662,148 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             body = "\n".join(item["url"] for item in items if item["state"] == "waiting")
             self._send_bytes(body.encode("utf-8"), "text/plain; charset=utf-8")
             return
-        self._send_json({"items": items})
+        photos = self.app.outbox.photos_batch(items)
+        replacements = self.app.outbox.replacement_plan()
+        counts = {}
+        for item in replacements:
+            counts[item["status"]] = counts.get(item["status"], 0) + 1
+        self._send_json(
+            {
+                "items": items,
+                "photos_count": len(photos),
+                "cleanup_url": self._shortcut_url(base, "/api/ipad/cleanup"),
+                "replace_url": self._shortcut_url(base, "/api/ipad/replace"),
+                "replace_mode": self.app.outbox.replace_mode(),
+                "replacement_counts": counts,
+                "import_url": self._shortcut_url(base, "/api/ipad/import"),
+                "return_url": self._return_url(base),
+            }
+        )
+
+    def _shortcut_token(self, path: str) -> str:
+        # A saved share-sheet action only needs access to its specific endpoint.
+        return hmac.new(self.app.token.encode(), path.encode(), "sha256").hexdigest()
+
+    def _shortcut_url(self, base: str, path: str) -> str:
+        return f"{base}{path}?token={self._shortcut_token(path)}"
+
+    def _return_url(self, base: str) -> str:
+        return self._shortcut_url(base, "/api/ipad/receive") + "&format=text"
+
+    def _h_ipad_import(self, params: dict, query: dict) -> None:
+        if _query(query, "format") == "return":
+            self._send_bytes(self._return_url(self._ipad_url()).encode(), "text/plain; charset=utf-8")
+            return
+        if _query(query, "connect") == "1":
+            self._send_json([])
+            return
+        limit = int(_query(query, "limit", "0"))
+        if limit < 0:
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid batch size")
+        items = self.app.outbox.items("waiting")
+        prefix = "/api/ipad/import"
+        if _query(query, "destination") == "photos":
+            items = self.app.outbox.photos_batch(items)
+            prefix += "/photos"
+        base = self._ipad_url()
+        # Shortcuts reads a JSON array directly as the input to Repeat with Each.
+        if limit:
+            items = items[:limit]
+        if _query(query, "destination") == "photos" and _query(query, "mode") == "chunks":
+            batch_id, chunk_count = self.app.outbox.photos_chunk_batch(items)
+            self._send_json(
+                [
+                    self._shortcut_url(base, f"/api/ipad/import/photos/chunk/{batch_id}/{idx}")
+                    for idx in range(chunk_count)
+                ]
+            )
+            return
+        self._send_json(
+            [self._shortcut_url(base, f"{prefix}/{item['id']}/{quote(item['file_name'], safe='')}") for item in items]
+        )
+
+    def _h_ipad_photos_chunk(self, params: dict, query: dict) -> None:
+        try:
+            chunk_index = int(params["chunk"])
+        except ValueError as exc:
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid chunk index") from exc
+        if self.command == "POST":
+            self._discard_optional_body()
+            self.app.outbox.confirm_photos_chunk(params["batch_id"], chunk_index)
+            self._send_json({"ok": True})
+            return
+        payload, filename = self.app.outbox.get_photos_chunk(params["batch_id"], chunk_index)
+        self._serve_memory(payload, filename, self.command == "HEAD", "application/zip")
+
+    def _h_ipad_photos_item(self, params: dict, query: dict) -> None:
+        item_id, name = params["item_id"], params["name"]
+        if self.command == "POST":
+            self._discard_optional_body()
+            self.app.outbox.confirm_photos(item_id, name)
+            self._send_json({"ok": True})
+            return
+        path = self.app.outbox.photos_file(item_id, name)
+        self._serve_file(path, name, self.command == "HEAD")
+
+    def _h_ipad_import_item(self, params: dict, query: dict) -> None:
+        item_id = params["item_id"]
+        if self.command == "POST":
+            # The shortcut posts back to the same URL after the import action succeeds.
+            self._discard_optional_body()
+            self.app.outbox.mark_sent([item_id])
+            self._send_json({"ok": True})
+            return
+        path, name = self.app.outbox.file(item_id)
+        self._serve_file(path, name, self.command == "HEAD")
 
     def _h_ipad_outbox_file(self, params: dict, query: dict) -> None:
         path, name = self.app.outbox.file(params["item_id"])
         self._serve_file(path, name, self.command == "HEAD")
         if self.command == "GET" and not self.headers.get("Range"):
-            self.app.outbox.mark_sent(params["item_id"])
+            self.app.outbox.mark_sent([params["item_id"]])
+
+    def _h_ipad_outbox_zip(self, params: dict, query: dict) -> None:
+        files = self.app.outbox.download_batch()
+        if not files:
+            raise KiraError(HTTPStatus.NOT_FOUND, "No photos are waiting to download")
+        try:
+            entries = [
+                (item_id, path, zipfile.ZipInfo.from_file(path, name, strict_timestamps=False))
+                for item_id, path, name in files
+            ]
+        except OSError as exc:
+            raise KiraError(
+                HTTPStatus.SERVICE_UNAVAILABLE, "A queued photo is unavailable on the library drive"
+            ) from exc
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", 'attachment; filename="Kira Photos.zip"')
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("Accept-Ranges", "none")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+
+        body = _ChunkedBody(self.wfile)
+        try:
+            # RAW and JPEG files benefit little from compression. Stream ZIP64 directly from disk.
+            with zipfile.ZipFile(body, "w") as archive:
+                for _, path, info in entries:
+                    with path.open("rb") as source, archive.open(info, "w") as member:
+                        size = info.file_size
+                        shutil.copyfileobj(source, member, CHUNK_COPY_SIZE)
+                        if source.tell() != size:
+                            raise OSError(f"{path.name} changed during the ZIP download")
+            body.finish()
+            self.app.outbox.mark_sent([item_id for item_id, _, _ in entries])
+        except OSError:
+            # An incomplete chunked response tells the browser the download failed.
+            self.close_connection = True
+        except Exception as exc:
+            self.log_error("Could not finish the iPad ZIP download: %s", exc)
+            self.close_connection = True
 
     def _h_ipad_outbox_remove(self, params: dict, query: dict) -> None:
         self.app.outbox.remove(params["item_id"])
@@ -629,7 +811,82 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def _h_ipad_outbox_clear(self, params: dict, query: dict) -> None:
         self._discard_optional_body()
-        self._send_json(self.app.outbox.clear_sent())
+        self._send_json(self.app.outbox.clear())
+
+    def _h_ipad_clear_all(self, params: dict, query: dict) -> None:
+        self._send_json(self.app.outbox.clear(include_waiting=True))
+
+    def _h_ipad_cleanup(self, params: dict, query: dict) -> None:
+        self._send_json(self.app.outbox.cleanup_pairs())
+
+    def _h_ipad_replace(self, params: dict, query: dict) -> None:
+        window = self.app.outbox.replacement_window()
+        base = self._ipad_url()
+        window["match_url"] = self._shortcut_url(base, "/api/ipad/replace/match") if window["count"] else ""
+        self._send_json(window)
+
+    def _h_ipad_replace_match(self, params: dict, query: dict) -> None:
+        body = self._read_json()
+        result = self.app.outbox.match_replacements(body)
+        base = self._ipad_url()
+        batch_id = result["batch_id"]
+        chunks = [
+            self._shortcut_url(base, f"/api/ipad/replace/batch/{batch_id}/{idx}")
+            for idx in range(result["chunk_count"])
+        ]
+        done_url = self._shortcut_url(base, f"/api/ipad/replace/done/{batch_id}") if batch_id else ""
+        self._send_json(
+            {
+                "indices": result["indices"],
+                "chunks": chunks,
+                "done_url": done_url,
+                "matched": result["matched"],
+                "to_download": result["to_download"],
+                "summary": result["summary"],
+            }
+        )
+
+    def _h_ipad_replace_batch(self, params: dict, query: dict) -> None:
+        try:
+            chunk_index = int(params["chunk"])
+        except ValueError as exc:
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid chunk index") from exc
+        payload, filename = self.app.outbox.get_replacement_chunk(params["batch_id"], chunk_index)
+        self._serve_memory(payload, filename, self.command == "HEAD", "application/zip")
+
+    def _h_ipad_replace_mode(self, params: dict, query: dict) -> None:
+        body = self._read_json()
+        mode = self.app.outbox.set_replace_mode(str(body.get("mode", "")))
+        self._send_json({"mode": mode})
+
+    def _h_ipad_replace_done(self, params: dict, query: dict) -> None:
+        self._discard_optional_body()
+        stage = _query(query, "stage", "verified")
+        self._send_json(self.app.outbox.finish_replacement_batch(params["batch_id"], stage))
+
+    def _h_ipad_retry(self, params: dict, query: dict) -> None:
+        self._discard_optional_body()
+        self.app.library.state.execute("UPDATE ipad_replacements SET status='pending'")
+        self._send_json({"ok": True})
+
+    def _h_ipad_replacement(self, params: dict, query: dict) -> None:
+        outbox = self.app.outbox
+        digest = params["digest"]
+        if self.command == "POST":
+            self._discard_optional_body()
+            outbox.replacement(params["item_id"], digest, _query(query, "status"))
+            self._send_json({"ok": True})
+            return
+        item = outbox.replacement(params["item_id"], digest)
+        if not outbox.replacement_verified(item):
+            raise KiraError(HTTPStatus.CONFLICT, "Could not verify the original and final on the library drive.")
+        self._serve_file(item["edit_path"], item["stem"] + "-Kira.jpg", False)
+
+    def _h_ipad_received(self, params: dict, query: dict) -> None:
+        limit = int(_query(query, "limit", "120"))
+        if limit < 1:
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid number of received files")
+        self._send_json(self.app.outbox.received(limit))
 
     def _h_ipad_receive(self, params: dict, query: dict) -> None:
         """An edit coming back from the iPad, sent by the Shortcut or the browser."""
@@ -639,7 +896,22 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         finally:
             staged.unlink(missing_ok=True)
         if _query(query, "format") == "text":
-            message = f"{name}: {result.get('detail') or result['status']}"
+            if _query(query, "photos") == "1":
+                # Kira + Photos uses the "Saved " prefix to add only new exports to the camera roll.
+                if result["status"] == "duplicate":
+                    message = f"Already in Kira as {result['file']}. Skipped Photos."
+                elif result["status"] == "review":
+                    message = f"Saved {name} in Kira for review"
+                elif result.get("file"):
+                    message = f"Saved {result['file']} in Kira"
+                else:
+                    message = f"Could not save {name}. Check Kira."
+            elif result["status"] == "edit":
+                message = f"Saved {result['file']}"
+            elif result["status"] == "review":
+                message = f"Check {name} in Review"
+            else:
+                message = f"{name}: {result.get('detail') or result['status']}"
             self._send_bytes(message.encode("utf-8"), "text/plain; charset=utf-8")
             return
         self._send_json(result)
@@ -973,8 +1245,16 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def _require_auth(self, query: dict[str, list[str]]) -> None:
         supplied = self.headers.get("X-Kira-Token") or query.get("token", [""])[0]
-        if not supplied or not secrets.compare_digest(supplied, self.app.token):
-            raise KiraError(HTTPStatus.UNAUTHORIZED, "Pair this device with Kira")
+        if supplied and secrets.compare_digest(supplied, self.app.token):
+            return
+        path = urlparse(self.path).path
+        if path in {"/api/ipad/receive", "/api/ipad/import", "/api/ipad/cleanup", "/api/ipad/replace"} or (
+            path.startswith(("/api/ipad/import/", "/api/ipad/replace/"))
+            and path not in {"/api/ipad/replace/retry", "/api/ipad/replace/mode"}
+        ):
+            if supplied and secrets.compare_digest(supplied, self._shortcut_token(path)):
+                return
+        raise KiraError(HTTPStatus.UNAUTHORIZED, "Pair this device with Kira")
 
     def _read_json(self) -> dict:
         length = self._content_length()
@@ -1005,15 +1285,19 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             raise KiraError(HTTPStatus.BAD_REQUEST, "Request body is invalid")
         if length:
             self.rfile.read(length)
+        self._body_read = True
 
     def _serve_static(self, path: str) -> None:
         if path in MEDIA_FILES:
             target = MEDIA_ROOT / path.rsplit("/", 1)[1]
         else:
             filename = "index.html" if path in {"/", "/index.html"} else path.lstrip("/")
-            target = self.server.static_root / filename
+            target = self.server.static_root / unquote(filename)
         if not target.exists():
             raise KiraError(HTTPStatus.NOT_FOUND, "Not found")
+        if target.suffix == ".shortcut":
+            self._serve_file(target, target.name, self.command == "HEAD", "application/octet-stream")
+            return
         content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         if content_type.startswith("text/"):
             content_type += "; charset=utf-8"
@@ -1080,7 +1364,16 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if head_only or not length:
             return
+        self.wfile.flush()
         with path.open("rb") as handle:
+            if hasattr(self.connection, "sendfile"):
+                sent = 0
+                while sent < length:
+                    wrote = self.connection.sendfile(handle, offset=start + sent, count=length - sent)
+                    if not wrote:
+                        break
+                    sent += wrote
+                return
             handle.seek(start)
             remaining = length
             while remaining:
@@ -1089,6 +1382,31 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
+
+    def _serve_memory(
+        self,
+        data: bytes | memoryview,
+        filename: str,
+        head_only: bool,
+        content_type: str = "application/octet-stream",
+        disposition: str = "attachment",
+        cache_control: str = "private, no-store",
+    ) -> None:
+        length = len(data)
+        ascii_name = safe_download_name(filename)
+        encoded_name = quote(filename, safe="")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header(
+            "Content-Disposition", f"{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_name}"
+        )
+        self.send_header("Cache-Control", cache_control)
+        self.end_headers()
+        if head_only or not length:
+            return
+        self.wfile.flush()
+        self.connection.sendall(memoryview(data))
 
     def _send_json(self, payload: object, status: int = HTTPStatus.OK) -> None:
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")

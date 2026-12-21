@@ -27,6 +27,13 @@ CREATE TABLE IF NOT EXISTS outbox (
     id TEXT PRIMARY KEY, shoot_id TEXT NOT NULL, photo_id TEXT NOT NULL, file_name TEXT NOT NULL,
     state TEXT NOT NULL, queued_at TEXT NOT NULL, sent_at TEXT
 );
+CREATE TABLE IF NOT EXISTS ipad_photo_saves (
+    item_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ipad_replacements (
+    item_id TEXT NOT NULL, edit_sha TEXT NOT NULL, status TEXT NOT NULL, saved INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (item_id, edit_sha)
+);
 CREATE TABLE IF NOT EXISTS trash (
     id TEXT PRIMARY KEY, shoot_id TEXT NOT NULL, relative_path TEXT NOT NULL, trash_path TEXT NOT NULL,
     sha256 TEXT NOT NULL, deleted_at TEXT NOT NULL

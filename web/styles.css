@@ -161,6 +161,15 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .pill.warn { background: #f6ead4; color: var(--warning); }
 .photo-why { padding: 0 9px 8px; font-size: 11px; color: var(--warning); overflow-wrap: anywhere; }
 
+/* Returned versions */
+.received-day { margin-bottom: 28px; }
+.received-day > p { margin: 0 0 12px; }
+.received-day .photo-caption { flex-direction: column; gap: 2px; }
+.received-day .photo-caption span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.received-day .photo-badges { pointer-events: none; }
+.received-detail { display: grid; height: 100%; grid-template-rows: minmax(0, 1fr) auto; }
+.received-detail > .row { padding: 12px 16px; overflow-wrap: anywhere; }
+
 /* Photo dialog */
 dialog { border: 0; border-radius: 18px; padding: 0; box-shadow: var(--shadow); }
 dialog::backdrop { background: rgba(14, 24, 19, .55); }
@@ -294,16 +303,19 @@ dialog::backdrop { background: rgba(14, 24, 19, .55); }
 
 /* iPad */
 .outbox-list { display: grid; gap: 8px; }
-.outbox-item { display: grid; grid-template-columns: 52px 1fr auto auto; gap: 10px; align-items: center; font-size: 13px; }
+.outbox-item { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto auto; gap: 10px; align-items: center; font-size: 13px; overflow-wrap: anywhere; }
 .outbox-item img { width: 52px; height: 52px; object-fit: cover; border-radius: 8px; background: var(--surface-soft); }
 .pairing { display: flex; gap: 16px; align-items: center; }
 .pairing img { border-radius: 10px; border: 1px solid var(--line); flex: none; }
 .code { letter-spacing: .2em; font-variant-numeric: tabular-nums; }
 details { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
 details summary { cursor: pointer; }
-.steps { padding-left: 20px; line-height: 1.6; font-size: 14px; }
-.copy-row { display: flex; gap: 8px; align-items: center; background: var(--surface-soft); border-radius: 9px; padding: 8px 10px; margin: 8px 0; }
-.copy-row code { flex: 1; }
+#ipad-shortcuts > p { margin: 12px 0; font-size: 14px; }
+#view-ipad summary { cursor: pointer; color: var(--forest); font-size: 14px; font-weight: 650; }
+.ipad-handoff { padding: 12px 14px; border-radius: 12px; background: var(--surface-soft); font-size: 13px; }
+.ipad-handoff p { margin: 5px 0 0; }
+#ipad-cleanup .row { margin-top: 10px; }
+#ipad-save-both p { margin: 8px 0; }
 
 /* Cloud */
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 4px 0; font-size: 14px; }

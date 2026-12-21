@@ -65,7 +65,7 @@
     versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
   } = KiraShoot;
   const photoById = (id) => state.shoot?.byId.get(id);
-  const views = ['pair', 'setup', 'library', 'shoot', 'import', 'drives', 'review', 'ipad', 'cloud'];
+  const views = ['pair', 'setup', 'library', 'shoot', 'import', 'drives', 'review', 'ipad', 'received', 'cloud'];
   const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const plural = (count, word, many = `${word}s`) => `${count} ${count === 1 ? word : many}`;
   const bytes = (value) => {
@@ -135,7 +135,8 @@
 
   function show(view) {
     views.forEach((name) => el(`view-${name}`).classList.toggle('hidden', name !== view));
-    document.querySelectorAll('#nav a').forEach((link) => link.classList.toggle('active', link.dataset.view === view || (view === 'shoot' && link.dataset.view === 'library')));
+    const section = {shoot: 'library', received: 'ipad'}[view] || view;
+    document.querySelectorAll('#nav a').forEach((link) => link.classList.toggle('active', link.dataset.view === section));
   }
 
   async function route() {
@@ -152,7 +153,8 @@
     if (view === 'import') return showImport(arg);
     if (view === 'drives') loadDrive();
     if (view === 'review') loadReview();
-    if (view === 'ipad') loadIpad();
+    if (view === 'ipad') return guarded(null, loadIpad);
+    if (view === 'received') return guarded(null, loadReceived);
     if (view === 'cloud') loadCloud();
   }
 
@@ -239,7 +241,12 @@
 
   async function refreshBadges() {
     if (!state.token || document.hidden) return;
-    try { await loadLibrary(); } catch { /* offline */ }
+    const previousWaiting = state.library?.outbox_waiting;
+    try {
+      const library = await loadLibrary();
+      if (library.outbox_waiting !== previousWaiting && !el('view-ipad').classList.contains('hidden')) await loadIpad();
+      if (!el('view-received').classList.contains('hidden') && !el('received-dialog').open) await loadReceived();
+    } catch { /* offline */ }
   }
 
   el('setup-form').addEventListener('submit', async (event) => {
@@ -2309,10 +2316,122 @@
     });
   });
 
+  // -- Recently received -------------------------------------------------------------------------
+
+  let receivedLimit = 120;
+  let receivedRequest = 0;
+  let received = [];
+  let receivedIndex = 0;
+  const dimensions = (item) => item.width && item.height ? `${item.width} × ${item.height}` : '';
+  const backupLabel = (item) => item.drive_backup ? 'Drive backup recorded' : 'No Drive backup recorded';
+
+  async function loadReceived() {
+    const request = ++receivedRequest;
+    if (!received.length) el('received-summary').textContent = 'Checking for duplicate edits…';
+    const {items, total, review_count} = await api(`/api/ipad/received?limit=${receivedLimit}`);
+    if (request !== receivedRequest || el('received-dialog').open) return;
+    el('received-offline').classList.toggle('hidden', state.library?.online !== false);
+    el('received-review').classList.toggle('hidden', !review_count);
+    el('received-review').querySelector('a').textContent = `Match ${plural(review_count, 'more file')} in Review →`;
+    el('received-more').classList.toggle('hidden', items.length >= total);
+    const count = items.length === total ? plural(total, 'file') : `Latest ${items.length} of ${total} files`;
+    el('received-summary').textContent = total
+      ? `${count} · Select a file to see the version sent from your iPad.`
+      : 'Photos sent from your iPad will appear here once filed.';
+    if (JSON.stringify(items) === JSON.stringify(received)) return;
+    received = items;
+    const groups = new Map();
+    items.forEach((item, index) => {
+      const date = item.added_at ? new Date(item.added_at).toLocaleDateString(undefined, {dateStyle: 'long'}) : 'Earlier';
+      if (!groups.has(date)) groups.set(date, []);
+      groups.get(date).push(index);
+    });
+    el('received-groups').innerHTML = [...groups].map(([date, indices]) => {
+      const backed = indices.filter((index) => items[index].drive_backup).length;
+      const summary = backed ? `Drive backups recorded for ${backed} of ${indices.length}` : 'No Google Drive backups recorded';
+      return `<section class="received-day">
+        <h2>${escapeHtml(date)} · ${plural(indices.length, 'file')}</h2>
+        <p class="muted small-text">${summary}</p>
+        <div class="photo-grid">${indices.map((index) => {
+          const item = items[index];
+          const title = escapeHtml(`${item.name} · ${when(item.added_at)} · ${backupLabel(item)}`);
+          return `<div class="photo-card" title="${title}">
+            <button type="button" class="photo-open" data-received="${index}" aria-label="View ${escapeHtml(item.name)}">
+              <img loading="lazy" src="${previewUrl(item.shoot_id, item.photo_id, item.name)}" alt="">
+            </button>
+            <div class="photo-badges"><span class="pill edited">${escapeHtml(roleLabel(item))}</span></div>
+            <div class="photo-caption"><span><b>${escapeHtml(item.shoot_name)}</b> · ${dimensions(item)}</span>
+              <span class="muted">${escapeHtml(item.name)}</span></div>
+          </div>`;
+        }).join('')}</div>
+      </section>`;
+    }).join('');
+  }
+
+  function viewReceived(index) {
+    const item = received[index];
+    if (!item) return;
+    receivedIndex = index;
+    const {shoot_id, photo_id, name} = item;
+    const video = isVideoName(name) ? fileUrl(shoot_id, photo_id, name, '?inline=1') : '';
+    setViewer(el('received-viewer'), previewUrl(shoot_id, photo_id, name, 1600), video);
+    el('received-name').textContent = name;
+    el('received-meta').textContent = [roleLabel(item), dimensions(item), when(item.added_at), backupLabel(item)].filter(Boolean).join(' · ');
+    el('received-shoot').textContent = `Open ${item.shoot_name} →`;
+    el('received-shoot').href = `#shoot/${shoot_id}`;
+    el('received-prev').disabled = index === 0;
+    el('received-next').disabled = index === received.length - 1;
+    if (!el('received-dialog').open) el('received-dialog').showModal();
+  }
+
+  el('received-refresh').onclick = (event) => guarded(event.currentTarget, loadReceived);
+  el('received-more').onclick = (event) => guarded(event.currentTarget, async () => {
+    receivedLimit += 120;
+    await loadReceived();
+  });
+  el('received-groups').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-received]');
+    if (button) viewReceived(Number(button.dataset.received));
+  });
+  el('received-shoot').onclick = () => el('received-dialog').close();
+  el('received-prev').onclick = () => viewReceived(receivedIndex - 1);
+  el('received-next').onclick = () => viewReceived(receivedIndex + 1);
+  el('received-dialog').addEventListener('keydown', (event) => {
+    if (event.target.closest('video')) return;
+    if (event.key === 'ArrowLeft') viewReceived(receivedIndex - 1);
+    if (event.key === 'ArrowRight') viewReceived(receivedIndex + 1);
+  });
+
   // -- iPad --------------------------------------------------------------------------------------
 
+  let ipadRequest = 0;
   async function loadIpad() {
-    const {items} = await api('/api/ipad/outbox');
+    const request = ++ipadRequest;
+    const {items, import_url, photos_count, replace_url, replace_mode, replacement_counts} = await api('/api/ipad/outbox');
+    if (request !== ipadRequest) return;
+    const modeSelect = el('ipad-replace-mode');
+    if (modeSelect) {
+      modeSelect.value = replace_mode === 'fast' ? 'fast' : 'exact';
+      modeSelect.onchange = () => guarded(modeSelect, async () => {
+        await post('/api/ipad/replace/mode', {mode: modeSelect.value});
+      });
+    }
+    const update = el('ipad-run-cleanup');
+    const counts = replacement_counts || {};
+    const pending = counts.pending || 0;
+    const labels = {
+      verified: 'pairs verified for preview', present: 'edit already in Photos', missing: 'no eligible filename match',
+      changed: 'original bytes did not match', ambiguous: 'ambiguous matches', saved: 'saved but unverified',
+      checking: 'lookup started', failed: 'download started but unverified',
+    };
+    const results = Object.entries(labels).filter(([key]) => counts[key]).map(([key, label]) => `${counts[key]} ${label}`);
+    el('ipad-replacement-status').textContent = [`${pending} pending`, ...results].join(' · ');
+    el('ipad-retry-cleanup').classList.toggle('hidden', pending > 0 || !Object.keys(labels).some(key => counts[key]));
+    update.classList.toggle('hidden', !replace_url || pending === 0);
+    if (replace_url && pending) {
+      update.textContent = `Update Photos (${Math.min(200, pending)})`;
+      update.href = `shortcuts://run-shortcut?name=Kira%20Cleanup&input=text&text=${encodeURIComponent(replace_url)}`;
+    }
     const visible = items.filter((item) => item.state === 'waiting' || !item.returned);
     el('outbox-empty').classList.toggle('hidden', visible.length > 0);
     el('outbox-list').innerHTML = visible.map((item) => `
@@ -2323,37 +2442,72 @@
         <button class="quiet-button small" type="button" data-remove="${item.id}" aria-label="Remove">✕</button>
       </div>`).join('');
     const waiting = items.filter((item) => item.state === 'waiting');
+    const waitingBytes = waiting.reduce((total, item) => total + item.size, 0);
+    setBadge('ipad-badge', waiting.length);
+    el('ipad-waiting').textContent = waiting.length
+      ? `${plural(waiting.length, 'photo')} waiting · ${bytes(waitingBytes)}`
+      : 'No photos waiting';
+    const destination = el('ipad-destination');
+    destination.value = localStorage.getItem('kira-ipad-destination') === 'photos' ? 'photos' : 'lightroom';
+    const shortcutLink = (key, value) => {
+      const url = new URL(import_url);
+      url.searchParams.set(key, value);
+      const shortcut = destination.value === 'photos' ? 'Kira Photos' : 'Kira Import';
+      return `shortcuts://run-shortcut?name=${encodeURIComponent(shortcut)}&input=text&text=${encodeURIComponent(url.href)}`;
+    };
+    const batchSize = el('ipad-batch-size');
+    const updateImport = () => {
+      const photos = destination.value === 'photos';
+      const available = photos ? photos_count : waiting.length;
+      const count = Math.min(Number(batchSize.value) || available, available);
+      el('ipad-photos-help').classList.toggle('hidden', !photos);
+      el('ipad-lightroom-help').classList.toggle('hidden', photos);
+      el('ipad-get-photos').classList.toggle('hidden', !photos);
+      el('ipad-get-lightroom').classList.toggle('hidden', photos);
+      const note = el('ipad-photos-unavailable');
+      note.classList.toggle('hidden', !photos || photos_count === waiting.length);
+      note.textContent = `${photos_count} available for Photos. RAW-only files stay queued for Lightroom. Paired files save once.`;
+      el('ipad-connect').href = shortcutLink('connect', '1');
+      el('ipad-connect').classList.remove('hidden');
+      el('ipad-import').textContent = photos ? `Save ${count} to Photos` : `Import ${count} into Lightroom`;
+      el('ipad-import').href = shortcutLink('limit', batchSize.value);
+      el('ipad-batch-download').classList.toggle('hidden', !available);
+    };
+    destination.onchange = () => {
+      localStorage.setItem('kira-ipad-destination', destination.value);
+      updateImport();
+    };
+    batchSize.onchange = updateImport;
+    updateImport();
+    el('ipad-download-all').href = withToken('/api/ipad/outbox.zip');
     el('ipad-download-all').classList.toggle('hidden', !waiting.length);
     if (state.desktop && state.bootstrap) {
-      el('pair-qr').src = `${state.bootstrap.pair_qr_url}?v=${Date.now()}`;
+      el('pair-qr').src = state.bootstrap.pair_qr_url;
       el('ipad-url').textContent = state.bootstrap.ipad_url;
       el('pair-code-display').textContent = state.bootstrap.pair_code;
-      const setup = await api('/api/ipad/setup');
-      el('receive-url').textContent = setup.receive_url;
-      el('outbox-url').textContent = setup.outbox_urls;
     }
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.token && !el('view-ipad').classList.contains('hidden')) guarded(null, loadIpad);
+    if (!document.hidden && state.token && !el('view-received').classList.contains('hidden')) guarded(null, loadReceived);
+  });
+
+  el('ipad-retry-cleanup').onclick = (event) => guarded(event.currentTarget, async () => {
+    await post('/api/ipad/replace/retry', {});
+    await loadIpad();
+  });
 
   el('outbox-list').addEventListener('click', (event) => {
     const button = event.target.closest('[data-remove]');
     if (button) guarded(button, async () => { await api(`/api/ipad/outbox/${button.dataset.remove}`, {method: 'DELETE'}); await Promise.all([loadIpad(), loadLibrary()]); });
   });
-  el('outbox-clear').addEventListener('click', () => guarded(el('outbox-clear'), async () => { await post('/api/ipad/outbox/clear'); loadIpad(); }));
-
-  el('ipad-download-all').addEventListener('click', async (event) => {
-    event.preventDefault();
-    const {items} = await api('/api/ipad/outbox?state=waiting');
-    for (const item of items) {
-      const link = document.createElement('a');
-      link.href = item.url;
-      link.download = item.file_name;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      await new Promise((resolve) => setTimeout(resolve, 900));
-    }
-    setTimeout(loadIpad, 1500);
-  });
+  el('outbox-clear').addEventListener('click', () => guarded(el('outbox-clear'), async () => {
+    if (!confirm('Clear the iPad outbox? This cancels photos waiting to download and removes sent entries from the list. Your library photos stay in place.')) return;
+    const {cleared} = await api('/api/ipad/outbox', {method: 'DELETE'});
+    await Promise.all([loadIpad(), loadLibrary()]);
+    toast(cleared ? `Cleared ${plural(cleared, 'outbox entry', 'outbox entries')}` : 'The iPad outbox is already empty');
+  }));
 
   el('ipad-upload').addEventListener('change', async (event) => {
     const files = [...event.target.files];
@@ -2373,10 +2527,6 @@
     loadIpad();
     loadLibrary();
   });
-
-  document.querySelectorAll('[data-copy]').forEach((button) => button.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(el(button.dataset.copy).textContent); toast('Copied'); } catch { toast('Copy failed; select the text instead', true); }
-  }));
 
   // -- Cloud --------------------------------------------------------------------------------------
 

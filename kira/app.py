@@ -75,6 +75,9 @@ class KiraApp:
 
     def close(self) -> None:
         try:
-            self.web.close()
+            self.outbox.close()
         finally:
-            self.library.close()
+            try:
+                self.web.close()
+            finally:
+                self.library.close()
