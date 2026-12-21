@@ -135,6 +135,11 @@ def stem_key(name: str) -> str:
     return APPLE_VARIANT.sub(r"\1_\3", match_key(base_stem(name) + ".x"))
 
 
+def _camera_stem(stem: str) -> str:
+    """The stem without the -2, -3 suffixes added when a name was already taken."""
+    return re.sub(r"(?:-\d+)+$", "", stem)
+
+
 def apple_variant(name: str) -> str:
     """'E', 'O' or 'A' for an iPhone export's edit, adjustments or archive name, else ''."""
     found = APPLE_VARIANT.match(base_stem(name))
@@ -1149,9 +1154,24 @@ class Library:
                 if photo["id"] in hints
             ]
         elif not metadata.get("capture_time"):
-            pool = [(shoot, photo) for photo in shoot["photos"].values() if photo.get("kind", "photo") == "photo"]
+            pool = [
+                (shoot, photo)
+                for photo in shoot["photos"].values()
+                if photo.get("kind", "photo") == "photo"
+                and any(record["role"] in MEDIA_ROLES for record in photo["files"])
+            ]
         else:
-            return {"action": "new", "role": "edit" if metadata.get("edited") else "original"}
+            # A dated file can still be a version of a same-named photo whose own file had no capture time.
+            pool = [
+                (shoot, photo)
+                for photo in shoot["photos"].values()
+                if photo.get("kind", "photo") == "photo"
+                and not photo["capture"].get("time")
+                and any(record["role"] in MEDIA_ROLES for record in photo["files"])
+                and name_key in self._stem_keys(photo)
+            ]
+            if not pool:
+                return {"action": "new", "role": "edit" if metadata.get("edited") else "original"}
 
         named = [pair for pair in pool if name_key in self._stem_keys(pair[1])]
         if len(named) == 1:
@@ -1774,7 +1794,7 @@ class Library:
         report = {"added": [], "changed": [], "missing": [], "waiting": [], "regrouped": []}
         with self.lock:
             shoot = self.shoot(shoot_id)
-            report["regrouped"] = self._regroup_apple_exports(shoot)
+            report["regrouped"] = self._regroup_legacy(shoot)
             tracked: dict[Path, tuple[dict | None, dict]] = {}
             for photo in shoot["photos"].values():
                 for record in photo["files"]:
@@ -1853,6 +1873,99 @@ class Library:
         self._flush(set(self.shoots))
         return report
 
+    def _regroup_legacy(self, shoot: dict) -> list[str]:
+        """Bring photos filed by older Kira versions in line with today's rules."""
+        regrouped = []
+        for photo in list(shoot["photos"].values()):
+            if not photo["files"] and not photo.get("final") and not photo.get("tags"):
+                # Older versions trashed a photo's last file but kept its entry, which then blocked the name.
+                del shoot["photos"][photo["id"]]
+                regrouped.append(photo["stem"])
+        regrouped += self._regroup_apple_exports(shoot)
+        for photo in list(shoot["photos"].values()):
+            media = [record for record in photo["files"] if record["role"] in MEDIA_ROLES]
+            if photo.get("kind", "photo") != "photo" or not media or any(r["role"] == "original" for r in media):
+                continue
+            # Edits that arrived with capture metadata, apart from an original that had none.
+            keys = self._stem_keys(photo) - {stem_key(photo["stem"] + ".x")}
+            captured = photo["capture"].get("time")
+            owners = [
+                other
+                for other in shoot["photos"].values()
+                if other is not photo
+                and other.get("kind", "photo") == "photo"
+                and any(record["role"] == "original" for record in other["files"])
+                and stem_key(other["stem"] + ".x") in keys
+                and (not captured or other["capture"].get("time", captured) == captured)
+            ]
+            if len(owners) == 1:
+                self._fold_photo(shoot, photo, owners[0])
+                regrouped.append(photo["stem"])
+        captures: dict[tuple, list[dict]] = {}
+        for photo in shoot["photos"].values():
+            capture = photo["capture"]
+            if photo.get("kind", "photo") == "photo" and capture.get("time"):
+                key = (capture["time"], capture.get("subsec"), capture.get("model"), _camera_stem(photo["stem"]))
+                captures.setdefault(key, []).append(photo)
+        for pair in captures.values():
+            # A RAW and its JPEG that older versions filed as two photos.
+            formats = [{format_group(r["name"]) for r in photo["files"] if r["role"] == "original"} for photo in pair]
+            if len(pair) != 2 or not all(formats) or formats[0] & formats[1] or "raw" not in formats[0] | formats[1]:
+                continue
+            source, target = sorted(
+                pair, key=lambda photo: (photo["stem"] == _camera_stem(photo["stem"]), -len(photo["stem"]))
+            )
+            self._fold_photo(shoot, source, target, originals=True)
+            regrouped.append(source["stem"])
+        taken = self._shoot_stems(shoot)
+        for photo in list(shoot["photos"].values()):
+            # Leftover entries pushed re-imports to names like DSC02968-2-2; the camera name is free again.
+            old = photo["stem"]
+            wanted = _camera_stem(old)
+            if wanted == old or wanted.casefold() in taken:
+                continue
+            if any(
+                _camera_stem(Path(record.get("original_name", "")).stem).casefold() == wanted.casefold()
+                for record in photo["files"]
+                if record["role"] in MEDIA_ROLES
+            ) and self._rename_stem(shoot, photo, wanted):
+                taken.discard(old.casefold())
+                taken.add(wanted.casefold())
+                regrouped.append(old)
+        if regrouped:
+            self._touch(shoot)
+        return regrouped
+
+    def _rename_stem(self, shoot: dict, photo: dict, stem: str) -> bool:
+        """Rename a photo and its files to a new stem in place; False if a target name is in use."""
+        old = photo["stem"]
+        plan, renamed = [], []
+        for record in photo["files"]:
+            name = self._renamed_for_stem(record["name"], old, stem)
+            if name == record["name"]:
+                continue
+            renamed.append((record, name))
+            if not record.get("missing"):
+                path = self.file_path(shoot, photo, record)
+                if path.with_name(name).exists():
+                    return False
+                plan.append((path, path.with_name(name), record["role"] in READ_ONLY_ROLES))
+        self._move_group(plan, old)
+        for record, name in renamed:
+            old_name = record["name"]
+            record["name"] = name
+            known = self.by_sha.get(record["sha256"])
+            if known and known[1] == photo["id"]:
+                self.by_sha[record["sha256"]] = (shoot["id"], photo["id"], name)
+            self.state.execute(
+                "UPDATE outbox SET file_name=? WHERE photo_id=? AND file_name=?", (name, photo["id"], old_name)
+            )
+        if photo.get("final"):
+            photo["final"] = self._renamed_for_stem(photo["final"], old, stem)
+        photo["stem"] = stem
+        self._touch(shoot)
+        return True
+
     def _regroup_apple_exports(self, shoot: dict) -> list[str]:
         """Fold iPhone edits and adjustment files that older imports filed on their own into their photo."""
         owners: dict[str, list[dict]] = {}
@@ -1898,15 +2011,20 @@ class Library:
             self._touch(shoot)
         return regrouped
 
-    def _fold_photo(self, shoot: dict, source: dict, target: dict) -> None:
-        """Turn every file of ``source`` into a version of ``target``, then drop ``source``."""
+    def _fold_photo(self, shoot: dict, source: dict, target: dict, *, originals: bool = False) -> None:
+        """Turn every file of ``source`` into a version of ``target``, then drop ``source``.
+
+        ``originals`` keeps the originals as originals: the other half of a RAW + JPEG pair.
+        """
         edit = max((int(record.get("edit", 0)) for record in target["files"]), default=0)
         copies = sum(1 for record in target["files"] if record["role"] == "copy")
         has_live = any(record["role"] == "live" for record in target["files"])
         plan, renamed = [], []
         for record in source["files"]:
             role, number, extension = record["role"], None, Path(record["name"]).suffix.lower()
-            if role in {"original", "edit"} or (role == "live" and has_live):
+            if originals and role not in {"edit", "copy"}:
+                name = self._renamed_for_stem(record["name"], source["stem"], target["stem"])
+            elif role in {"original", "edit"} or (role == "live" and has_live):
                 edit += 1
                 role, number, name = "edit", edit, f"{target['stem']}_edit{edit}{extension}"
             elif role == "copy":
@@ -1948,6 +2066,9 @@ class Library:
         if captured:
             self.by_time.get(captured, set()).discard((shoot["id"], source["id"]))
         del shoot["photos"][source["id"]]
+        if captured and not target["capture"].get("time"):
+            target["capture"] = dict(source["capture"])
+            self._index_time(shoot, target)
 
     def _overwritten(self, shoot: dict, photo: dict, record: dict, path: Path, digest: str) -> None:
         """An editor saved over a tracked file: keep the new bytes as a new edit."""
