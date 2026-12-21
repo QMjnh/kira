@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import struct
 import tempfile
 import threading
 import time
@@ -26,6 +27,7 @@ from kira.gphotos import google_hash_of
 from kira.gpindex import dedup_key_of
 from kira.library import Library
 from kira.main import STATIC_ROOT
+from kira.metadata import read_metadata
 from kira.tasks import Task
 
 
@@ -1117,6 +1119,135 @@ class LibraryWorkflowTest(unittest.TestCase):
             finally:
                 self.token = token
         self.assertEqual(caught.exception.code, 401)
+
+    def test_corrupt_exif_falls_back_to_xmp_and_files_as_edit(self) -> None:
+        def jpeg_with_app1(path: Path, segments: list[bytes]) -> Path:
+            buf = BytesIO()
+            Image.new("RGB", (64, 48), (120, 80, 40)).save(buf, "JPEG", quality=90)
+            raw = buf.getvalue()
+            injected = b"".join(b"\xff\xe1" + struct.pack(">H", len(seg) + 2) + seg for seg in segments)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw[:2] + injected + raw[2:])
+            return path
+
+        def corrupt_exif() -> bytes:
+            exif = Image.Exif()
+            exif[271] = "\x06"
+            exif[272] = "\x00\x00\x00"
+            detail = exif.get_ifd(0x8769)
+            detail[36867] = "\x06\x00\x03\x01"
+            detail[36881] = "\x06"
+            detail[37521] = "163"
+            return b"Exif\x00\x00" + exif.tobytes().removeprefix(b"Exif\x00\x00")
+
+        adobe_xmp = (
+            b"http://ns.adobe.com/xap/1.0/\x00"
+            b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            b'<rdf:Description xmp:CreatorTool="Adobe Lightroom 12.0.11 (iOS)" '
+            b'xmp:CreateDate="2026-12-03T16:59:55.163-07:00" '
+            b'xmp:ModifyDate="2026-12-20T16:08:49+07:00">'
+            b"<xmpMM:DerivedFrom/></rdf:Description></rdf:RDF></x:xmpmeta>"
+        )
+        apple_xmp = (
+            b"http://ns.adobe.com/xap/1.0/\x00"
+            b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            b'<rdf:Description xmp:CreateDate="2026-12-03T16:59:55-07:00"/>'
+            b"</rdf:RDF></x:xmpmeta>"
+        )
+
+        # Adobe XMP followed by Apple XMP (without sub-seconds) must keep subsec, offset, software, and reject garbage.
+        export = jpeg_with_app1(self.temp / "IMG_2023.JPG", [corrupt_exif(), adobe_xmp, apple_xmp])
+        meta = read_metadata(export)
+        self.assertEqual(meta["capture_time"], "2026:12:03 16:59:55")
+        self.assertEqual(meta["subsec"], "163")
+        self.assertEqual(meta["offset"], "-07:00")
+        self.assertEqual(meta["software"], "Adobe Lightroom 12.0.11 (iOS)")
+        self.assertEqual((meta["make"], meta["model"], meta["edited"]), ("", "", True))
+
+        # Reversed packet order (Apple first, Adobe second) without EXIF subsec must still recover XMP sub-seconds.
+        no_subsec_exif = Image.Exif()
+        no_subsec_exif.get_ifd(0x8769)[36867] = "\x06"
+        reversed_export = jpeg_with_app1(self.temp / "IMG_2024.JPG", [no_subsec_exif.tobytes(), apple_xmp, adobe_xmp])
+        self.assertEqual(read_metadata(reversed_export)["subsec"], "163")
+
+        # Valid EXIF capture_time still takes precedence over a differing XMP CreateDate, while invalid offsets drop.
+        good_exif = Image.Exif()
+        good_exif[271] = "Apple"
+        good_exif[272] = "iPhone 15 Pro"
+        good_exif.get_ifd(0x8769)[36867] = "2026:11:01 10:00:00"
+        good_exif.get_ifd(0x8769)[36881] = "+99:00"
+        valid_file = jpeg_with_app1(self.temp / "valid.JPG", [good_exif.tobytes(), adobe_xmp])
+        valid_meta = read_metadata(valid_file)
+        self.assertEqual((valid_meta["capture_time"], valid_meta["offset"]), ("2026:11:01 10:00:00", ""))
+
+        # Ingesting the renamed corrupt-EXIF export with a wrong Google provenance date attaches it as an edit.
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        orig = self.card / "IMG_8495.JPG"
+        exif = Image.Exif()
+        exif[271], exif[272] = "Apple", "iPhone 15 Pro"
+        exif.get_ifd(0x8769)[36867] = "2026:12:03 16:59:55"
+        exif.get_ifd(0x8769)[37521] = "163"
+        exif.get_ifd(0x8769)[36881] = "-07:00"
+        orig.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 48), (20, 40, 60)).save(orig, "JPEG", quality=92, exif=exif.tobytes())
+        shoot_id = self.import_card("Sydney")["shoot_id"]
+
+        result = self.app.library.ingest_file(
+            export,
+            shoot_id,
+            source_kind="gphotos",
+            original_name="IMG_2023.JPG",
+            provenance={"capture_time": "2026:12:20 16:08:49"},
+        )
+        self.assertEqual((result["status"], result["file"]), ("edit", "IMG_8495_edit1.jpg"))
+
+    def test_google_photos_matches_renamed_photo_by_unique_time_and_subsec(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        for name, taken, subsec, seed in (
+            ("QSCY1514.JPG", "2026:06:22 14:07:30", "778", 1),
+            ("DUP_A.JPG", "2026:06:22 15:00:00", "250", 2),
+            ("DUP_B.JPG", "2026:06:22 15:00:00", "250", 3),
+        ):
+            path = self.card / name
+            exif = Image.Exif()
+            exif[271], exif[272] = "Apple", "iPhone 15 Pro"
+            exif.get_ifd(0x8769)[36867] = taken
+            exif.get_ifd(0x8769)[37521] = subsec
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (64, 48), (seed * 50, 90, 120)).save(path, "JPEG", quality=92, exif=exif.tobytes())
+        self.import_card("Phone")
+
+        def gp(key, name, local_time, taken_ms, *, video=False):
+            return {
+                "media_key": key,
+                "dedup_key": f"d-{key}",
+                "taken_ms": taken_ms,
+                "local_time": local_time,
+                "thumbnail_url": "",
+                "width": 64,
+                "height": 48,
+                "video": video,
+                "archived": False,
+                "owned": True,
+                "file_name": name,
+                "size": 123,
+                "original_quality": True,
+            }
+
+        items = [
+            gp("renamed", "52B4749C-UUID.HEIC", "2026:06:22 14:07:30", 1782137250778),
+            gp("zero_ms", "OTHER.JPG", "2026:06:22 14:07:30", 1782137250000),
+            gp("video", "CLIP.MOV", "2026:06:22 14:07:30", 1782137250778, video=True),
+            gp("ambig", "AMBIG.JPG", "2026:06:22 15:00:00", 1782140400250),
+        ]
+        counts = self.app.gphotos_index._match(items)
+        by_key = {item["media_key"]: item for item in items}
+        self.assertEqual(counts, {"library": 0, "similar": 1, "missing": 3})
+        self.assertEqual(by_key["renamed"]["status"], "similar")
+        self.assertEqual(json.loads(by_key["renamed"]["match"])["file"], "QSCY1514.JPG")
+        self.assertEqual(by_key["zero_ms"]["status"], "missing")
+        self.assertEqual(by_key["video"]["status"], "missing")
+        self.assertEqual(by_key["ambig"]["status"], "missing")
 
 
 if __name__ == "__main__":

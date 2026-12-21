@@ -8,6 +8,7 @@ HEIC and QuickTime video. It also extracts the JPEG preview embedded in a RAW.
 
 from __future__ import annotations
 
+import html
 import os
 import re
 import struct
@@ -44,6 +45,18 @@ _PHONE_MAKES = re.compile(
     re.IGNORECASE,
 )
 _QUICKTIME_LOCAL = re.compile(rb"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?([+-]\d\d:?\d\d|Z)")
+_CAPTURE_TIME_RE = re.compile(r"\d{4}:\d\d:\d\d \d\d:\d\d:\d\d")
+_OFFSET_RE = re.compile(r"^(?:([+-])(\d\d):?(\d\d)|Z)$")
+_SUBSEC_RE = re.compile(r"^\d{1,9}$")
+_XMP_DATETIME_RE = re.compile(r"^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$")
+_XMP_DATE_TAGS = ("exif:DateTimeOriginal", "photoshop:DateCreated", "xmp:CreateDate")
+_XMP_PROP_PATTERNS = {
+    tag: (
+        re.compile(rf"""\b{re.escape(tag)}\s*=\s*(?:"([^"]+)"|'([^']+)')"""),
+        re.compile(rf"""<{re.escape(tag)}\b[^>]*>([^<]+)</{re.escape(tag)}>"""),
+    )
+    for tag in (*_XMP_DATE_TAGS, "xmp:CreatorTool", "tiff:Make", "tiff:Model")
+}
 
 
 def file_kind(path: Path | str) -> str:
@@ -161,6 +174,97 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _clean_text(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+        return ""
+    return cleaned
+
+
+def _valid_capture_time(value: str) -> str:
+    cleaned = value.strip()
+    # Cameras with an unset clock and tools that write a zero timestamp give years before 1980.
+    if not _CAPTURE_TIME_RE.fullmatch(cleaned) or cleaned < "1980":
+        return ""
+    try:
+        datetime.strptime(cleaned, "%Y:%m:%d %H:%M:%S")
+    except ValueError:
+        return ""
+    return cleaned
+
+
+def _valid_offset(value: str) -> str:
+    cleaned = value.strip()
+    match = _OFFSET_RE.fullmatch(cleaned)
+    if not match:
+        return ""
+    if cleaned == "Z":
+        return cleaned
+    hours, minutes = int(match.group(2)), int(match.group(3))
+    if hours > 14 or minutes > 59 or (hours == 14 and minutes > 0):
+        return ""
+    return cleaned
+
+
+def _valid_subsec(value: str) -> str:
+    cleaned = value.strip()
+    return cleaned if _SUBSEC_RE.fullmatch(cleaned) else ""
+
+
+def _xmp_value(text: str, tag: str) -> str:
+    attr_re, elem_re = _XMP_PROP_PATTERNS[tag]
+    match = attr_re.search(text)
+    if match:
+        return html.unescape((match.group(1) or match.group(2) or "").strip())
+    match = elem_re.search(text)
+    if match:
+        return html.unescape(match.group(1).strip())
+    return ""
+
+
+def _parse_xmp_datetime(value: str) -> tuple[str, str, str]:
+    match = _XMP_DATETIME_RE.fullmatch(value.strip())
+    if not match:
+        return "", "", ""
+    year, month, day, hour, minute, second, subsec, offset = match.groups()
+    capture_time = _valid_capture_time(f"{year}:{month}:{day} {hour}:{minute}:{second}")
+    if not capture_time:
+        return "", "", ""
+    return capture_time, _valid_subsec(subsec or ""), _valid_offset(offset or "")
+
+
+def _parse_xmp(packet: bytes | str, metadata: dict, xmp: dict) -> None:
+    """Extract edit markers and fallback capture metadata from an XMP packet."""
+    raw = packet.encode("utf-8", "replace") if isinstance(packet, str) else packet
+    if any(mark in raw for mark in _EDIT_XMP_MARKERS):
+        metadata["edited"] = True
+    text = packet if isinstance(packet, str) else raw.decode("utf-8", "replace")
+    for tag in _XMP_DATE_TAGS:
+        raw_date = _xmp_value(text, tag)
+        if not raw_date:
+            continue
+        capture_time, subsec, offset = _parse_xmp_datetime(raw_date)
+        if not capture_time:
+            continue
+        if not xmp.get("capture_time"):
+            xmp["capture_time"] = capture_time
+            if subsec:
+                xmp["subsec"] = subsec
+            if offset:
+                xmp["offset"] = offset
+        elif xmp["capture_time"] == capture_time:
+            # A file can carry multiple XMP packets (e.g. Adobe + Apple); keep sub-seconds and offset.
+            if subsec and not xmp.get("subsec"):
+                xmp["subsec"] = subsec
+            if offset and not xmp.get("offset"):
+                xmp["offset"] = offset
+    for field, tag in (("software", "xmp:CreatorTool"), ("make", "tiff:Make"), ("model", "tiff:Model")):
+        if not xmp.get(field):
+            value = _clean_text(_xmp_value(text, tag))
+            if value:
+                xmp[field] = value
+
+
 def _number(value: object) -> int:
     return value if isinstance(value, int) else 0
 
@@ -213,8 +317,8 @@ def _read_tiff(handle: BinaryIO, base: int, size: int, metadata: dict, previews:
             previews.append((base + strips[0], counts[0]))
 
 
-def _read_jpeg(handle: BinaryIO, size: int, metadata: dict) -> None:
-    """Walk JPEG segments for EXIF, XMP edit markers and the frame size."""
+def _read_jpeg(handle: BinaryIO, size: int, metadata: dict, xmp: dict) -> None:
+    """Walk JPEG segments for EXIF, XMP metadata and the frame size."""
     handle.seek(0)
     if handle.read(2) != b"\xff\xd8":
         return
@@ -241,9 +345,7 @@ def _read_jpeg(handle: BinaryIO, size: int, metadata: dict) -> None:
                     pass
             elif head.startswith(b"http://ns.adobe.com/xap/1.0/"):
                 handle.seek(start)
-                packet = handle.read(length - 2)
-                if any(mark in packet for mark in _EDIT_XMP_MARKERS):
-                    metadata["edited"] = True
+                _parse_xmp(handle.read(length - 2), metadata, xmp)
         elif 0xC0 <= code <= 0xCF and code not in {0xC4, 0xC8, 0xCC}:
             frame = handle.read(5)
             if len(frame) == 5:
@@ -253,8 +355,8 @@ def _read_jpeg(handle: BinaryIO, size: int, metadata: dict) -> None:
         position = start + length - 2
 
 
-def _scan_for_exif(handle: BinaryIO, size: int, metadata: dict) -> None:
-    """Find an EXIF block inside a container (HEIC, RAF, ...) by its signature."""
+def _scan_for_exif(handle: BinaryIO, size: int, metadata: dict, xmp: dict) -> None:
+    """Find EXIF and XMP blocks inside a container (HEIC, RAF, ...) by their signatures."""
     handle.seek(0)
     data = handle.read(min(size, _SCAN_LIMIT))
     for match in re.finditer(rb"Exif\x00\x00(?:II\x2a\x00|MM\x00\x2a)", data):
@@ -262,8 +364,15 @@ def _scan_for_exif(handle: BinaryIO, size: int, metadata: dict) -> None:
             _read_tiff(handle, match.start() + 6, size, metadata, [])
         except (ValueError, struct.error):
             continue
-        if metadata["capture_time"] or metadata["model"]:
-            return
+        if _valid_capture_time(metadata["capture_time"]) or _clean_text(metadata["model"]):
+            break
+    pos = 0
+    while (start := data.find(b"<x:xmpmeta", pos)) != -1:
+        end = data.find(b"</x:xmpmeta>", start)
+        if end == -1:
+            break
+        _parse_xmp(data[start : end + 12], metadata, xmp)
+        pos = end + 12
 
 
 def _atoms(handle: BinaryIO, start: int, end: int):
@@ -317,11 +426,28 @@ def _read_quicktime(handle: BinaryIO, size: int, metadata: dict) -> None:
         return
 
 
-def _finish(metadata: dict) -> dict:
-    time = metadata["capture_time"]
-    # Cameras with an unset clock and tools that write a zero timestamp give years before 1980.
-    if not re.fullmatch(r"\d{4}:\d\d:\d\d \d\d:\d\d:\d\d", time) or time < "1980":
-        metadata["capture_time"] = ""
+def _finish(metadata: dict, xmp: dict | None = None) -> dict:
+    metadata["capture_time"] = _valid_capture_time(metadata["capture_time"])
+    metadata["subsec"] = _valid_subsec(metadata["subsec"])
+    metadata["offset"] = _valid_offset(metadata["offset"])
+    for field in ("make", "model", "software"):
+        metadata[field] = _clean_text(metadata[field])
+    if xmp:
+        xmp_time = xmp.get("capture_time", "")
+        if not metadata["capture_time"] and xmp_time:
+            metadata["capture_time"] = xmp_time
+            if not metadata["subsec"] and xmp.get("subsec"):
+                metadata["subsec"] = xmp["subsec"]
+            if not metadata["offset"] and xmp.get("offset"):
+                metadata["offset"] = xmp["offset"]
+        elif metadata["capture_time"] and metadata["capture_time"] == xmp_time:
+            if not metadata["subsec"] and xmp.get("subsec"):
+                metadata["subsec"] = xmp["subsec"]
+            if not metadata["offset"] and xmp.get("offset"):
+                metadata["offset"] = xmp["offset"]
+        for field in ("make", "model", "software"):
+            if not metadata[field] and xmp.get(field):
+                metadata[field] = xmp[field]
     software = metadata["software"]
     if EDITOR_SOFTWARE.search(software):
         metadata["edited"] = True
@@ -339,6 +465,7 @@ def read_metadata(path: Path) -> dict:
     if kind not in {"photo", "video"}:
         return metadata
     suffix = path.suffix.casefold()
+    xmp: dict[str, str] = {}
     try:
         size = path.stat().st_size
         with path.open("rb") as handle:
@@ -346,20 +473,20 @@ def read_metadata(path: Path) -> dict:
             if kind == "video":
                 _read_quicktime(handle, size, metadata)
             elif head[:2] == b"\xff\xd8":
-                _read_jpeg(handle, size, metadata)
+                _read_jpeg(handle, size, metadata, xmp)
             elif head[:2] in {b"II", b"MM"}:
                 _read_tiff(handle, 0, size, metadata, [])
             elif suffix in HEIF_EXTENSIONS or suffix in RAW_EXTENSIONS or head[4:8] == b"ftyp":
-                _scan_for_exif(handle, size, metadata)
+                _scan_for_exif(handle, size, metadata, xmp)
             else:
-                _read_with_pillow(path, metadata)
+                _read_with_pillow(path, metadata, xmp)
     except (OSError, ValueError, struct.error):
         pass
-    return _finish(metadata)
+    return _finish(metadata, xmp)
 
 
-def _read_with_pillow(path: Path, metadata: dict) -> None:
-    """PNG, WebP and AVIF keep EXIF in container chunks that Pillow already parses."""
+def _read_with_pillow(path: Path, metadata: dict, xmp: dict) -> None:
+    """PNG, WebP and AVIF keep EXIF and XMP in container chunks that Pillow already parses."""
     from PIL import Image
 
     try:
@@ -372,6 +499,11 @@ def _read_with_pillow(path: Path, metadata: dict) -> None:
             detail = exif.get_ifd(0x8769)
             metadata["capture_time"] = str(detail.get(0x9003) or detail.get(0x9004) or "").strip("\x00 ")
             metadata["subsec"] = str(detail.get(0x9291) or "").strip("\x00 ")
+            metadata["offset"] = str(detail.get(0x9011) or "").strip("\x00 ")
+            for key in ("XML:com.adobe.xmp", "xmp"):
+                packet = image.info.get(key)
+                if isinstance(packet, (bytes, str)) and packet:
+                    _parse_xmp(packet, metadata, xmp)
     except Exception:  # noqa: BLE001 - any undecodable image simply has no metadata
         return
 

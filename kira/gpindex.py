@@ -48,6 +48,15 @@ def dedup_key_of(google_hash: str) -> str:
     return base64.urlsafe_b64encode(base64.b64decode(google_hash)).decode("ascii").rstrip("=")
 
 
+def _subsec_ms(value: object) -> int | None:
+    """Convert an EXIF sub-second string (e.g. '874' or '5') into non-zero milliseconds."""
+    text = str(value or "").strip()
+    if not text.isdigit():
+        return None
+    ms = int(text.ljust(3, "0")[:3])
+    return ms if ms else None
+
+
 class GooglePhotosIndex:
     def __init__(self, library: Library, photos: PhotosSync) -> None:
         self.library = library
@@ -61,7 +70,7 @@ class GooglePhotosIndex:
     def _repair_cached_times(self) -> None:
         """Recover the original millisecond offset from legacy wall times, without a network scan."""
         rows = self.state.execute(
-            """SELECT media_key, file_name, status, match, taken_ms,
+            """SELECT media_key, file_name, status, match, taken_ms, video,
                       CAST(strftime('%s', replace(substr(local_time,1,10), ':', '-') || substr(local_time,11))
                            AS INTEGER) - taken_ms / 1000 AS delta
                FROM gp_items WHERE abs(delta) > 86400 AND abs(delta) <= 50400000 AND delta % 60000 = 0"""
@@ -69,6 +78,7 @@ class GooglePhotosIndex:
         if not rows:
             return
         by_name = self._by_name()
+        by_time_subsec = self._by_time_subsec()
         updates = []
         for row in rows:
             # The old code added offset milliseconds as seconds and dropped sub-seconds.
@@ -77,7 +87,14 @@ class GooglePhotosIndex:
                 continue
             status, match = row["status"], row["match"]
             if status in ("missing", "similar"):
-                where = self._same_shot(by_name, row["file_name"], local_time)
+                where = self._same_shot(
+                    by_name,
+                    row["file_name"],
+                    local_time,
+                    by_time_subsec=by_time_subsec,
+                    taken_ms=row["taken_ms"],
+                    video=bool(row["video"]),
+                )
                 status, match = ("similar", json.dumps(where)) if where else ("missing", None)
             updates.append((local_time, status, match, row["media_key"]))
         self.state.executemany("UPDATE gp_items SET local_time=?, status=?, match=? WHERE media_key=?", updates)
@@ -176,28 +193,70 @@ class GooglePhotosIndex:
                         by_name.setdefault(match_key(name), []).append((shoot, photo, record))
         return by_name
 
-    def _same_shot(self, by_name: dict, name: str | None, local_time: str | None) -> dict | None:
-        if not name or not local_time:
+    def _by_time_subsec(self) -> dict[tuple[str, int], list[tuple]]:
+        by_time_subsec: dict[tuple[str, int], list[tuple]] = {}
+        with self.library.lock:
+            for shoot in self.library.shoots.values():
+                for photo in shoot["photos"].values():
+                    if photo.get("kind", "photo") != "photo":
+                        continue
+                    capture = photo.get("capture") or {}
+                    captured = capture.get("time") or ""
+                    ms = _subsec_ms(capture.get("subsec"))
+                    if not captured or ms is None:
+                        continue
+                    records = [
+                        record
+                        for record in photo["files"]
+                        if not record.get("missing") and record["role"] in LINKABLE_ROLES
+                    ]
+                    if not records:
+                        continue
+                    final = self.library.effective_final(photo)
+                    chosen = next((r for r in records if r["name"] == final), None) or next(
+                        (r for r in records if r["role"] == "original"), records[0]
+                    )
+                    by_time_subsec.setdefault((captured, ms), []).append((shoot, photo, chosen))
+        return by_time_subsec
+
+    def _same_shot(
+        self,
+        by_name: dict,
+        name: str | None,
+        local_time: str | None,
+        *,
+        by_time_subsec: dict | None = None,
+        taken_ms: int | None = None,
+        video: bool = False,
+    ) -> dict | None:
+        if not local_time:
             return None
-        key = match_key(name)
-        # An _Original suffix is a same-shot hint only, never proof of identical bytes.
-        # Prefer the actual stem, then the closest capture and matching file type.
-        for stem in dict.fromkeys((key, key.removesuffix("_original"))):
-            if not stem or stem not in by_name:
-                continue
-            taken = _capture_seconds(local_time)
-            if taken is None:
-                return None
-            matches = {}
-            for shoot, photo, record in by_name[stem]:
-                captured = _capture_seconds(photo["capture"].get("time") or "")
-                if captured is None or abs(taken - captured) > SAME_SHOT_SECONDS:
+        if name:
+            key = match_key(name)
+            # An _Original suffix is a same-shot hint only, never proof of identical bytes.
+            # Prefer the actual stem, then the closest capture and matching file type.
+            for stem in dict.fromkeys((key, key.removesuffix("_original"))):
+                if not stem or stem not in by_name:
                     continue
-                rank = (abs(taken - captured), Path(name).suffix.lower() != Path(record["name"]).suffix.lower())
-                matches.setdefault(rank, {})[(shoot["id"], photo["id"])] = (shoot, photo, record)
-            if matches:
-                best = matches[min(matches)]
-                return self._where(*next(iter(best.values())), "same_shot") if len(best) == 1 else None
+                taken = _capture_seconds(local_time)
+                if taken is None:
+                    return None
+                matches = {}
+                for shoot, photo, record in by_name[stem]:
+                    captured = _capture_seconds(photo["capture"].get("time") or "")
+                    if captured is None or abs(taken - captured) > SAME_SHOT_SECONDS:
+                        continue
+                    rank = (abs(taken - captured), Path(name).suffix.lower() != Path(record["name"]).suffix.lower())
+                    matches.setdefault(rank, {})[(shoot["id"], photo["id"])] = (shoot, photo, record)
+                if matches:
+                    best = matches[min(matches)]
+                    return self._where(*next(iter(best.values())), "same_shot") if len(best) == 1 else None
+        if not video and by_time_subsec and taken_ms is not None:
+            ms = int(taken_ms) % 1000
+            if ms:
+                candidates = by_time_subsec.get((local_time, ms))
+                if candidates and len(candidates) == 1:
+                    return self._where(*candidates[0], "same_shot")
         return None
 
     def _match(self, items: list[dict], task=None) -> dict:
@@ -266,12 +325,20 @@ class GooglePhotosIndex:
                     if hit["media_key"] == item["media_key"] and item["media_key"] not in found:
                         found[item["media_key"]] = self._where(*entry, "exact")
 
-        # 3. Same capture under the same name, other bytes.
+        # 3. Same capture under the same name (or unique capture time + sub-second), other bytes.
         by_name = self._by_name()
+        by_time_subsec = self._by_time_subsec()
         counts = dict.fromkeys(STATUSES, 0)
         for item in items:
             key = item["media_key"]
-            where = found.get(key) or self._same_shot(by_name, item.get("file_name"), item.get("local_time"))
+            where = found.get(key) or self._same_shot(
+                by_name,
+                item.get("file_name"),
+                item.get("local_time"),
+                by_time_subsec=by_time_subsec,
+                taken_ms=item.get("taken_ms"),
+                video=bool(item.get("video")),
+            )
             status = "library" if key in found else "similar" if where else "missing"
             counts[status] += 1
             item["status"] = status
