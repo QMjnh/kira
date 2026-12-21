@@ -1,114 +1,252 @@
-# Kira
+<p align="center">
+  <img src="media/kira_banner.png" alt="Kira sits between capture, editing, cloud sync, and archive, connecting the tools you already use" width="100%">
+</p>
 
-Editing photos should not feel like moving house.
+<h1 align="center">Kira</h1>
 
-Right now, the workflow often looks like this:
+<p align="center">
+  <strong>Connect your camera, phone, PC, and cloud.</strong><br>
+  Import, dedupe, and organize photos, edit in any app, keep every version, and verify every backup, using the apps and storage you already have.
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#what-kira-does">Features</a> ·
+  <a href="#how-a-shoot-folder-looks">Folder Layout</a> ·
+  <a href="#a-shoot-end-to-end">Workflow</a> ·
+  <a href="#ipad-editing--shortcuts">iPad &amp; Shortcuts</a> ·
+  <a href="#google-drive--google-photos">Cloud Sync</a> ·
+  <a href="#keyboard-shortcuts">Shortcuts</a> ·
+  <a href="ARCHITECTURE.md">Architecture</a>
+</p>
+
+---
+
+## Why Kira?
+
+Your photos already pass through a camera, a phone, an editor, an iPad, and a couple of clouds. Every hop is a manual copy, and you end up with `final-final-2.jpg` scattered across five folders and two drives.
+
+Kira doesn't ask you to move into a new app. **Keep shooting, editing, and backing up where you do now.** Kira is the helper in the middle: it carries files between those tools, sorts everything that arrives into **one plain folder per shoot on your PC**, and keeps the clouds in step:
 
 ```text
-SD card → desktop → external drive → Google Drive → iPad → Lightroom
-      → Google Drive → desktop → another folder → who knows
+Camera card / local folder ─┐                                         ┌─ Google Drive (verified per-shoot ZIPs)
+Google Photos (import) ─────┼─► Kira Library (one folder per shoot) ──┼─ Google Photos (Finals albums & clean-up)
+iPad / desktop edits ───────┘      originals + edits side by side     └─ Optional SD card backup ZIPs
 ```
 
-Every arrow makes another copy. Soon there are originals, selects, exports, "final" exports, and `final-final-2` exports spread across several devices, and nobody is quite sure which version is the real one — or whether it is safe to delete anything.
+You keep your editor (Lightroom, Apple Photos, anything that reads files), your clouds, and your folders. Kira just removes the copying between them.
 
-Kira replaces that with **one library** and lets files arrive by any route:
+You never have to tell Kira what a file is. It matches exact bytes, capture metadata, and visual identity to file RAW+JPEG pairs, edits, and recompressed copies next to the shot they belong to. Anything uncertain waits safely in **Review** — nothing is silently overwritten or deleted.
 
-```text
-camera card ──┐                                        ┌─ Google Drive: shoot ZIPs with Finals and matching JPEGs
-phone (sync) ─┼─> Kira library (one folder per shoot) ─┤
-iPad edits ───┘     originals + edits side by side     └─ Google Photos: phone photos + your Finals
+> Want the full visual map of how files move across devices and cloud services? Open [`docs/photo-workflow-diagram.html`](docs/photo-workflow-diagram.html) in your browser.
+
+---
+
+## Quick Start
+
+### 1. Install prerequisites
+
+- **[Python 3.11+](https://www.python.org/downloads/windows/)** (check **Add Python to PATH** on Windows)
+- **Pillow** (required for thumbnails, previews, Quick Edit, and visual/pixel matching):
+
+```powershell
+pip install pillow
 ```
 
-You never tell Kira what a file is. It works out whether each file is new, already known, another original (RAW + JPEG), an edit, or a lower-quality copy, and files it next to the photo it belongs to. Anything it isn't sure about waits in **Review**; nothing is thrown away.
+*Optional accelerators:*
+- `pip install av` — video thumbnails (PyAV)
+- `pip install curl_cffi` — faster HTTP/2 & HTTP/3 transfers for Google Drive and Google Photos
 
-## What a shoot folder looks like
+### 2. Run Kira
 
-```text
-G:\Kira Library\2026\2026-07 NYC\
-  DSC01234.ARW            original (read-only)
-  DSC01234.JPG            original (read-only)
-  DSC01234_edit1.jpg      first edit that came back
-  DSC01234_edit2.jpg      second edit
-  DSC01234.ARW.xmp        sidecar, exact name kept
-  _rejects\               culled photos, never deleted
-  _copies\                recompressed duplicates (WhatsApp, Instagram, ...)
-  _kira.json              which version is the Final, readable without Kira
-```
-
-Versions are never overwritten or renamed. One version per photo is the **Final**: the newest edit unless you pin another.
-
-You can select all your Lightroom edits and send them again. Kira skips repeat uploads of the same edit, even if the filename or export metadata changed. It compares the full image and color profile within each photo. A crop, a color change or a different resolution still gets its own version. Existing identical edits appear once in the shoot and in **Recently received from iPad**. Kira keeps those files on disk and shows the Final when it belongs to the group.
-
-## A shoot, end to end
-
-1. **Import.** Plug in the card, open **Import** and choose **Folder or card**, pick the card folder and name the shoot. Kira copies only new files and verifies every byte. For photos and videos already in Google Photos, choose **Google Photos** under **Import**.
-2. **Cull.** Select misses and click **Reject**.
-3. **Send to iPad.** Select keepers and click **Send to iPad**. On the paired iPad, open Kira’s **iPad** page and choose **Start in**. Kira remembers this choice. Add the import shortcut for that editor and **Send to Kira** once from Safari’s Downloads list. Pick a batch size, start the import and confirm your PC. Shortcuts remembers the upload address in `Kira-Return.txt`. If the PC changes address, import again or tap **Connect for uploads**.
-   - **Lightroom** is the default for new devices. **Kira Import** puts the queued originals, including RAWs, straight into Lightroom. To keep one item in Apple Photos, select the finished images in Lightroom and use **Share → Save copy to device** once. For full size, use **Export as → JPG → Largest Available Dimensions → Save Image** instead. Include capture metadata. Continue editing in Photos if you like. This handoff works without the PC.
-   - **Apple Photos** uses **Kira Photos** to save the camera JPEG for a paired RAW and JPEG. RAW-only files stay queued. To continue in Lightroom, tap **Done → Share → Lightroom** and check that the Photos changes are visible. Lightroom exports create a new item when saved to Photos.
-4. **Send the final once.** In Apple Photos, tap **Done → Share → Send to Kira**. If you finish in Lightroom, choose **Share → Export as → JPG → Largest Available Dimensions**, include capture metadata and select **Send to Kira**. Check **Recently received from iPad**. Keep the Lightroom photo if you need its editable adjustments.
-   - **Send to both at once.** The optional **Kira + Photos** shortcut uploads new exports to Kira and saves a separate Photos item, including for files sent to Review. It skips repeats detected by Kira.
-   - **Existing Photos originals with edits already in Kira.** Install the updated **Kira Cleanup** and choose **Replace** if prompted. Tap **Update Photos** on Kira’s iPad page once to connect. After that you can also launch it from Shortcuts. Each run checks up to five camera JPEGs saved through Kira Photos in the last 60 days with a newer iPad JPEG marked Final. It looks up the filename in Photos, checks the original bytes, verifies both PC files and downloads missing edits. Favorites, hidden photos, known Live Photos and ambiguous matches are skipped.
-   - **Before removal**, the shortcut verifies both Photos items and previews only the originals. Confirm only if you are happy with the edits, which can be lower resolution. Removal affects synced iCloud Photos devices. Both files stay in Kira. Lightroom is unchanged. The iPad page counts verified pairs even if you cancel removal. Renaming or re-encoding may prevent verification. After the queue finishes, use **Recheck previous batch results** to retry. A reported save prevents a second download into Photos on retry.
-   - **Desktop editors.** Edits saved into a shoot folder are picked up with **Rescan folder**. Files dropped onto a shoot are sorted the same way.
-5. **Back up and share.** On **Cloud**, use **Back up to Drive** for shoot ZIPs. **Sync Finals** separately publishes and organizes eligible Finals in Google Photos.
-6. **Check before erasing the card.** Use **Is it safe to wipe?** to check individual source files. RAW files, videos and shots without Finals may have only one copy. Formatting also erases any backup ZIPs on the card.
-
-## Import from Google Photos
-
-On the desktop, open **Import**. The source defaults to **Google Photos**. Scan if the grid is empty. Open a month or **Every item**, then use **Not in library** for new shots or **Same shot, other file** for alternate versions. Tick the top-left boxes, Shift-click a range, or use **Select all** for every eligible photo and video in the filtered view, including those below **Show more**. Selections carry across months until you clear them or reload.
-
-For items that will never belong in a shoot, such as screenshots and receipts, select them and press **Skip**, or use **Skip** in an item's preview. Skipped items leave the default view and the missing count, and stay skipped after a rescan. The **Skipped** filter lists them; open one and choose **Don't skip** to bring it back.
-
-Use **Videos only** to find clips or **Photos & videos** to select both together. Click a video thumbnail and press Play to stream it before importing. Playback depends on your browser’s codec support. You can still download videos that the browser cannot play. Google may convert Storage saver videos, so the final file size can differ from the estimate. Live Photos keep their still and motion clip together.
-
-Select **Review import** to check the combined list and choose a new or existing shoot. The download starts when you press **Download to Kira**. Kira downloads up to ten files at once. It skips identical files and may file edits with their originals. Failed or stopped downloads stay selected for retry while the page stays open.
-
-By default, importing leaves Google Photos unchanged. To file imported items in a private Google Photos album named after the shoot and hide them from the main timeline, check the album and Archive option. This needs a Photos web sign-in. Items waiting in Review, uncertain matches and shared or ambiguous album names are skipped.
-
-## Google Drive and Google Photos
-
-- **Back up to Drive** saves one ZIP per eligible shoot under `Kira Library/<year>/<shoot>.zip`. **Finals** holds the pinned still or newest edit. **Unedited** holds its matching original JPEG if available. An original pinned as the Final appears once. A RAW-only shot with a JPEG edit contributes just the edit. Photos without a usable Final, rejects, RAW files, videos (including Live Photo clips), earlier edits, sidecars and projects stay out.
-- The next backup updates changed ZIPs in place. A previous Final can disappear from the ZIP when you change your selection. Kira leaves existing individual Drive backups and ZIPs for shoots with no eligible files alone. **Rescan folder**, then **Restore missing files** recovers tracked files from verified ZIPs or earlier individual backups. You can also unzip an archive manually.
-- **Save backup ZIPs to an SD card** is optional. Choose the card root and click **Save ZIPs to card**. Kira writes under `Kira Backups`. Selecting **Include JPEGs without Finals too** uses a separate `Kira Backups - All JPEGs` folder. Both modes exclude rejected shots and reserve 25% of the card for the camera. Kira never counts a ZIP on the card as proof that the card can be erased.
-- **Sync Finals** adds your pinned version or latest edit to **★ All Finals** and a private **Finals · Shoot** album. Kira skips rejects, RAW files, videos and phone originals. Sync works with zero new uploads and reuses exact copies already in Photos. If you change a Final or reject a photo, sync again to remove its old entry from the managed albums. Ordinary albums and the main timeline stay unchanged for existing photos.
-- **Let the iPad handle Google Photos backup for iPad edits** gives your current library one uploader for edits received from the iPad. With this on, save the finished export once to Apple Photos with Google Photos backup enabled. **Send to Kira** alone saves to the PC. **Sync Finals** and **Upload only** skip uploading all iPad edits, including pinned ones. Sync lists unconfirmed edits and uses exact matches for private albums. If an edit is still waiting after backup finishes, check that the same file is in Google Photos. Desktop uploads and Drive ZIPs work as before.
-- In this mode **Update Photos** transfers exact JPEGs. For originals larger than 2048 pixels on the long edge, it waits for an export over 2048 pixels or a pinned Final. To use a smaller crop, pin that version in the shoot. Exports you save yourself to Apple Photos can still be backed up separately.
-- **Sign in to Photos web** with the same Google account to organize albums. Without that session, **Upload only** publishes new files. Sign in and sync again to file them. If a managed album is shared, renamed or ambiguous, Kira skips it and reports the problem.
-- **Check for exact copies** compares phone photos, edits and Google Photos imports with Google Photos. These matches do not change what goes into a backup ZIP.
-- **Clean up** lists matched originals with a Final, older edits, copies and rejected stills. Review and select the items to hide, then confirm **Hide** to archive them. Sync never archives or deletes library items.
-- **Automatically archive smaller iPad edits** is an optional setting in **Cloud** for the current library and Photos web account. While Kira is running and signed in, it checks every ten minutes for a larger matching Final saved through **Update Photos**. Once both versions are visible in Google Photos, it archives the earlier Kira upload if its long edge is at most 2048 pixels. Originals, favorites and different edits stay put. The archived file still uses storage and can appear in albums. Use **Sync Finals** to refresh private albums.
-
-Setup: create a Desktop-app OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the Drive, Photos Library and Photos Picker APIs enabled, and save its JSON as `google-oauth-client.json` beside `server.py`. Scanning, grid downloads, checking, clean-up and optional album filing also need **Sign in to Photos web**, which uses Google Photos' unofficial web interface; if that ever breaks, uploads and backup keep working.
-
-## Start Kira
-
-1. Install [Python 3](https://www.python.org/downloads/windows/) if needed (select **Add Python to PATH**), and Pillow with `pip install pillow`.
-2. Download Kira from [GitHub](https://github.com/QMjnh/kira) (**Code → Download ZIP**), extract it somewhere convenient, and open that folder.
-3. Right-click inside the folder, choose **Open in Terminal**, and run:
+Clone or download this repository, open a terminal in the folder, and run:
 
 ```powershell
 .\start-kira.ps1
 ```
 
-To keep Kira's working data (catalog cache, thumbnails, settings) somewhere else:
+Kira opens the desktop dashboard at `http://127.0.0.1:8787` and asks where your photo library should live (for example, `G:\Kira Library`). It's an ordinary folder you can browse even without Kira.
+
+<details>
+<summary>Options &amp; PowerShell script note</summary>
+
+To store Kira's working data (catalog cache, thumbnails, SQLite state, settings) in a custom folder:
 
 ```powershell
 .\start-kira.ps1 -DataDir "E:\Kira"
 ```
 
-On first start Kira asks where the photo library should live, for example `G:\Kira Library`. The iPad page shows a QR code and a six-digit code for pairing the iPad.
-
-If PowerShell says scripts are disabled, run this once in the same window, then start Kira again:
+If PowerShell blocks local scripts, allow them for the current terminal session and re-run:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```
 
-## Keeping your photos private
-
-Pairing is required. Traffic between the desktop and iPad is unencrypted, so use Kira on a trusted home network or a private hotspot. Keep the desktop awake until transfers finish. Keep the Shortcuts files private. `Kira-Return.txt` allows uploads and `Kira-Cleanup.txt` allows retrieval of eligible edits. These files may sync through iCloud Drive.
+</details>
 
 ---
 
-For installation details, folder layouts, how matching works, API behavior guarantees, and the code layout, see [ARCHITECTURE.md](ARCHITECTURE.md).
+## What Kira Does
+
+| Area | What you get |
+| --- | --- |
+| **Smart ingest & dedup** | Imports from SD cards, folders, drag-and-drop, or Google Photos. Deduplicates by SHA-256, pairs RAW + JPEG originals, groups edits with their capture, and skips repeat uploads of visually identical edits (including color profile). |
+| **Version control for edits** | Every edit that comes back, from the iPad or a desktop editor, is saved next to its original as the next `_editN` version. Nothing is overwritten. One version is the **Final** (newest by default, or pin any), and re-exports of the same image are recognized and skipped. |
+| **Cull & organize** | Filter shoots by **Keepers**, **To edit**, **Edited**, **Not edited**, or **Rejected**. Move photos between shoots while keeping versions and Live Photo clips intact. Rejects move to `_rejects/` and are never deleted. |
+| **Side-by-side compare** | Compare 2 or more photos — or multiple versions of the same photo — in grid or 2-up view with synced zoom (up to 6×) and pan. |
+| **Non-destructive Quick Edit** | Test brightness, contrast, 90° rotation, straighten, horizontal/vertical shear, **Trim corners**, and aspect-ratio crop without modifying originals. Optionally **Save as edit** to render a full-resolution JPEG with capture EXIF preserved. |
+| **iPad editing over Wi-Fi** | Pair via QR code or 6-digit code. Send keepers to **Lightroom** or **Apple Photos** with ready-made Shortcuts, upload finished edits straight back, and use **Kira Cleanup** to swap Photos originals for finished edits in one batch. |
+| **Local drives browser** | Inspect SD cards or folders without importing. Hash files to find duplicates across a drive, write `_trash` duplicate shortcuts on cards, or move library-duplicate files on the library drive into library trash. |
+| **Google Drive backup** | Verified per-shoot ZIPs containing each **Final** and its matching unedited JPEG, updated in place, with one-click **Restore missing files** and optional **SD card ZIP backup**. |
+| **Google Photos sync & clean-up** | Publish Finals to **★ All Finals** and private **Finals · Shoot** albums, reuse exact copies already in Photos, and review/Archive old edits, superseded originals, and rejects. |
+
+---
+
+## How a Shoot Folder Looks
+
+```text
+G:\Kira Library\2026\2026-07 NYC\
+  DSC01234.ARW            Original RAW (read-only)
+  DSC01234.JPG            Original JPEG (read-only)
+  DSC01234_edit1.jpg      First edit that came back (read-only)
+  DSC01234_edit2.jpg      Second edit (read-only)
+  DSC01234.ARW.xmp        Sidecar (exact filename kept)
+  _rejects\               Culled photos (never deleted)
+  _copies\                Recompressed duplicates (WhatsApp, Instagram, …)
+  _kira.json              Shoot manifest (which version is Final, Quick Edits, tags)
+```
+
+- **Versions are never overwritten.** Each distinct edit becomes the next `_editN` file.
+- **One Final per photo.** By default, the newest edit is the **Final**; you can pin any version (or unpin it) in the viewer.
+- **Repeat exports don't clutter the shoot.** Sending the same Lightroom export again — even with a different filename or export metadata — is recognized by full-image pixel + ICC color profile comparison and skipped. Crops, color changes, and resolution changes still create a new version.
+- **Works offline.** A local cache lets you browse thumbnails even while your external library drive is unplugged.
+
+---
+
+## A Shoot, End to End
+
+1. **Import** — Open **Import** and choose **Folder or card** (pick your SD card and shoot name; Kira copies only new files and verifies every byte) or **Google Photos** (pull phone photos, videos, and Live Photos directly into a shoot).
+2. **Cull, Compare & Quick Edit** — Reject misses (`X`), compare close shots side by side (`C`), test crops/tone/straightening with **Quick edit** (`Q`), and flag keepers for full editing with **To edit** (`E`).
+3. **Edit on iPad or Desktop**
+   - **iPad:** Select keepers and click **Send to iPad** (choose **RAW when available** or **JPEG**). Import with Shortcuts, edit in Lightroom or Apple Photos, and share finished exports back with **Send to Kira**.
+   - **Desktop editors:** Open files right from the shoot folder (**Open folder**), save edits alongside them, and click **Rescan folder** — or drag and drop exports onto the shoot page.
+4. **Back up to Drive** — On **Cloud**, click **Back up to Drive** to build or update verified per-shoot ZIPs (and optionally save backup ZIPs to an SD card).
+5. **Sync Finals to Google Photos** — On **Cloud**, click **Sync Finals** to publish and organize eligible Finals in **★ All Finals** and private **Finals · Shoot** albums.
+6. **Verify before erasing a card** — On **Import → Folder or card**, click **Is it safe to wipe?** to check every file on the card against your library and Drive backups. *(RAW files, videos, and photos without a Final may still have only one local copy; formatting also erases any backup ZIPs on the card.)*
+
+---
+
+## Import from Google Photos
+
+Open **Import** (defaults to **Google Photos**) and click **Scan Google Photos** to index metadata without downloading originals.
+
+- **Browse & filter:** Group **By month** or **Every item**, filter by media type (**Photos & videos**, **Photos only**, **Videos only**), and slice by **Not in library**, **Same shot, other file**, **In library**, or **Skipped**.
+- **Select across months:** Tick thumbnails, Shift-click ranges, or click **Select all** to include items below **Show more**. Selections persist across months until cleared or reloaded.
+- **Skip clutter permanently:** Select screenshots, receipts, or memos and click **Skip**. Skipped items leave the default view and missing count even after rescans; restore them anytime from the **Skipped** filter (**Don't skip**).
+- **Preview videos & Live Photos:** Click a video thumbnail to stream it before downloading (playback depends on browser codecs; all videos can still be downloaded). Live Photos download their still and motion clip together.
+- **Fast parallel downloads:** Click **Review import**, pick a new or existing shoot, and click **Download to Kira** (up to 10 concurrent downloads; failed or stopped items stay selected for retry).
+- **Optional album & Archive:** By default, Google Photos is left untouched. Check **Add filed items to the shoot's Google Photos album and archive them** (requires Photos web sign-in) to file imported items into a private album named after the shoot and hide them from the main timeline. Uncertain matches, Review items, and shared/ambiguous album names are skipped.
+
+---
+
+## iPad Editing & Shortcuts
+
+Pair your iPad once from the **iPad** page (scan the QR code or enter the 6-digit pairing code). Kira remembers which photos have already been sent so clicking **Send to iPad** again won't duplicate them unless you confirm a resend.
+
+### Ready-made Shortcuts
+
+Download the shortcuts you need from Kira's **iPad** page in Safari (open each from Safari's Downloads list and tap **Add Shortcut**):
+
+| Shortcut | When to use it | What it does |
+| --- | --- | --- |
+| **Kira Import** | Starting in **Lightroom** *(default)* | Imports queued originals — including RAWs — straight into Lightroom and saves your PC's return address (`Kira-Return.txt`). |
+| **Kira Photos** | Starting in **Apple Photos** | Saves queued camera JPEGs into Apple Photos in chunked ZIPs (RAW-only items stay queued for Lightroom). |
+| **Send to Kira** | Sending finished edits back | Uploads exported edits from Lightroom or Apple Photos over Wi-Fi straight into the right shoot. Check **Recently received from iPad** to verify. |
+| **Kira + Photos** | Sending to Kira **and** Apple Photos *(optional)* | Uploads new Lightroom exports to Kira and saves a copy to Apple Photos once Kira accepts them (skips repeat exports already in Kira). |
+| **Kira Cleanup** | Replacing Photos originals with Kira edits *(optional)* | Matches pending camera JPEGs in Apple Photos in one fast pass, downloads missing Finals in batches, previews only the originals, and moves confirmed originals to Recently Deleted. |
+
+### Recommended iPad workflows
+
+- **Start in Lightroom *(recommended to keep one image in Apple Photos)*:** Pick **Start in → Lightroom** on the iPad page and run **Kira Import**. When done editing, either share to **Send to Kira** (or **Kira + Photos** to also save to Photos), or save one copy to Photos via **Share → Save copy to device** *(for full size: **Export as → JPG → Largest Available Dimensions → Save Image** with capture metadata)* and finish in Apple Photos before using **Share → Send to Kira**.
+- **Start in Apple Photos:** Pick **Start in → Apple Photos** and run **Kira Photos**. Edit in Photos and tap **Done → Share → Send to Kira** — or hand off to Lightroom via **Done → Share → Lightroom**.
+- **If your PC's Wi-Fi IP changes:** Run an import again or tap **Connect for uploads** on the iPad page to refresh `Kira-Return.txt`.
+
+<details>
+<summary>How <strong>Kira Cleanup</strong> (Update Photos) works</summary>
+
+1. Install **Kira Cleanup** from the iPad page (choose **Replace** if updating) and tap **Update Photos** once to connect (`Kira-Cleanup.txt`). After that, you can also run it directly from the Shortcuts app.
+2. Each run scans up to **200 pending camera JPEGs** saved via **Kira Photos** in the last 60 days that now have a newer iPad JPEG marked **Final** in Kira.
+3. Choose an **Edit transfer** mode on the iPad page:
+   - **Exact file (lossless)** — transfers the exact bytes *(required when iPad Google Photos auto-backup is enabled)*.
+   - **Fast full-res (~4× smaller over Wi-Fi)** — keeps full resolution, EXIF, and ICC profile while re-encoding large JPEGs for faster Wi-Fi transfer.
+4. Favorites, hidden photos, known Live Photos, and ambiguous matches are automatically skipped.
+5. Before deleting anything, the shortcut previews **only the originals** and asks for confirmation. Removal moves them to Apple Photos' **Recently Deleted** (which syncs via iCloud Photos). Both files always remain safe in Kira, and Lightroom is untouched.
+6. Use **Recheck previous batch results** on the iPad page to retry skipped or cancelled items without duplicating already-saved edits.
+
+</details>
+
+---
+
+## Google Drive & Google Photos
+
+Both cloud workflows live on the **Cloud** page and run independently.
+
+### Google Drive Backup (Per-Shoot ZIPs)
+
+- **What's backed up:** One verified ZIP per eligible shoot at `Kira Library/<year>/<shoot>.zip`:
+  - `Finals/` — each photo's pinned Final or newest still edit.
+  - `Unedited/` — the matching original camera JPEG, when available *(an original pinned as Final appears once; a RAW-only shot with a JPEG edit contributes just the edit)*.
+- **What stays out:** Rejects, RAW files, videos (including Live Photo clips), earlier edits, sidecars, project files, and photos without a usable Final.
+- **Smart updates & restore:** Subsequent backups update only changed ZIPs in place and verify Drive's SHA-256 checksum. If files go missing locally, run **Rescan folder** and **Restore missing files** to recover them from verified ZIPs (or legacy individual Drive backups).
+- **Optional SD card backup ZIPs:** Expand **Save backup ZIPs to an SD card** on the Cloud page to write verified shoot ZIPs to `Kira Backups` on a card (or enable **Include JPEGs without Finals too** to write to `Kira Backups - All JPEGs`). Both exclude rejects, reserve at least 25% free space for the camera, and are never counted as proof that a card is safe to wipe.
+
+### Google Photos Finals & Clean-Up
+
+- **Sync Finals:** Adds each eligible photo's Final to **★ All Finals** and a private **Finals · Shoot** album. Skips rejects, RAWs, videos, and phone originals. Reuses exact copies already in Google Photos (zero duplicate uploads) and removes superseded or rejected entries from managed Finals albums on the next sync. Ordinary albums and your main timeline are never modified by sync.
+- **Check for exact copies:** Matches phone photos, edits, and Google Photos imports against Google Photos by hash (independent of Drive ZIP selection).
+- **Clean up:** Lists older edits, unedited originals that have a Final, recompressed copies, and rejected stills that exist in Google Photos. Review, tick what you want, and click **Hide selected in Google Photos** to **Archive** them (nothing is ever trashed).
+- **Let the iPad handle Google Photos backup for iPad edits *(optional)*:** Keeps a single uploader for iPad edits in the current library. Save finished exports to Apple Photos with Google Photos backup enabled; Kira skips uploading iPad edits itself (including pinned ones) and adds them to private Finals albums once exact matches appear in Google Photos. In this mode, **Update Photos** transfers exact JPEGs and holds unpinned exports ≤ 2048 px when the original is larger than 2048 px (pin a smaller crop if you want to use it).
+- **Automatically archive smaller iPad edits *(optional)*:** While Kira is running and signed in to Photos web, checks every 10 minutes for larger matching Finals saved via **Update Photos**. Once both versions appear in Google Photos, Kira archives the earlier ≤ 2048 px Kira upload while leaving originals, favorites, and different edits untouched.
+
+### Google Setup
+
+1. Create a **Desktop app** OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the **Google Drive API**, **Photos Library API**, and **Google Photos Picker API** enabled.
+2. Save the downloaded credentials JSON as `google-oauth-client.json` next to `server.py`.
+3. Click **Connect Google** on the **Cloud** page. For Google Photos scanning, grid imports, album organization, exact-copy checks, and clean-up, also click **Sign in to Photos web** (uses an isolated temporary Chrome or Edge profile). *Note: Photos web uses Google Photos' unofficial web interface; if Google changes it, OAuth uploads and Drive ZIP backups keep working.*
+
+---
+
+## Local Drives & Folder Migration
+
+- **Local drives (`Local drives` tab):** Browse any card or folder outside your library without changing it. Click **Check files** to hash files in parallel and see what is already in your library or duplicated elsewhere on the drive. On removable cards, **Make shortcuts to duplicates** writes links into a `_trash` folder (with `DUPLICATES.txt`) without moving files. On the library drive itself, **Move library copies to trash** moves already-imported outside copies into the library trash.
+- **Migrating pre-Kira folders:** Have existing folders of photos you want to convert into `<year>/<shoot>/` shoots? Stop Kira and run:
+
+```powershell
+python scripts/migrate_old_folders.py          # dry run: see what would move
+python scripts/migrate_old_folders.py --apply  # move and classify files
+```
+
+---
+
+## Keyboard Shortcuts
+
+| Context | Keys |
+| --- | --- |
+| **Photo viewer** | `←` `→` Next / previous photo · `Q` Quick edit · `E` Toggle **To edit** · `X` Reject · `U` Restore · `F` Toggle **Final** |
+| **Side-by-side compare** | `C` Compare selected *(from shoot)* · `←` `→` Focus or step pane · `1` / `2` Switch 2-up pane · `Z` Zoom · `+` / `-` Step zoom · `0` Fit · `S` Sync zoom · `Q` Quick edit · `E` To edit · `X` Reject · `U` Restore · `F` Toggle Final *(when comparing versions)* |
+| **Quick edit** | `←` `→` Next / previous photo · `\` Hold original · `P` Preview crop · `[` `]` Rotate 90° · `E` To edit · `X` Reject · Double-click any slider label to reset |
+
+---
+
+## Privacy & Network Security
+
+- **Local-first by design:** Your originals and edits live in plain folders on your own drive.
+- **Loopback-only desktop UI:** Administrative and desktop-only endpoints reject non-loopback clients.
+- **Trusted networks only:** iPad pairing requires a one-time QR/6-digit code and issues a persistent device token, with narrowly scoped tokens for Shortcuts. Traffic between your PC and iPad uses plain HTTP, so run Kira on a trusted home network or private hotspot and keep your PC awake until transfers finish.
+- **Keep Shortcut connection files private:** `Kira-Return.txt` grants upload access and `Kira-Cleanup.txt` grants retrieval of eligible edits; both live in your iCloud Shortcuts folder.
+
+---
+
+## Architecture & Development
+
+For module layout, classification rules, sync guarantees, API behavior, and how to run the Python and JavaScript test suites, see [`ARCHITECTURE.md`](ARCHITECTURE.md).

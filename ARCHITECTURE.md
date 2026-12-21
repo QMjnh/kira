@@ -1,10 +1,23 @@
-# Kira architecture
+# Kira Architecture
 
-Kira is a local-first photo library. It runs on the desktop, keeps one library folder of shoots with originals and edits side by side, serves a browser UI to the desktop and a paired iPad, and syncs to Google Drive and Google Photos. This document is for people working on the code; the [README](README.md) covers usage.
+Kira is the connector between the tools a photographer already uses: camera cards, Lightroom and Apple Photos on the iPad, desktop editors, Google Photos, and Google Drive. It is written in Python (stdlib HTTP server + Pillow + SQLite) with a zero-build static browser UI (`web/`). It runs on the desktop, files everything into one folder-per-shoot library on disk, serves a web UI to both the desktop and a paired iPad over LAN, and syncs to Google Drive and Google Photos.
 
-## Run locally
+This document is for contributors and anyone working on the code. For usage and setup, see [`README.md`](README.md).
 
-Kira needs Python 3 **and Pillow** (thumbnails, previews, and pixel-identity matching are core behavior). The remaining dependencies are vendored in `vendor/`, including the pinned `gpwc` web client and `websocket-client` (see their `*-PINNED.txt` files). Browser sign-in uses installed Chrome or Edge.
+---
+
+## Running Locally & Tooling
+
+### Requirements
+
+- **Python 3.11+** and **Pillow** (`pip install pillow`) — required for thumbnails, previews, Quick Edit rendering, and visual/pixel-identity matching.
+- **Vendored dependencies** live in `vendor/`, including `requests`, `urllib3`, `certifi`, `qrcode`, pinned `gpwc`, and pinned `websocket-client` (see `vendor/*-PINNED.txt`).
+- **Optional runtime packages:**
+  - `av` (PyAV) — extracts video frames for thumbnails.
+  - `curl_cffi` — native C HTTP/2 (and optional HTTP/3) transport for faster Google API & media transfers; falls back cleanly to vendored `requests` HTTP/1.1 keep-alive pools.
+- **Browser sign-in** uses installed Chrome or Edge with a temporary profile (no Playwright or bundled browser).
+
+### Start the server
 
 ```powershell
 git clone git@github.com:QMjnh/kira.git
@@ -12,85 +25,160 @@ cd kira
 .\start-kira.ps1
 ```
 
-`start-kira.ps1` starts `server.py` on port 8787 and stores working data (catalog cache, thumbnails, SQLite state, settings) in `kira-data/` by default; the library folder itself is chosen in the UI (`-DataDir` overrides this). Tests:
+`start-kira.ps1` runs `python server.py --port 8787 --data-dir kira-data`. Working data (SQLite state, manifest cache, thumbnails, encrypted tokens, settings) lives in `kira-data/` (override with `-DataDir`); the photo library folder itself is chosen in the UI. A `WriterLease` (`.writer.lock`) prevents two Kira processes from sharing one data directory simultaneously.
+
+### Tests & linting
 
 ```powershell
+# Python tests (pytest is configured in pyproject.toml with testpaths = ["tests"])
+pytest
+# or with stdlib unittest:
 python -m unittest discover -s tests -v
+
+# Frontend pure-helper tests (Node.js)
+node --test tests/*.cjs
+
+# Lint & format (Ruff config in pyproject.toml)
+ruff check .
+ruff format .
 ```
 
-Style is enforced with [Ruff](https://docs.astral.sh/ruff/) (configured in `pyproject.toml`): run `ruff check .` and `ruff format .` before committing.
+---
 
-## Code map
+## Code Map
+
+### Python backend (`kira/`)
 
 | Path | Responsibility |
 | --- | --- |
-| `server.py` | Entry-point shim: runs `kira.main.main()`. |
-| `kira/main.py` | CLI arguments, writer lease, server startup. |
-| `kira/app.py` | `KiraApp`: settings, pairing secrets, and the services below. |
-| `kira/api.py` | HTTP layer: route table, auth, handlers, raw-body uploads, range-capable file serving. |
-| `kira/library.py` | The library: shoot folders, `_kira.json` manifests, ingest and classification, review queue, rescans, Finals, rejects, trash, previews. |
-| `kira/metadata.py` | Capture metadata (JPEG, TIFF-based RAW, HEIC, QuickTime) without decoding pixels; RAW embedded previews. |
-| `kira/visual.py` | Visual signatures and distances used to tell edits from copies. |
-| `kira/statedb.py` | SQLite for rebuildable state: import receipts, review items, outbox, trash log, Drive and Photos replica records. |
-| `kira/ipad.py` | iPad outbox and receiving edits. |
-| `kira/archives.py`, `kira/drive.py` | Shoot ZIP selection, verified card export, Drive backup and restore. |
-| `kira/gphotos.py` | Google Photos: presence check, Final uploads, clean-up plan and apply, picker sessions and streaming downloads. Optional album filing and Archive run after local filing, using web keys, exact hashes or a unique name and capture time match within two seconds. |
-| `kira/gpindex.py` | What Google Photos holds that the library doesn't: scans metadata only (no downloads), matches by Kira's own links, then exact bytes (hashing only same-size library files, with Google confirming hashes), then same name and capture time. The desktop grid imports standalone videos and photos in one bounded download pool with parallel hashing and metadata reads. Playback starts on demand through a desktop-only streaming endpoint. The older picker API remains for compatibility. Live Photo stills and motion clips use separate transfer slots. Both must match the combined size before filing. Ordered ingestion preserves version history. |
-| `kira/sources.py` | Browsing a card or folder outside the library: hashes, duplicates across the drive, shortcuts to duplicates, moving library copies to trash. |
-| `kira/google_auth.py` | One OAuth consent (Drive `drive.file`, Photos append-only, app-created read, picker), DPAPI-encrypted tokens. |
-| `kira/google_photos_web.py`, `kira/google_signin.py` | Unofficial web client (library listing, file details, hash lookup, Archive) and its browser sign-in. |
-| `kira/tasks.py` | Background tasks with progress. |
-| `kira/media.py` | Shared file helpers (hashing, atomic writes, folder browsing, extension tables). |
-| `web/` | Static browser UI. |
+| `server.py` | Entry-point shim running `kira.main.main()`. |
+| `kira/__init__.py` | Prepends `vendor/` to `sys.path`; defines `APP_NAME` and `APP_VERSION`. |
+| `kira/main.py` | CLI flags (`--host`, `--port`, `--data-dir`, `--no-open`), `WriterLease` acquisition, server lifecycle. |
+| `kira/app.py` | `KiraApp`: settings, pairing secrets, and wiring for all services below. |
+| `kira/api.py` | HTTP layer: declarative `AUTHED_ROUTES` table, loopback & token auth, scoped Shortcut HMAC tokens, raw-body streaming uploads, range-capable file serving, QR pairing. |
+| `kira/errors.py` | `KiraError` HTTP-status exception type. |
+| `kira/writer.py` | Cross-platform OS file lock (`WriterLease`) ensuring a single writer per data dir with graceful in-flight request draining. |
+| `kira/library.py` | Core library: shoot folders, `_kira.json` manifests, `ingest_file` classification, Review queue, rescans, Finals, `to-edit` tags, move between shoots, rejects, trash, previews. |
+| `kira/quick_edit.py` | Non-destructive Quick Edit normalization, affine geometry/inscribed crop math, Pillow preview/export pipeline (`render_quick_edit_jpeg` with EXIF preservation). |
+| `kira/metadata.py` | Header-only capture metadata parsing (JPEG, TIFF-based RAW, HEIC, QuickTime, XMP capture times) without decoding pixels; RAW embedded preview extraction. |
+| `kira/visual.py` | Visual signatures and perceptual distances used to separate edits from copies and resolve burst captures. |
+| `kira/media.py` | Shared helpers: extension tables, SHA-256 hashing, pixel-identity edit digests (including ICC profile), atomic file writes, safe names, folder browsing. |
+| `kira/statedb.py` | SQLite store for rebuildable state: import receipts, review items, outbox, iPad replacement tracking, trash log, Drive archives & legacy replicas, Google Photos index & managed albums. |
+| `kira/ipad.py` | iPad `Outbox`: queueing with repeat-send guard, Lightroom & chunked Apple Photos delivery, receiving edits, and single-pass `Kira Cleanup` batch replacement (`exact` and `fast` transfer modes). |
+| `kira/archives.py` | Portable per-shoot ZIP planner, verified ZIP writer/verifier shared by Google Drive backup and optional SD card export. |
+| `kira/drive.py` | Google Drive v3 backup & restore: verified in-place ZIP updates, `drive_sources` unified view over ZIP members and legacy individual backups, parallel restore. |
+| `kira/gphotos.py` | Google Photos sync: presence checks (base64 SHA-1), Final uploads via official API, managed private album reconciliation (**★ All Finals** & **Finals · Shoot**), Clean up plan/apply (Archive), optional automatic smaller-iPad-edit archiving, and legacy picker compatibility. |
+| `kira/gpindex.py` | Google Photos metadata index: scans without downloading originals, multi-stage library matching (links → exact hashes → name + capture time), **Skip** state, bounded parallel grid downloader (photos, standalone videos, Live Photos), and desktop-only streaming video proxy. |
+| `kira/sources.py` | Local drives browser: parallel hashing of external folders/cards, cross-drive duplicate detection, `_trash` duplicate shortcuts on cards, moving library-duplicate files on the library drive into library trash. |
+| `kira/google_auth.py` | Single OAuth flow (Drive `drive.file`, Photos append-only, app-created read, picker), DPAPI-encrypted token storage on Windows, retry helpers. |
+| `kira/google_photos_web.py` | Unofficial Google Photos web client wrapper (`gpwc`): library listing, item details, hash lookups, album reconciliation, and Archive. |
+| `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
+| `kira/http_pool.py` | Shared thread-safe HTTP transport (`curl_cffi` HTTP/2–3 with automatic vendored `requests` HTTP/1.1 fallback) and bounded-RAM multi-stream `Range` downloader. |
+| `kira/tasks.py` | Background task runner with progress, cancellation, and `ordered_parallel` worker helper. |
 
-## How a file is classified
+### Frontend (`web/`) & Scripts (`scripts/`)
 
-Card imports and Drives scans reuse full SHA-256 hashes when a file's path, byte size and modification time match. Reusing a scan still requires a matching hash in the current library to skip a file. Older receipts based on byte samples are ignored, including scans that may have inherited them. On a cache miss, a matching name and size trigger a full hash of the source against the manifest. New files are staged and verified in parallel, then filed in order so RAW/JPEG pairs and their sidecars stay together.
+| Path | Responsibility |
+| --- | --- |
+| `web/index.html`, `web/styles.css` | Single-page desktop + iPad UI layout and styling. |
+| `web/app.js` | Application state, routing, views (Library, Shoot, Import, Local drives, Review, Recently received, iPad, Cloud), viewers, and keyboard handling. |
+| `web/shoot.js` | Pure shoot filtering, sorting, and navigation helpers. |
+| `web/compare.js` | Pure side-by-side comparison layout, zoom/pan clamping, and 2-up slot helpers. |
+| `web/quick_edit.js` | Pure Quick Edit canvas geometry, aspect-ratio crop, and tone math mirrored from `kira/quick_edit.py`. |
+| `web/sha256.js` | Browser-side SHA-256 helper for uploads. |
+| `web/shortcuts/*.shortcut` | Signed Apple Shortcuts served directly to paired iPads (`Kira Import`, `Kira Photos`, `Send to Kira`, `Kira + Photos`, `Kira Cleanup`). |
+| `scripts/build_ipad_shortcuts.py` | Generates the five unsigned `.shortcut` binary plists (sign for "anyone" before committing to `web/shortcuts/`). |
+| `scripts/migrate_old_folders.py` | One-off migration CLI converting pre-Kira photo folders into `<year>/<shoot>/` shoots with manifests. |
+| `scripts/bench_google_transfers.py` | Local HTTPS WAN-physics benchmark simulating Drive v3, Photos Library API, and Photos Web RPCs. |
 
-Every route (card import, browser drop, iPad upload, Google Photos grid and picker, rescan) calls `Library.ingest_file` for incoming files:
+---
 
-1. **Same bytes** (SHA-256) as a library file: recorded as a duplicate, no new copy.
-2. **Same capture** (time, camera model, sub-seconds when present): an editor's file becomes the next `_editN`; an unedited file with the same name is another original (RAW + JPEG), a higher-resolution original (the old one is demoted), or a recompressed copy in `_copies`.
-3. **Several shots in that second:** compared visually against only those shots; ambiguous results go to Review.
-4. **No capture metadata:** matched by name and appearance within the shoot (or within the photos sent to the iPad, for iPad uploads); otherwise Review or a new photo.
+## File Classification & Manifests
 
-Originals, edits and copies are set read-only. A rescan keeps an overwritten tracked file as a new edit. Sidecars and project files keep their exact names; their previous state goes to the library trash. Manifests are the source of truth; a cache under the data dir lets you browse while the library drive is unplugged.
+### Fast scan caching
 
-After matching an iPad or browser upload to a photo, Kira checks for an identical existing edit before allocating a version. Single-frame JPEG, 8-bit PNG and WebP edits use full-resolution, orientation-corrected pixel hashes including the color profile. Unsupported files retain byte matching. SQLite caches these comparisons by file SHA-256. Shoot and received views group existing matches per photo, preferring the Final and then the latest edit. Manifests, backup and file operations still track each physical file.
+Card imports and Local Drives scans reuse full SHA-256 hashes when a file's path, byte size, and mtime match a previous receipt (reusing a scan still requires a matching hash in the current library before skipping a file; legacy byte-sample receipts are ignored). On a cache miss, a matching filename and size trigger a full hash comparison against the manifest. New files are staged and verified in parallel, then filed in deterministic order so RAW+JPEG pairs and sidecars stay together.
 
-## Sync rules
+### `Library.ingest_file` pipeline
 
-- **Drive** stores one ZIP per shoot under `Kira Library/<year>`. The planner selects non-rejected still Finals and their matching JPEG originals. Relative paths and member hashes identify changed archives. Drive verifies unchanged ZIPs remotely and updates changed ones by file ID. After verifying Drive's `sha256Checksum`, Kira records the archive and its exact member hashes in one transaction. The `drive_sources` view combines ZIP members and legacy individual files for restore, card checks and iPad backup labels. Restore downloads each required ZIP once and verifies both the ZIP and the extracted files.
-- **Card export** uses the same planner with an optional broader JPEG selection. A verified temporary ZIP replaces the prior Kira ZIP on the card. Card exports never enter the Drive index.
-- **Google Photos sync** uploads missing eligible Finals through the official API. The web client matches files by hash and reconciles private **★ All Finals** and **Finals · Shoot** memberships even when nothing needs uploading. SQLite stores managed album IDs and content keys separately from legacy upload receipts. Reconciliation verifies additions before removing stale album entries by their album-specific IDs. Shared or ambiguous albums are skipped. An unavailable web session leaves upload-only mode available.
-- **Clean-up** looks up candidate files by base64 SHA-1 through the web client and Archives only the items the user ticks. It never trashes.
-- **Automatic iPad cleanup** is a separate opt-in per library and web account. The Photos session check schedules a background task for verified iPad replacements. It requires a prior Kira upload, two exact Google matches, matching local previews and a larger current Final. The web client rechecks account, timestamps, visibility, favorite status and the upload description before archiving. This task never uploads, deletes or changes albums.
-- **iPad auto-backup** is a per-library setting that also applies when Photos web is disconnected. The upload planner excludes iPad edits from the PC upload queue but keeps them eligible for exact matching and private album sync. The session check refreshes outstanding matches. While an edit is pending, sync retains its earlier managed album entries. Update Photos uses exact bytes and holds small unpinned exports of larger originals.
+Every ingest path (card/folder import, browser drag-and-drop, iPad upload, Google Photos grid/picker, rescan) funnels through `Library.ingest_file`:
 
-## iPad round trip
+1. **Exact bytes (SHA-256):** Already in the library → recorded as duplicate, no second copy written.
+2. **Same capture (time, camera model, sub-seconds / XMP when present):**
+   - Editor output → next `_editN` version.
+   - Unedited same-name file → paired original (RAW + JPEG), higher-resolution original (demoting the older one), or recompressed duplicate in `_copies/`.
+3. **Burst disambiguation (multiple shots in the same second):** Compared visually (`kira/visual.py`) against only those candidate shots; ambiguous matches go to **Review**.
+4. **No capture metadata:** Matched by filename stem and visual appearance within the shoot (or within the 60-day iPad sent window for iPad uploads); otherwise queued in **Review** or filed as a new photo.
 
-`POST /api/ipad/send` queues originals (RAW when available). `GET /api/ipad/outbox?format=urls` returns plain download links for a Shortcut; downloading an item marks it sent. `POST /api/ipad/receive?name=` takes the raw file body (optional `X-Kira-Sha256`), detects the type when the name has no extension, and files the upload as an edit, using the photos sent in the last 60 days as hints.
+### Storage invariants & Quick Edit
 
-## Pairing and network security
+- **Read-only media:** Originals, edits, copies, and Live Photo clips are marked read-only on disk. If an external editor overwrites a tracked file in place, **Rescan folder** preserves it as a new edit.
+- **Sidecars & projects:** `.xmp` and project files retain their exact names; replaced versions move to the library trash.
+- **Manifest as source of truth:** Each shoot's `_kira.json` stores photo records, Finals, `to-edit` tags, and non-destructive `quick_edit` parameters. A cache under `kira-data/` enables offline browsing when the library drive is disconnected.
+- **Repeat-edit deduplication:** Before allocating a new `_editN` for an iPad or browser upload, single-frame JPEG, 8-bit PNG, and WebP edits are checked by full-resolution, orientation-corrected pixel + ICC profile digest (cached in SQLite by file SHA-256). Existing identical edits group once in shoot and **Recently received** views (preferring the Final, then latest edit) while manifests and backups still track each physical file.
 
-The desktop dashboard is restricted to loopback requests. The QR contains a one-time pairing secret; successful pairing returns the persistent device token, which iPad API requests supply via `X-Kira-Token` (or token query parameter). The six-digit code is an alternate pairing factor shown on the desktop.
+---
 
-This controls access; it is not transport encryption. Kira serves plain HTTP on trusted private networks only.
+## iPad Round Trip
 
-## Google Photos web client
+All Shortcut endpoints use path-scoped HMAC tokens derived from the paired device token (`_shortcut_token`), so a saved Share Sheet shortcut can only call its own endpoint.
 
-### Photos web sign-in
+| Stage | Endpoint(s) | Behavior |
+| --- | --- | --- |
+| **Queue originals** | `POST /api/ipad/send` | Queues originals (RAW when available unless `format: "jpeg"`). Tracks previously delivered photos per shoot (`on_ipad`) and skips resending unless `resend: true`. |
+| **Import to Lightroom / Apple Photos** | `GET /api/ipad/import`, `GET/POST /api/ipad/import/{id}/{name}`, `GET/POST /api/ipad/import/photos/chunk/{batch_id}/{chunk}` | Returns the return-upload URL (`format=return`) for `Kira-Return.txt`, or a JSON list of item/chunk URLs for Shortcuts' *Repeat with Each*. Lightroom downloads one file at a time; Apple Photos downloads chunked ZIPs of camera JPEGs (`destination=photos&mode=chunks`). Each item/chunk is confirmed via `POST` after the Shortcut finishes saving it. (`GET /api/ipad/outbox.zip` also streams a ZIP64 archive on demand.) |
+| **Upload edits back** | `POST /api/ipad/receive` | Accepts raw file body (optional `X-Kira-Sha256`), sniffs file type if extensionless, matches against the 60-day sent hints, deduplicates repeat exports by pixel digest, and returns a plain-text receipt (`Saved ...` lets `Kira + Photos` know when to also save to Apple Photos). |
+| **Batch replace in Apple Photos (`Kira Cleanup`)** | `GET /api/ipad/replace` → `POST /api/ipad/replace/match` → `GET /api/ipad/replace/batch/{batch_id}/{chunk}` → `POST /api/ipad/replace/done/{batch_id}` | Computes a tight `Date Taken` window for up to 200 pending replacements, matches Apple Photos metadata in one server pass, streams missing edits as chunked ZIPs (`exact` lossless bytes, or `fast` Q88 re-encode preserving dimensions/EXIF/ICC when >3 MB and iPad auto-backup is off), and records `saved` / `verified` stages separately so retries never double-save. |
 
-`POST /api/google/web-signin` starts a background sign-in; `GET` returns its state and `DELETE` cancels it. All three routes require authentication and a loopback client. Kira launches installed Chrome or Edge with a fresh temporary profile and an automatically allocated, loopback-only DevTools port. It never opens the everyday browser profile or disables browser security. The user handles Google's login, MFA, and consent directly. Kira detects the Photos account, collects only Google-domain cookies through the browser protocol, and verifies them with `gpwc` before replacing the saved session. The browser and its temporary profile are closed and removed afterward. Cancellation or disconnect prevents a late verification from saving credentials. A failed sign-in preserves any existing connection. Sign-in expires after ten minutes, and server shutdown cancels it.
+---
 
-The saved encrypted session is reused across Kira restarts. This does not silently renew a revoked Google login: the user clicks **Sign in again** when Google requires fresh authentication. The OAuth consent for Drive, uploads and the picker is separate because it grants different permissions.
+## Cloud Sync & Transport Rules
 
-The approach follows the browser-login pattern demonstrated by [gphotohandler](https://github.com/hensenx/gphotohandler), using our own implementation and the small Apache-2.0 `websocket-client` library instead of adding Playwright and a bundled browser at runtime. Google's [Library API changes](https://developers.google.com/photos/support/updates) restrict official access to app-created content, so OAuth alone cannot replace the existing organizer. Reading the user's default Chrome cookie database is unsuitable on Windows because of [App-Bound Encryption](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html); Chrome also [requires a separate profile for remote debugging](https://developer.chrome.com/blog/remote-debugging-port). The web organizer still uses an unofficial API and can require maintenance when Google changes its site.
+### Google Drive & SD card ZIPs
 
-## API behavior worth preserving
+- **Drive backup** writes one `ZIP_STORED` archive per shoot under `Kira Library/<year>/<shoot>.zip` containing `Finals/` and matching `Unedited/` JPEGs.
+- Member relative paths and SHA-256 hashes form an archive fingerprint; unchanged ZIPs are verified remotely, and changed ZIPs are updated in place by Drive file ID.
+- After verifying Drive's `sha256Checksum`, Kira records the archive and its member hashes in one SQLite transaction.
+- The `drive_sources` SQL view unifies ZIP members and legacy individual Drive backups for restore, card wipe checks, and iPad backup badges. Restore downloads each needed ZIP once and verifies both archive and extracted member hashes.
+- **Card export** shares `kira/archives.py`'s planner (with optional `all_jpegs=True`), writes a verified temporary ZIP before replacing any prior Kira ZIP on the card, reserves 25% free space, and never enters the Drive index.
 
-- Large file downloads support HTTP range requests.
-- Uploads are streamed to staging on the library drive, verified, then moved into place; nothing is overwritten.
-- Long work (imports, backup, Photos sync) runs as background tasks; `GET /api/tasks/{id}` reports progress.
-- Desktop-only routes are rejected for non-loopback clients; the iPad and Shortcuts use only the outbox, receive, shoot viewing and review routes.
-- Emptying the library trash needs an explicit `confirm: true`.
+### Google Photos sync & clean-up
+
+- **Sync Finals** uploads missing eligible Finals via the official Photos Library API, then uses the web client to match exact hashes and reconcile private **★ All Finals** and **Finals · Shoot** albums — even when zero new uploads are needed.
+- SQLite tracks managed album IDs and content keys separately from legacy upload receipts. Additions are verified before stale entries are removed by album-specific ID; shared or ambiguous albums are skipped. If Photos web is signed out, upload-only mode still works.
+- **Clean up** looks up candidate files by base64 SHA-1 via the web client and **Archives** only user-selected items (never trashes).
+- **iPad auto-backup (`ipad_auto_backup`)** is a per-library setting enforced even when Photos web is disconnected. It excludes iPad edits from PC uploads while keeping them eligible for exact-hash matching and private album sync, preserves earlier album entries while an edit is pending, forces `exact` mode for `Kira Cleanup`, and holds unpinned ≤ 2048 px exports of > 2048 px originals.
+- **Automatic smaller-iPad-edit archiving** is a separate opt-in per library and web account. Triggered during the 10-minute session check, it archives an earlier ≤ 2048 px Kira upload only after re-verifying the account, timestamps, visibility, non-favorite status, upload description, local preview match, and presence of both exact Google matches. It never uploads, deletes, or edits albums.
+
+### HTTP transport (`kira/http_pool.py`)
+
+- Prefers native `curl_cffi` (HTTP/2 by default; set `KIRA_HTTP3=1` for HTTP/3 QUIC) to run TLS and framing outside Python's GIL.
+- Automatically falls back to vendored `requests`/`urllib3` HTTP/1.1 keep-alive pools (or force with `KIRA_HTTP2=0`).
+- Large downloads (> 6 MB) use a bounded-RAM, sequential-write 6-stream HTTP `Range` downloader.
+
+---
+
+## Security & Authentication
+
+### Desktop & iPad pairing
+
+- Desktop-only routes (`requires_local=True` in `AUTHED_ROUTES`) reject non-loopback clients.
+- Pairing presents a one-time QR secret or 6-digit code and returns a persistent device token supplied via `X-Kira-Token` (or `token` query parameter).
+- Shortcuts receive path-scoped HMAC tokens (`_shortcut_token`) rather than the master device token.
+- This provides access control, **not transport encryption** — Kira serves plain HTTP on trusted private networks only.
+
+### Google Photos web sign-in
+
+`POST /api/google/web-signin` starts a background sign-in (`GET` polls status, `DELETE` cancels); all three require desktop loopback auth. Kira launches installed Chrome or Edge with a fresh temporary profile and an ephemeral loopback DevTools port. The user completes Google's login/MFA directly; Kira extracts only Google-domain cookies via CDP, verifies them with `gpwc`, encrypts and saves the session, and closes/deletes the temporary browser profile. Failed or cancelled sign-ins never overwrite an existing session; sign-in expires after 10 minutes.
+
+*Why this approach:* Google's [Library API changes](https://developers.google.com/photos/support/updates) restrict official API access to app-created items, Windows Chrome [App-Bound Encryption](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html) prevents reading the default profile's cookie DB, and Chrome [requires a separate profile for remote debugging](https://developer.chrome.com/blog/remote-debugging-port). Following the browser-login pattern from [gphotohandler](https://github.com/hensenx/gphotohandler) with vendored `websocket-client` avoids bundling Playwright/Chromium while keeping the everyday profile untouched.
+
+---
+
+## API Guarantees Worth Preserving
+
+- **HTTP Range support:** Large file downloads and desktop video streaming honor `Range` requests.
+- **Atomic staging:** Uploads stream to `.kira-staging` on the library drive, verify hashes, and move into place — never overwriting existing files.
+- **Non-blocking long work:** Imports, Drive backups, card exports, Google Photos scans/syncs, and Local Drive checks run as background tasks (`GET /api/tasks/{id}`, `POST /api/tasks/{id}/cancel`).
+- **Explicit trash confirmation:** Emptying the library trash requires `confirm: true`.
+- **Single-writer safety:** `WriterLease` blocks concurrent Kira instances on the same data directory and drains in-flight requests cleanly on shutdown.
