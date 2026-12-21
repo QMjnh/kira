@@ -8,4 +8,4 @@ if VENDOR_DIR.exists():
     sys.path.insert(0, str(VENDOR_DIR))
 
 APP_NAME = "Kira"
-APP_VERSION = "0.9.8"
+APP_VERSION = "0.9.9"
