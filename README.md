@@ -17,7 +17,8 @@
   <a href="#ipad-editing--shortcuts">iPad &amp; Shortcuts</a> ·
   <a href="#google-drive--google-photos">Cloud Sync</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a> ·
-  <a href="ARCHITECTURE.md">Architecture</a>
+  <a href="ARCHITECTURE.md">Architecture</a> ·
+  <a href="#license">License</a>
 </p>
 
 ---
@@ -250,3 +251,11 @@ python scripts/migrate_old_folders.py --apply  # move and classify files
 ## Architecture & Development
 
 For module layout, classification rules, sync guarantees, API behavior, and how to run the Python and JavaScript test suites, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+---
+
+## License
+
+Kira is free for personal, noncommercial use, including modifying it and running it yourself. Business use needs a separate license: [open an issue](https://github.com/QMjnh/kira/issues) to get one.
+
+Kira is source-available under the [Business Source License 1.1](LICENSE). Each release becomes open source (GPL-2.0-or-later) four years after it ships.
