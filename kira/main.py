@@ -28,7 +28,7 @@ def build_server(host: str, port: int, data_dir: Path) -> KiraHTTPServer:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Kira photo library")
+    parser = argparse.ArgumentParser(description="Kira — connects your camera, phone, PC and cloud into one photo workflow")
     parser.add_argument("--host", default="0.0.0.0", help="Interface to listen on")
     parser.add_argument("--port", type=int, default=8787, help="TCP port")
     parser.add_argument(
