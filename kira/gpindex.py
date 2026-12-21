@@ -10,6 +10,9 @@ dedup key, capture time, size and file name. Each item is then matched to the li
   other bytes: a picker download Google stripped of location, a JPEG made from a HEIC, an edit.
 * ``missing``: nothing in the library corresponds.
 
+Items the user skips (screenshots, receipts, anything that will never belong in a shoot) show
+as ``skipped`` instead of ``missing`` or ``similar``, and the mark survives rescans.
+
 Only library files whose size equals some Google item's size are ever read, so a scan
 costs a few hashes rather than a pass over the whole library. Thumbnails are Google's own
 small previews, fetched with the signed-in session only when the page shows them and cached in
@@ -40,6 +43,7 @@ from .tasks import Task, ordered_parallel
 PHOTO_DOWNLOAD_WORKERS = 16
 SAME_SHOT_SECONDS = 2
 STATUSES = ("library", "similar", "missing")
+VIEW_STATUSES = (*STATUSES, "skipped")
 LINKABLE_ROLES = {"original", "edit", "copy", "live"}
 
 
@@ -137,6 +141,12 @@ class GooglePhotosIndex:
         if cancelled and cancelled.is_set():
             return {"cancelled": True}
         self._store(items)
+        counts["skipped"] = 0
+        skipped = self._skipped()
+        for item in items:
+            if item["status"] != "library" and item["media_key"] in skipped:
+                counts[item["status"]] -= 1
+                counts["skipped"] += 1
         return {"items": len(items), **counts}
 
     def _store(self, items: list[dict]) -> None:
@@ -345,6 +355,36 @@ class GooglePhotosIndex:
             item["match"] = json.dumps(where) if where else None
         return counts
 
+    # -- Skipped items ------------------------------------------------------------------
+
+    def _skipped(self) -> set[str]:
+        return {row["media_key"] for row in self.state.execute("SELECT media_key FROM gp_skipped")}
+
+    def skip(self, keys: list[str], skipped: bool) -> dict:
+        """Set scanned items aside as never meant for the library, or bring them back."""
+        if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k for k in keys):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Select items to skip")
+        keys = list(dict.fromkeys(keys))
+        if skipped:
+            known = set()
+            for start in range(0, len(keys), 500):
+                batch = keys[start : start + 500]
+                marks = ",".join("?" for _ in batch)
+                known.update(
+                    row["media_key"]
+                    for row in self.state.execute(
+                        f"SELECT media_key FROM gp_items WHERE status <> 'library' AND media_key IN ({marks})",
+                        tuple(batch),
+                    )
+                )
+            now = utc_now()
+            self.state.executemany(
+                "INSERT OR IGNORE INTO gp_skipped VALUES (?,?)", [(key, now) for key in keys if key in known]
+            )
+            return {"changed": len(known)}
+        self.state.executemany("DELETE FROM gp_skipped WHERE media_key=?", [(key,) for key in keys])
+        return {"changed": len(keys)}
+
     # -- Selected downloads -------------------------------------------------------------
 
     def _pending_reviews(self) -> set[str]:
@@ -360,7 +400,7 @@ class GooglePhotosIndex:
     @staticmethod
     def _selectable(row: dict) -> bool:
         return bool(
-            row["status"] != "library"
+            row["status"] not in ("library", "skipped")
             and not row.get("pending_review")
             and (row["size"] or 0) > 0
             and row["dedup_key"]
@@ -383,6 +423,8 @@ class GooglePhotosIndex:
         items = [rows[key] for key in keys if rows[key]["status"] != "library"]
         if not items:
             raise KiraError(HTTPStatus.CONFLICT, "These items are already in the library")
+        if self._skipped().intersection(row["media_key"] for row in items):
+            raise KiraError(HTTPStatus.CONFLICT, "Some items are skipped. Refresh and select again.")
         if self._pending_reviews().intersection(keys):
             raise KiraError(HTTPStatus.CONFLICT, "Some items are already waiting in Review. Refresh and select again.")
         if not all(self._selectable(item) for item in items):
@@ -721,24 +763,42 @@ class GooglePhotosIndex:
                 dict(row)
                 for row in self.state.execute(sql + " ORDER BY local_time DESC, taken_ms DESC, media_key", parameters)
             ]
+            skipped = self._skipped()
+            for row in rows:
+                if row["status"] != "library" and row["media_key"] in skipped:
+                    row["status"] = "skipped"
             total_missing = (
-                self.state.execute("SELECT count(*) FROM gp_items WHERE status='missing'")[0][0]
+                self.state.execute(
+                    """SELECT count(*) FROM gp_items
+                       WHERE status='missing' AND media_key NOT IN (SELECT media_key FROM gp_skipped)"""
+                )[0][0]
                 if parameters
                 else sum(row["status"] == "missing" for row in rows)
             )
         months: dict[str, dict] = {}
+        skipped_covers: set[str] = set()
         for row in rows:
+            key = self._month(row)
             summary = months.setdefault(
-                self._month(row), {"month": self._month(row), "items": 0, "cover": None, **dict.fromkeys(STATUSES, 0)}
+                key, {"month": key, "items": 0, "cover": None, **dict.fromkeys(VIEW_STATUSES, 0)}
             )
             summary["items"] += 1
-            summary[row["status"]] = summary.get(row["status"], 0) + 1
-            if summary["cover"] is None and row["thumbnail_url"]:
+            summary[row["status"]] += 1
+            # A skipped screenshot stands for the month only until a kept item turns up.
+            if row["thumbnail_url"] and (
+                summary["cover"] is None or (key in skipped_covers and row["status"] != "skipped")
+            ):
                 summary["cover"] = row["media_key"]
+                if row["status"] == "skipped":
+                    skipped_covers.add(key)
+                else:
+                    skipped_covers.discard(key)
+        # Skipped items stay out of view unless asked for.
         wanted = [
             row
             for row in rows
-            if (month in ("", "all") or self._month(row) == month) and (not status or row["status"] == status)
+            if (month in ("", "all") or self._month(row) == month)
+            and (row["status"] == status if status else row["status"] != "skipped")
         ]
         if month:
             pending = self._pending_reviews()
@@ -748,7 +808,7 @@ class GooglePhotosIndex:
             "scanned_at": scanned_at,
             "total_missing": total_missing,
             "web": self.web.status(),
-            "totals": {"items": len(rows), **{key: sum(m[key] for m in months.values()) for key in STATUSES}},
+            "totals": {"items": len(rows), **{key: sum(m[key] for m in months.values()) for key in VIEW_STATUSES}},
             "months": list(months.values()),
             "items": [self._view(row) for row in wanted] if month else [],
         }

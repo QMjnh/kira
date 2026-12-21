@@ -2720,6 +2720,7 @@
     missing: '<span class="pill warn">Not in library</span>',
     similar: '<span class="pill" title="The library has this shot under the same name, as a different file">Same shot</span>',
     library: '<span class="pill ok">In library</span>',
+    skipped: '<span class="pill" title="Set aside as not for the library">Skipped</span>',
   };
   const monthName = (month) => {
     const [year, number] = month.split('-').map(Number);
@@ -2729,10 +2730,21 @@
     counts.missing ? `${counts.missing} not in library` : '',
     counts.similar ? `${counts.similar} same shot, other file` : '',
     counts.library ? `${counts.library} in library` : '',
+    counts.skipped ? `${counts.skipped} skipped` : '',
   ].filter(Boolean).join(' · ');
 
   // Selection spans months and filters. Only the explicit selection goes to the server.
   const gpChosen = new Map();
+
+  // Skipped items (screenshots, receipts) drop out of the default view and the badge, and stay skipped across rescans.
+  async function skipGP(keys, skipped = true) {
+    await post('/api/gphotos/skip', {media_keys: keys, skipped});
+    for (const key of keys) gpChosen.delete(key);
+    gpAnchor = null;
+    const message = skipped ? `Skipped ${plural(keys.length, 'item')}` : `${plural(keys.length, 'item')} back in view`;
+    toast(message, false, skipped ? {label: 'Undo', run: () => skipGP(keys, false)} : null);
+    await loadGPhotos();
+  }
 
   function describeGoogleFiling(google) {
     if (!google) return '';
@@ -2806,7 +2818,7 @@
     el('gp-filters').classList.toggle('hidden', !scanned);
 
     // Month cards when nothing narrower is open; a filter hides months without such items.
-    const months = state.gpMonth ? [] : gp.months.filter((item) => !state.gpFilter || item[state.gpFilter]);
+    const months = state.gpMonth ? [] : gp.months.filter((item) => state.gpFilter ? item[state.gpFilter] : item.items > item.skipped);
     el('gp-months').innerHTML = months.map((item) => {
       const cover = item.cover ? `<img loading="lazy" src="${escapeHtml(gpThumb(item.cover))}" alt="" onerror="${noCover()}">` : '<div class="no-cover"></div>';
       return `<a class="shoot-card" href="#import" data-gp-month="${escapeHtml(item.month)}">${cover}<div class="shoot-card-body"><b>${escapeHtml(monthName(item.month))}</b><span class="muted">${escapeHtml(plural(item.items, 'item'))}</span><span class="muted">${escapeHtml(gpCounts(item))}</span></div></a>`;
@@ -2849,6 +2861,8 @@
     selectAll.title = 'All available photos and videos in this filtered view, including those below Show more';
     el('gp-clear').classList.toggle('hidden', busy || !count);
     el('gp-compare').classList.toggle('hidden', busy || count < 2);
+    el('gp-skip').classList.toggle('hidden', busy || !count);
+    el('gp-skip').textContent = `Skip (${count})`;
     el('gp-stop').classList.toggle('hidden', !busy);
     el('gp-add').disabled = busy || !count || !state.gp.web.connected;
     el('gp-add').classList.toggle('hidden', !count && !busy);
@@ -2886,6 +2900,7 @@
     gpAnchor = null;
     updateGPSelection();
   });
+  el('gp-skip').addEventListener('click', () => guarded(el('gp-skip'), () => skipGP([...gpChosen.keys()])));
   el('gp-clear').addEventListener('click', () => {
     gpChosen.clear();
     gpRetryShoot = '';
@@ -2979,6 +2994,7 @@
       library: `In the library: ${where?.shoot_name} / ${where?.file}`,
       similar: `Same shot as ${where?.shoot_name} / ${where?.file}, but a different file (for example a converted or edited copy).`,
       missing: 'Not in the library.',
+      skipped: 'Skipped: set aside as not for the library.',
     }[item.status] || 'Not compared yet.';
     el('gp-item-facts').innerHTML = `
       <dt>Status</dt><dd>${escapeHtml(status)}</dd>
@@ -2996,8 +3012,14 @@
     toggle.classList.toggle('hidden', !item.selectable || Boolean(gpDownload));
     toggle.textContent = `${gpChosen.has(item.media_key) ? 'Deselect' : 'Select'} ${item.video ? 'video' : 'photo'}`;
     toggle.onclick = () => { toggleGP(item); el('gp-dialog').close(); };
+    const skip = el('gp-skip-one');
+    const skipped = item.status === 'skipped';
+    skip.classList.toggle('hidden', item.status === 'library' || item.pending_review || Boolean(gpDownload));
+    skip.textContent = skipped ? "Don't skip" : 'Skip';
+    skip.onclick = () => guarded(skip, async () => { await skipGP([item.media_key], !skipped); el('gp-dialog').close(); });
     el('gp-hint').textContent = item.pending_review ? 'Already downloaded. Open Review to finish filing this item.'
       : item.status === 'library' ? 'This item is already in your library.'
+      : skipped ? "Choose Don't skip to import it after all."
       : !item.selectable ? 'File details are unavailable or the format is unsupported. Try refreshing the grid.'
       : item.video ? 'Playback streams from Google Photos. Select the video to include it in your import.'
         : 'This image is a Google Photos preview.';
@@ -3054,7 +3076,7 @@
     watchTask(task, async (done) => {
       if (done.state === 'done' && !done.result.cancelled) {
         const r = done.result;
-        el('gp-result').innerHTML = `<p class="notice ok">Compared ${plural(r.items, 'item')}: ${r.missing} not in the library, ${r.similar} the same shot as a different file, ${r.library} in the library.</p>`;
+        el('gp-result').innerHTML = `<p class="notice ok">Compared ${plural(r.items, 'item')}: ${r.missing} not in the library, ${r.similar} the same shot as a different file, ${r.library} in the library${r.skipped ? `, ${r.skipped} skipped` : ''}.</p>`;
       } else {
         el('gp-result').innerHTML = `<p class="error-text">${escapeHtml(done.error || done.state)}</p>`;
       }

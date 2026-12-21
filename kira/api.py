@@ -95,6 +95,7 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "gphotos", "index"), ("GET",), "_h_gphotos_index", True),
     (("api", "gphotos", "import"), ("POST",), "_h_gphotos_import", True),
     (("api", "gphotos", "scan"), ("POST",), "_h_gphotos_scan", True),
+    (("api", "gphotos", "skip"), ("POST",), "_h_gphotos_skip", True),
     (("api", "gphotos", "thumbnail"), ("GET", "HEAD"), "_h_gphotos_thumbnail", True),
     (("api", "gphotos", "video"), ("GET", "HEAD"), "_h_gphotos_video", True),
     (("api", "photos", "check"), ("POST",), "_h_photos_check", True),
@@ -740,6 +741,13 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             conflicts=("gphotos-import",),
         )
         self._send_json(task, status=HTTPStatus.ACCEPTED)
+
+    def _h_gphotos_skip(self, params: dict, query: dict) -> None:
+        body = self._read_json()
+        skipped = body.get("skipped", True)
+        if not isinstance(skipped, bool):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose whether to skip these items")
+        self._send_json(self.app.gphotos_index.skip(body.get("media_keys"), skipped))
 
     def _h_gphotos_import(self, params: dict, query: dict) -> None:
         body = self._read_json()

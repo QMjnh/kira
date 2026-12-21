@@ -50,6 +50,8 @@ Versions are never overwritten or renamed. One version per photo is the **Final*
 
 On the desktop, open **Import**. The source defaults to **Google Photos**. Scan if the grid is empty. Open a month or **Every item**, then use **Not in library** for new shots or **Same shot, other file** for alternate versions. Tick the top-left boxes, Shift-click a range, or use **Select all** for every eligible photo and video in the filtered view, including those below **Show more**. Selections carry across months until you clear them or reload.
 
+For items that will never belong in a shoot, such as screenshots and receipts, select them and press **Skip**, or use **Skip** in an item's preview. Skipped items leave the default view and the missing count, and stay skipped after a rescan. The **Skipped** filter lists them; open one and choose **Don't skip** to bring it back.
+
 Use **Videos only** to find clips or **Photos & videos** to select both together. Click a video thumbnail and press Play to stream it before importing. Playback depends on your browser’s codec support. You can still download videos that the browser cannot play. Google may convert Storage saver videos, so the final file size can differ from the estimate. Live Photos keep their still and motion clip together.
 
 Select **Review import** to check the combined list and choose a new or existing shoot. The download starts when you press **Download to Kira**. Kira downloads up to ten files at once. It skips identical files and may file edits with their originals. Failed or stopped downloads stay selected for retry while the page stays open.

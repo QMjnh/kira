@@ -446,6 +446,50 @@ class LibraryWorkflowTest(unittest.TestCase):
         index._repair_cached_times()
         self.assertEqual(index.listing("all"), result)
 
+    def test_skipped_google_photos_items_leave_the_default_view_and_downloads(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        index = self.app.gphotos_index
+        index.web = FakeWeb()
+        index.state.executemany(
+            """INSERT INTO gp_items (media_key, file_name, size, taken_ms, local_time, dedup_key, thumbnail_url,
+                                     width, height, video, archived, owned, seen_at, status)
+               VALUES (?,?,10,0,?,?,?,0,0,0,0,1,'now',?)""",
+            [
+                ("shot", "Screenshot.PNG", "2026:03:01 10:00:00", "d1", "https://lh3.example/shot", "missing"),
+                ("keep", "IMG_1.JPG", "2026:03:01 09:00:00", "d2", "https://lh3.example/keep", "missing"),
+                ("known", "IMG_2.JPG", "2026:02:01 09:00:00", "d3", "https://lh3.example/known", "library"),
+            ],
+        )
+        index.state.set("gp_index_scanned_at", "now")
+
+        # Items already in the library can't be skipped; unknown keys are ignored.
+        changed = self.request("POST", "/api/gphotos/skip", {"media_keys": ["shot", "known", "gone"]})
+        self.assertEqual(changed, {"changed": 1})
+        listing = index.listing("all")
+        self.assertEqual([item["media_key"] for item in listing["items"]], ["keep", "known"])
+        self.assertEqual((listing["total_missing"], listing["totals"]["skipped"]), (1, 1))
+        march = next(month for month in listing["months"] if month["month"] == "2026-03")
+        self.assertEqual((march["missing"], march["skipped"], march["cover"]), (1, 1, "keep"))
+        skipped = index.listing("all", "skipped")["items"]
+        self.assertEqual([(item["media_key"], item["selectable"]) for item in skipped], [("shot", False)])
+        self.assertEqual(index.listing("all", kind="photo")["total_missing"], 1)
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            self.request("POST", "/api/gphotos/import", {"shoot_name": "Trip", "media_keys": ["shot"]})
+        self.assertEqual(refused.exception.code, 409)
+
+        # The mark outlives the snapshot a rescan replaces.
+        rows = [dict(row) for row in index.state.execute("SELECT * FROM gp_items")]
+        for row in rows:
+            row["video"], row["archived"], row["owned"] = bool(row["video"]), bool(row["archived"]), True
+        index._store(rows)
+        self.assertEqual(index.listing("all", "skipped")["items"][0]["media_key"], "shot")
+
+        self.request("POST", "/api/gphotos/skip", {"media_keys": ["shot"], "skipped": False})
+        self.assertEqual(index.listing("all")["total_missing"], 2)
+        with self.assertRaises(urllib.error.HTTPError) as invalid:
+            self.request("POST", "/api/gphotos/skip", {"media_keys": []})
+        self.assertEqual(invalid.exception.code, 400)
+
     def test_google_photos_items_are_matched_to_the_library_without_downloads(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         for number in (1, 2, 4):

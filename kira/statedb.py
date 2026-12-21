@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS gp_items (
     status TEXT NOT NULL DEFAULT 'unmatched', match TEXT, seen_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS gp_items_hash_size ON gp_items(dedup_key, size);
+-- Google Photos items the user set aside as not for the library. Kept across rescans.
+CREATE TABLE IF NOT EXISTS gp_skipped (media_key TEXT PRIMARY KEY, skipped_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS drive_files_sha ON drive_files(sha256);
 CREATE INDEX IF NOT EXISTS source_hashes_folder ON source_hashes(folder);
 """

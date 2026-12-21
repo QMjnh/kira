@@ -162,7 +162,7 @@
             <h2 id="gp-title" class="hidden"></h2>
           </div>
           <p id="gp-summary" class="muted"></p>
-          <p class="muted small-text">Tick photos and videos to import together. Click a thumbnail to preview it. Live Photos include their motion clips.</p>
+          <p class="muted small-text">Tick photos and videos to import together, or skip ones that will never belong in a shoot, like screenshots. Click a thumbnail to preview it. Live Photos include their motion clips.</p>
           <div id="gp-result" class="result"></div>
           <div id="gp-import-result" class="result" role="status"></div>
           <div id="gp-toolbar" class="toolbar hidden">
@@ -181,6 +181,7 @@
                 <button type="button" data-gp-filter="missing">Not in library</button>
                 <button type="button" data-gp-filter="similar">Same shot, other file</button>
                 <button type="button" data-gp-filter="library">In library</button>
+                <button type="button" data-gp-filter="skipped">Skipped</button>
               </div>
             </div>
             <div class="row wrap gp-actions">
@@ -188,6 +189,7 @@
               <button id="gp-select-all" class="quiet-button small hidden" type="button"></button>
               <button id="gp-clear" class="quiet-button small hidden" type="button">Clear</button>
               <button id="gp-compare" class="quiet-button small hidden" type="button" title="Compare selected items side by side">Compare</button>
+              <button id="gp-skip" class="quiet-button small hidden" type="button" title="Set selected items aside as not for the library, such as screenshots. They leave this view and stay skipped after a rescan.">Skip</button>
               <button id="gp-add" class="primary-button small hidden" type="button" aria-haspopup="dialog" disabled>Review import</button>
               <button id="gp-stop" class="quiet-button small hidden" type="button">Stop download</button>
             </div>
@@ -400,6 +402,7 @@
             <a id="gp-shoot" class="quiet-button small link-button hidden">Open in library</a>
           </div>
           <button id="gp-toggle" type="button" class="primary-button"></button>
+          <button id="gp-skip-one" type="button" class="quiet-button" title="Set aside as not for the library, such as a screenshot">Skip</button>
           <p id="gp-hint" class="muted small-text"></p>
         </aside>
       </div>
