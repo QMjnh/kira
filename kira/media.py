@@ -20,6 +20,9 @@ INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 EDIT_SUFFIX = re.compile(
     r"(?:[\s_-]+(?:(?:edited?|edit|final|copy|lr|lightroom|google)(?:[\s_-]*v?\d+)?|v\d+)|\s*\(\d+\))$", re.IGNORECASE
 )
+# iPhone exports name the edited render IMG_E1234, the original's adjustments IMG_O1234.AAE
+# and the edit archive IMG_A1234, all belonging to the capture IMG_1234.
+APPLE_VARIANT = re.compile(r"^(IMG)_([EOA])(\d{4})$", re.IGNORECASE)
 RAW_EXTENSIONS = {
     ".3fr",
     ".arw",

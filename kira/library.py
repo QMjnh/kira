@@ -46,6 +46,7 @@ from PIL import Image, ImageOps
 from . import quick_edit, visual
 from .errors import KiraError
 from .media import (
+    APPLE_VARIANT,
     EDIT_SUFFIX,
     INVALID_FILENAME,
     MEDIA_EXTENSIONS,
@@ -131,7 +132,13 @@ def base_stem(name: str) -> str:
 
 def stem_key(name: str) -> str:
     """Case-insensitive key shared by every file name that belongs to one capture."""
-    return match_key(base_stem(name) + ".x")
+    return APPLE_VARIANT.sub(r"\1_\3", match_key(base_stem(name) + ".x"))
+
+
+def apple_variant(name: str) -> str:
+    """'E', 'O' or 'A' for an iPhone export's edit, adjustments or archive name, else ''."""
+    found = APPLE_VARIANT.match(base_stem(name))
+    return found.group(2).upper() if found else ""
 
 
 def _capture_seconds(value: str) -> float | None:
@@ -1086,6 +1093,18 @@ class Library:
     ) -> dict:
         name_key = stem_key(name)
         edit_like = bool(metadata.get("edited")) or source_kind == "ipad"
+        if apple_variant(name) == "E":
+            # The iPhone's own edit name outranks capture times, which its edited exports may drop or shift.
+            named = [
+                (shoot, photo)
+                for photo in shoot["photos"].values()
+                if photo.get("kind", "photo") == "photo"
+                and not apple_variant(photo["stem"])
+                and name_key in self._stem_keys(photo)
+            ]
+            if len(named) == 1:
+                return self._attach(named[0], "edit", "iPhone edit of the same photo")
+            edit_like = True
         pixels = int(metadata.get("width", 0)) * int(metadata.get("height", 0))
         cache: dict[str, tuple[int, int] | None] = {}
 
@@ -1279,7 +1298,8 @@ class Library:
         if role in {"sidecar", "project"}:
             source_stem = base_stem(name)
             rest = name[len(source_stem) :] if name.casefold().startswith(source_stem.casefold()) else extension
-            file_name = f"{photo['stem']}{rest}"
+            # IMG_O1234.AAE is not IMG_1234.AAE: renaming it to the stem would replace that sidecar.
+            file_name = name if apple_variant(name) else f"{photo['stem']}{rest}"
             existing = next((item for item in photo["files"] if item["name"].casefold() == file_name.casefold()), None)
             if existing:
                 # Sidecars and project files change in place; the previous state goes to the trash.
@@ -1751,9 +1771,10 @@ class Library:
     def rescan(self, shoot_id: str) -> dict:
         """Notice files saved into the shoot folder by an editor, and files that changed or vanished."""
         self._require_online()
-        report = {"added": [], "changed": [], "missing": [], "waiting": []}
+        report = {"added": [], "changed": [], "missing": [], "waiting": [], "regrouped": []}
         with self.lock:
             shoot = self.shoot(shoot_id)
+            report["regrouped"] = self._regroup_apple_exports(shoot)
             tracked: dict[Path, tuple[dict | None, dict]] = {}
             for photo in shoot["photos"].values():
                 for record in photo["files"]:
@@ -1831,6 +1852,102 @@ class Library:
                 report["waiting"].append(f"{path.name}: {getattr(exc, 'message', exc)}")
         self._flush(set(self.shoots))
         return report
+
+    def _regroup_apple_exports(self, shoot: dict) -> list[str]:
+        """Fold iPhone edits and adjustment files that older imports filed on their own into their photo."""
+        owners: dict[str, list[dict]] = {}
+        for photo in shoot["photos"].values():
+            if photo.get("kind", "photo") == "photo" and not apple_variant(photo["stem"]):
+                owners.setdefault(stem_key(photo["stem"] + ".x"), []).append(photo)
+        regrouped = []
+        for photo in list(shoot["photos"].values()):
+            found = owners.get(stem_key(photo["stem"] + ".x"), [])
+            if apple_variant(photo["stem"]) == "E" and photo.get("kind", "photo") == "photo" and len(found) == 1:
+                self._fold_photo(shoot, photo, found[0])
+                regrouped.append(photo["stem"])
+        for record in list(shoot.get("loose", [])):
+            source = shoot["path"] / record["name"]
+            if not (apple_variant(record["name"]) and file_kind(record["name"]) == "sidecar" and source.exists()):
+                continue
+            key = stem_key(record["name"])
+            found = [(shoot, photo) for photo in owners.get(key, [])]
+            if not found:
+                # Exported in a later batch than its photo, which another shoot holds.
+                found = [
+                    (other, photo)
+                    for other in self.shoots.values()
+                    for photo in other["photos"].values()
+                    if photo.get("kind", "photo") == "photo"
+                    and not apple_variant(photo["stem"])
+                    and stem_key(photo["stem"] + ".x") == key
+                ]
+            if len(found) != 1:
+                continue
+            owner, photo = found[0]
+            target = self._folder_for(owner, photo, "sidecar") / record["name"]
+            if target != source:
+                target = self._free_path(target.parent, record["name"])
+                self._move(source, target)
+            shoot["loose"].remove(record)
+            record.update(name=target.name, role="sidecar")
+            photo["files"].append(record)
+            if owner is not shoot:
+                self._touch(owner)
+            regrouped.append(record["name"])
+        if regrouped:
+            self._touch(shoot)
+        return regrouped
+
+    def _fold_photo(self, shoot: dict, source: dict, target: dict) -> None:
+        """Turn every file of ``source`` into a version of ``target``, then drop ``source``."""
+        edit = max((int(record.get("edit", 0)) for record in target["files"]), default=0)
+        copies = sum(1 for record in target["files"] if record["role"] == "copy")
+        has_live = any(record["role"] == "live" for record in target["files"])
+        plan, renamed = [], []
+        for record in source["files"]:
+            role, number, extension = record["role"], None, Path(record["name"]).suffix.lower()
+            if role in {"original", "edit"} or (role == "live" and has_live):
+                edit += 1
+                role, number, name = "edit", edit, f"{target['stem']}_edit{edit}{extension}"
+            elif role == "copy":
+                copies += 1
+                name = f"{target['stem']}_copy{copies}{extension}"
+            else:
+                # Live videos, sidecars and project files keep their exact names.
+                name = record["name"]
+            current = self.file_path(shoot, source, record)
+            destination = self._folder_for(shoot, target, role) / name
+            if not record.get("missing") and destination != current:
+                destination = self._free_path(destination.parent, name)
+                name = destination.name
+                plan.append((current, destination, role in READ_ONLY_ROLES))
+            renamed.append((record, name, role, number))
+        self._move_group(plan, source["stem"])
+        final = None
+        for record, name, role, number in renamed:
+            old_name = record["name"]
+            if source.get("final") == old_name:
+                final = name
+            record.update(name=name, role=role)
+            if number:
+                record["edit"] = number
+            else:
+                record.pop("edit", None)
+            known = self.by_sha.get(record["sha256"])
+            if known and known[1] == source["id"]:
+                self.by_sha[record["sha256"]] = (shoot["id"], target["id"], name)
+            target["files"].append(record)
+            self.state.execute(
+                "UPDATE outbox SET photo_id=?, file_name=? WHERE photo_id=? AND file_name=?",
+                (target["id"], name, source["id"], old_name),
+            )
+        if final and not target.get("final"):
+            target["final"] = final
+        target["tags"] = list(dict.fromkeys([*target.get("tags", []), *source.get("tags", [])]))
+        captured = source["capture"].get("time")
+        if captured:
+            self.by_time.get(captured, set()).discard((shoot["id"], source["id"]))
+        del shoot["photos"][source["id"]]
 
     def _overwritten(self, shoot: dict, photo: dict, record: dict, path: Path, digest: str) -> None:
         """An editor saved over a tracked file: keep the new bytes as a new edit."""

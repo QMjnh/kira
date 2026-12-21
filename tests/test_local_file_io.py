@@ -3,6 +3,8 @@
 import hashlib
 import io
 import json
+import os
+import re
 import stat
 import tempfile
 import unittest
@@ -98,6 +100,97 @@ class LocalFileIOTest(unittest.TestCase):
         with patch.object(Library, "_signature_of", side_effect=AssertionError("should not decode a preview")):
             report = self.lib.import_folder(self.card, sid)
         self.assertEqual(report["counts"], {"new": 2})
+
+    def apple_export(self, folder: Path) -> None:
+        """An iPhone export of one edited photo: original, edited render and both adjustment files."""
+        make_photo(folder / "IMG_4860.JPG", taken="2026:01:15 21:48:01", seed=1)
+        # Edited renders can carry a later time than the capture.
+        make_photo(folder / "IMG_E4860.JPG", taken="2026:01:15 21:48:35", seed=1, tint=60)
+        (folder / "IMG_4860.AAE").write_bytes(b"<plist>edit</plist>")
+        (folder / "IMG_O4860.AAE").write_bytes(b"<plist>original</plist>")
+
+    def test_regrouping_keeps_sidecars_of_the_edit_in_place(self):
+        sid = self.lib.create_shoot("2026-01 iPhone", "2026")["id"]
+        make_photo(self.card / "IMG_4860.JPG", taken="2026:01:15 21:48:01", seed=1)
+        make_photo(self.card / "IMG_E4860.JPG", taken="2026:01:15 21:48:35", seed=1, tint=60)
+        (self.card / "IMG_E4860.xmp").write_bytes(b"<xmp/>")
+        with patch("kira.library.APPLE_VARIANT", re.compile(r"(?!)(.)(.)(.)")):
+            self.lib.import_folder(self.card, sid)
+        self.assertEqual(self.lib.rescan(sid)["regrouped"], ["IMG_E4860"])
+        (photo,) = self.lib.shoot(sid)["photos"].values()
+        names = sorted(record["name"] for record in photo["files"])
+        self.assertEqual(names, ["IMG_4860.JPG", "IMG_4860_edit1.jpg", "IMG_E4860.xmp"])
+        self.assertTrue((self.lib.shoot(sid)["path"] / "IMG_E4860.xmp").is_file())
+
+    def test_rescan_files_an_adjustment_file_with_its_photo_in_another_shoot(self):
+        trip = self.lib.create_shoot("Baltimore", "2026")["id"]
+        month = self.lib.create_shoot("2026-05 iPhone", "2026")["id"]
+        make_photo(self.card / "IMG_7268.JPG", taken="2026:05:26 07:54:03", seed=1)
+        self.lib.import_folder(self.card, trip)
+        later = self.base / "later"
+        later.mkdir()
+        (later / "IMG_O7268.AAE").write_bytes(b"<plist>original</plist>")
+        self.lib.import_folder(later, month)
+        self.assertEqual([record["name"] for record in self.lib.shoot(month)["loose"]], ["IMG_O7268.AAE"])
+
+        self.assertEqual(self.lib.rescan(month)["regrouped"], ["IMG_O7268.AAE"])
+        self.assertEqual(self.lib.shoot(month)["loose"], [])
+        (photo,) = self.lib.shoot(trip)["photos"].values()
+        self.assertIn("IMG_O7268.AAE", [record["name"] for record in photo["files"]])
+        self.assertTrue((self.lib.shoot(trip)["path"] / "IMG_O7268.AAE").is_file())
+        self.assertFalse((self.lib.shoot(month)["path"] / "IMG_O7268.AAE").exists())
+        self.lib.open(self.root)
+        (photo,) = self.lib.shoot(trip)["photos"].values()
+        self.assertIn("IMG_O7268.AAE", [record["name"] for record in photo["files"]])
+
+    def assert_one_edited_photo(self, sid: str) -> dict:
+        photos = list(self.lib.shoot(sid)["photos"].values())
+        self.assertEqual(len(photos), 1)
+        files = {record["name"]: record["role"] for record in photos[0]["files"]}
+        self.assertEqual(
+            files,
+            {
+                "IMG_4860.JPG": "original",
+                "IMG_4860_edit1.jpg": "edit",
+                "IMG_4860.AAE": "sidecar",
+                "IMG_O4860.AAE": "sidecar",
+            },
+        )
+        folder = self.lib.shoot(sid)["path"]
+        self.assertEqual({path.name for path in folder.iterdir() if path.is_file()} - {"_kira.json"}, set(files))
+        self.assertEqual(self.lib.shoot(sid)["loose"], [])
+        return photos[0]
+
+    def test_iphone_edit_exports_file_as_versions_of_their_photo(self):
+        sid = self.lib.create_shoot("2026-01 iPhone", "2026")["id"]
+        self.apple_export(self.card)
+        self.lib.import_folder(self.card, sid)
+        photo = self.assert_one_edited_photo(sid)
+        self.assertEqual(self.lib.effective_final(photo), "IMG_4860_edit1.jpg")
+        self.assertEqual((self.card / "IMG_O4860.AAE").read_bytes(), b"<plist>original</plist>")
+
+    def test_rescan_regroups_iphone_edits_filed_by_older_imports(self):
+        sid = self.lib.create_shoot("2026-01 iPhone", "2026")["id"]
+        self.apple_export(self.card)
+        with patch("kira.library.APPLE_VARIANT", re.compile(r"(?!)(.)(.)(.)")):
+            self.lib.import_folder(self.card, sid)
+        shoot = self.lib.shoot(sid)
+        self.assertEqual(sorted(photo["stem"] for photo in shoot["photos"].values()), ["IMG_4860", "IMG_E4860"])
+        self.assertEqual([record["name"] for record in shoot["loose"]], ["IMG_O4860.AAE"])
+        edited = next(photo for photo in shoot["photos"].values() if photo["stem"] == "IMG_E4860")
+        self.lib.update_tags(sid, [edited["id"]], ["keep"], [])
+        digest = edited["files"][0]["sha256"]
+
+        report = self.lib.rescan(sid)
+        self.assertEqual(sorted(report["regrouped"]), ["IMG_E4860", "IMG_O4860.AAE"])
+        self.assertEqual(report["added"], [])
+        photo = self.assert_one_edited_photo(sid)
+        self.assertEqual(photo["tags"], ["keep"])
+        self.assertEqual(self.lib.by_sha[digest], (sid, photo["id"], "IMG_4860_edit1.jpg"))
+        self.assertFalse(os.access(self.lib.shoot(sid)["path"] / "IMG_4860_edit1.jpg", os.W_OK))
+        self.lib.open(self.root)
+        self.assert_one_edited_photo(sid)
+        self.assertEqual(self.lib.rescan(sid)["regrouped"], [])
 
     def test_move_rejects_collisions_and_does_not_copy_on_access_errors(self):
         source = self.root / "first.jpg"
