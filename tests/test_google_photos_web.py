@@ -339,6 +339,19 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.assertEqual(self.service.status()["account_index"], 0)
         self.assertFalse(self.service.refresh_session(force=True))  # an injected client never calls Google
 
+    def test_host_and_dotted_cookie_are_sent_only_once_per_path(self) -> None:
+        raw = (
+            b"# Netscape HTTP Cookie File\n"
+            b"#HttpOnly_photos.google.com\tFALSE\t/\tTRUE\t0\tOSID\told\n"
+            b"photos.google.com\tFALSE\t/u\tTRUE\t0\tOSID\tother-path\n"
+            b".photos.google.com\tTRUE\t/\tTRUE\t0\tOSID\tnew\n"
+        )
+        with self.service._temporary_cookie_file(raw) as path:
+            normalized = path.read_bytes()
+        self.assertNotIn(b"old", normalized)
+        self.assertIn(b"other-path", normalized)
+        self.assertIn(b"new", normalized)
+
     def test_disconnect_during_verification_cannot_restore_the_connection(self) -> None:
         verifying, release = threading.Event(), threading.Event()
         browser = SimpleNamespace(

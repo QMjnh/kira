@@ -218,14 +218,20 @@ class GooglePhotosWebService:
             with self._temporary_cookie_file(raw) as path:
                 jar = MozillaCookieJar(str(path))
                 jar.load(ignore_discard=True, ignore_expires=True)
-                saved = {(c.domain, c.path, c.name): c.value for c in jar}
+                saved = {(c.domain.lstrip("."), c.path, c.name): c for c in jar}
                 changed = False
-                for cookie in cookies:
+                # curl_cffi iterates cookie names, its jar holds the Cookie objects.
+                for cookie in getattr(cookies, "jar", cookies):
                     domain = cookie.domain.casefold().lstrip(".")
                     if domain != "google.com" and not domain.endswith(".google.com"):
                         continue
-                    if saved.get((cookie.domain, cookie.path, cookie.name)) != cookie.value:
+                    key = (domain, cookie.path, cookie.name)
+                    previous = saved.get(key)
+                    if previous is None or previous.value != cookie.value:
+                        if previous is not None:
+                            jar.clear(previous.domain, previous.path, previous.name)
                         jar.set_cookie(cookie)
+                        saved[key] = cookie
                         changed = True
                 if not changed:
                     return False
@@ -1065,13 +1071,29 @@ class GooglePhotosWebService:
         except Exception as exc:
             raise GooglePhotosWebError("Stored Google Photos web session is unreadable; import it again") from exc
 
+    @staticmethod
+    def _unique_cookies(raw: bytes) -> bytes:
+        # curl can round-trip a host as .photos.google.com. requests sends both
+        # spellings from older jars, which Google rejects with CookieMismatch.
+        lines = raw.splitlines(keepends=True)
+        seen = set()
+        for index in reversed(range(len(lines))):
+            fields = lines[index].removeprefix(b"#HttpOnly_").split(b"\t")
+            if len(fields) != 7 or fields[0].startswith(b"#"):
+                continue
+            key = (fields[0].lower().lstrip(b"."), fields[2], fields[5])
+            if key in seen:
+                lines[index] = b""
+            seen.add(key)
+        return b"".join(lines)
+
     @contextmanager
     def _temporary_cookie_file(self, raw: bytes) -> Iterator[Path]:
         handle = tempfile.NamedTemporaryFile(prefix=".kira-google-web-", suffix=".txt", dir=self.root, delete=False)
         path = Path(handle.name)
         try:
             with handle:
-                handle.write(raw)
+                handle.write(self._unique_cookies(raw))
                 handle.flush()
                 os.fsync(handle.fileno())
             yield path
