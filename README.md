@@ -1,5 +1,8 @@
 # Kira
 
+<p align="center">
+  <img src="assets/kira-banner.svg" alt="Kira — Every photo. Every version. One library." width="100%">
+</p>
 Editing photos should not feel like moving house.
 
 Right now, the workflow often looks like this:
