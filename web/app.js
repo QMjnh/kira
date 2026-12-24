@@ -2601,14 +2601,17 @@
     ]);
     if (request !== cloudRequest) return;
     const account = status.account;
-    el('google-account-state').textContent = !account.configured && state.bootstrap?.installed
-      ? 'This copy of Kira was built without Google sign-in.'
-      : !account.configured ? `To enable backup and uploads, save your Google OAuth credentials as google-oauth-client.json in ${state.bootstrap?.data_dir || 'Kira’s data folder'}.`
-      : account.connected ? (account.needs_consent ? 'Connected, but Kira needs extra permissions. Click Reconnect.' : 'Connected for Drive backup and Photos uploads.') : 'Not connected.';
-    el('google-connect').textContent = account.connected ? 'Reconnect' : 'Connect Google';
-    el('google-connect').disabled = !account.configured;
-    el('google-disconnect').classList.toggle('hidden', !account.connected);
+    el('google-notice').classList.toggle('hidden', account.configured && !account.signed_out);
+    el('google-notice').textContent = account.configured ? 'Google signed Kira out. Connect again to continue.'
+      : state.bootstrap?.installed ? 'This copy of Kira was built without Google sign-in.'
+      : `To enable backup and uploads, save your Google OAuth credentials as google-oauth-client.json in ${state.bootstrap?.data_dir || 'Kira’s data folder'}.`;
+    document.querySelectorAll('[data-google]').forEach((button) => { button.disabled = !account.configured; });
+    el('google-account').classList.toggle('hidden', !account.connected);
+    el('google-account-state').textContent = `Connected for ${[account.drive && 'Drive backup', account.photos && 'Photos uploads'].filter(Boolean).join(' and ')}.`;
     const drive = status.drive;
+    el('drive-connect').classList.toggle('hidden', drive.connected);
+    el('drive-backup').classList.toggle('hidden', !drive.connected);
+    el('drive-facts').classList.toggle('hidden', !drive.connected && !drive.last_run);
     const uploadSize = drive.pending_bytes >= 1e9 ? `${(drive.pending_bytes / 1e9).toFixed(2)} GB` : bytes(drive.pending_bytes);
     el('drive-facts').innerHTML = `
       <dt>Selected</dt><dd>${plural(drive.finals ?? 0, 'Final')} · ${plural(drive.unedited ?? 0, 'unedited JPEG')}</dd>
@@ -2623,9 +2626,10 @@
     if (!zipSupport) {
       el('drive-facts').innerHTML = '<dt>Update needed</dt><dd>Restart Kira and reload to enable ZIP backups.</dd>';
     }
-    el('drive-restore').classList.toggle('hidden', !status.restorable);
-    el('drive-restore').disabled = !drive.connected;
+    el('drive-restore').classList.toggle('hidden', !status.restorable || !drive.connected);
     const photos = status.photos;
+    el('photos-connect').classList.toggle('hidden', photos.upload_connected);
+    el('photos-upload').classList.toggle('hidden', !photos.upload_connected);
     el('photos-facts').innerHTML = `
       <dt>New uploads</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` · ${photos.skipped_finals} unsupported` : ''}</dd>
       ${photos.ipad_auto_backup ? `<dt>iPad edits awaiting confirmation</dt><dd>${photos.waiting_for_ipad}</dd>` : ''}
@@ -2633,7 +2637,7 @@
       <dt>Web session</dt><dd>${photos.web_signed_in ? `signed in${photos.web.account ? ` as ${escapeHtml(photos.web.account)}` : ''}` : 'not signed in'}</dd>
       <dt>Last check</dt><dd>${escapeHtml(when(photos.last_check))}</dd>
       ${photos.phone_not_in_photos ? `<dt>Phone originals without an exact match</dt><dd>${photos.phone_not_in_photos}</dd>` : ''}`;
-    el('photos-upload').disabled = !photos.upload_connected || (!photos.web_signed_in && !photos.pending_finals);
+    el('photos-upload').disabled = !photos.web_signed_in && !photos.pending_finals;
     el('photos-upload').textContent = photos.web_signed_in ? 'Sync Finals' : 'Upload only';
     el('photos-check').disabled = !photos.web_signed_in;
     el('photos-ipad-backup').checked = !!photos.ipad_auto_backup;
@@ -2678,15 +2682,16 @@
     renderCleanup();
   });
 
-  el('google-connect').addEventListener('click', () => guarded(el('google-connect'), async () => {
-    const {url} = await post('/api/google/connect');
+  document.querySelectorAll('[data-google]').forEach((button) => button.addEventListener('click', () => guarded(button, async () => {
+    const {google: service} = button.dataset;
+    const {url} = await post('/api/google/connect', {service});
     window.open(url, '_blank');
     const poll = setInterval(async () => {
       const status = await api('/api/google/status');
-      if (status.account.connected && !status.account.needs_consent) { clearInterval(poll); loadCloud(); }
+      if (status.account[service]) { clearInterval(poll); loadCloud(); }
     }, 3000);
     setTimeout(() => clearInterval(poll), 300000);
-  }));
+  })));
   el('google-disconnect').addEventListener('click', () => guarded(el('google-disconnect'), async () => { await post('/api/google/disconnect'); loadCloud(); }));
 
   el('web-signin').addEventListener('click', () => guarded(el('web-signin'), async () => {

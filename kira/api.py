@@ -31,7 +31,7 @@ import qrcode.image.svg
 from . import APP_NAME, APP_VERSION, archives
 from .app import KiraApp
 from .errors import KiraError
-from .google_auth import GoogleError
+from .google_auth import SERVICES, GoogleError
 from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
@@ -1020,9 +1020,11 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _h_google_connect(self, params: dict, query: dict) -> None:
-        self._discard_optional_body()
+        service = self._read_json().get("service")
+        if service not in SERVICES:
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose Google Drive or Google Photos")
         port = self.server.server_address[1]
-        self._send_json({"url": self.app.auth.start(f"http://127.0.0.1:{port}/")})
+        self._send_json({"url": self.app.auth.start(f"http://127.0.0.1:{port}/", service)})
 
     def _h_google_disconnect(self, params: dict, query: dict) -> None:
         self._discard_optional_body()
@@ -1245,11 +1247,11 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         error = _query(query, "error")
         if error:
             raise GoogleError(f"Google sign-in was cancelled: {error}")
-        self.app.auth.finish(_query(query, "code"), _query(query, "state"))
+        name = self.app.auth.finish(_query(query, "code"), _query(query, "state"))
         self._send_html(
             "<!doctype html><meta charset='utf-8'><title>Kira</title>"
             "<body style='font:16px system-ui;padding:40px'>"
-            "<h1>Google connected</h1>"
+            f"<h1>{name} connected</h1>"
             "<p>You can close this window and return to Kira.</p>"
             "<script>setTimeout(() => window.close(), 1200)</script></body>"
         )

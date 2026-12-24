@@ -94,7 +94,7 @@ ruff format .
 | `kira/gphotos.py` | Google Photos sync: presence checks (base64 SHA-1), Final uploads via official API, managed private album reconciliation (**★ All Finals** & **Finals · Shoot**), Clean up plan/apply (Archive), and optional automatic smaller-iPad-edit archiving. |
 | `kira/gpindex.py` | Google Photos metadata index: scans without downloading originals, multi-stage library matching (links → exact hashes → name + capture time), **Skip** state, bounded parallel grid downloader (photos, standalone videos, Live Photos), and desktop-only streaming video proxy. |
 | `kira/sources.py` | Local drives browser: parallel hashing of external folders/cards, cross-drive duplicate detection, `_trash` duplicate shortcuts on cards, moving library-duplicate files on the library drive into library trash. |
-| `kira/google_auth.py` | Single OAuth flow (Drive `drive.file`, Photos append-only, app-created read), DPAPI-encrypted token storage on Windows, retry helpers. |
+| `kira/google_auth.py` | OAuth for Drive (`drive.file`) and Photos (append-only), consented to one at a time and kept in one DPAPI-encrypted token; retry helpers. |
 | `kira/google_photos_web.py` | Unofficial Google Photos web client wrapper (`gpwc`): library listing, item details, hash lookups, album reconciliation, and Archive. |
 | `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
 | `kira/http_pool.py` | Shared thread-safe HTTP transport (`curl_cffi` HTTP/2–3 with automatic vendored `requests` HTTP/1.1 fallback) and bounded-RAM multi-stream `Range` downloader. |

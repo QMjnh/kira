@@ -1,8 +1,9 @@
 """Google sign-in for the official APIs Kira uses: Drive backup and Google Photos uploads.
 
-One OAuth consent covers both. Tokens are encrypted with Windows DPAPI for the
-current user. ``drive.file`` only reaches files Kira created; Photos access is
-append-only plus read access to what Kira itself uploaded.
+People connect the two separately, so each consent screen asks for one thing. Tokens are
+encrypted with Windows DPAPI for the current user. ``drive.file`` only reaches files Kira
+created; Photos access can only add photos. Google needs no review for ``drive.file``, while
+Photos access shows a warning until Google has verified the OAuth client.
 """
 
 from __future__ import annotations
@@ -26,8 +27,8 @@ from .paths import CLIENT_FILE
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 PHOTOS_APPEND_SCOPE = "https://www.googleapis.com/auth/photoslibrary.appendonly"
-PHOTOS_APP_READ_SCOPE = "https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata"
-SCOPES = (DRIVE_SCOPE, PHOTOS_APPEND_SCOPE, PHOTOS_APP_READ_SCOPE)
+SERVICES = {"drive": DRIVE_SCOPE, "photos": PHOTOS_APPEND_SCOPE}
+SERVICE_NAMES = {"drive": "Google Drive", "photos": "Google Photos"}
 AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
@@ -153,27 +154,38 @@ class GoogleAuth:
         except GoogleError:
             configured = False
         granted = self.granted()
+        signed_out = bool(granted) and not self._load().get("refresh_token")
+        if signed_out:
+            granted = set()
         return {
             "configured": configured,
             "connected": bool(granted),
-            "drive": DRIVE_SCOPE in granted,
-            "photos_upload": PHOTOS_APPEND_SCOPE in granted,
-            "needs_consent": bool(granted) and not set(SCOPES) <= granted,
+            "signed_out": signed_out,
+            **{service: scope in granted for service, scope in SERVICES.items()},
         }
 
-    def start(self, redirect_uri: str) -> str:
+    def start(self, redirect_uri: str, service: str) -> str:
+        """The consent page for ``service``. Google sends the answer to ``redirect_uri``."""
         client = self._client()
+        # A desktop app cannot add to what it already has; a new sign-in replaces it. So ask for that again too.
+        granted = self.granted()
+        scopes = [scope for name, scope in SERVICES.items() if name == service or scope in granted]
         state = secrets.token_urlsafe(24)
         verifier = secrets.token_urlsafe(64)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         with self.lock:
-            self.pending[state] = {"verifier": verifier, "redirect_uri": redirect_uri, "expires": time.time() + 600}
+            self.pending[state] = {
+                "service": service,
+                "verifier": verifier,
+                "redirect_uri": redirect_uri,
+                "expires": time.time() + 600,
+            }
         query = urlencode(
             {
                 "client_id": client["client_id"],
                 "redirect_uri": redirect_uri,
                 "response_type": "code",
-                "scope": " ".join(SCOPES),
+                "scope": " ".join(scopes),
                 "access_type": "offline",
                 "prompt": "consent",
                 "state": state,
@@ -183,7 +195,8 @@ class GoogleAuth:
         )
         return f"{AUTH_ENDPOINT}?{query}"
 
-    def finish(self, code: str, state: str) -> None:
+    def finish(self, code: str, state: str) -> str:
+        """Trade Google's answer for a token. Returns the name of the service it connected."""
         with self.lock:
             pending = self.pending.pop(state, None)
         if not pending or pending["expires"] < time.time():
@@ -203,10 +216,15 @@ class GoogleAuth:
         )
         if not token.get("access_token"):
             raise GoogleError("Google did not return an access token")
+        name = SERVICE_NAMES[pending["service"]]
+        if not _has_scope(token, SERVICES[pending["service"]]):
+            # People can untick a permission on Google's page. Keep what was connected before.
+            raise GoogleError(f"{name} was left unticked. Connect again and allow it.")
         token["expires_at"] = time.time() + int(token.get("expires_in", 3600)) - 60
         protect_json(self.token_path, token)
         with self.lock:
             self._token_cache = None
+        return name
 
     def access_token(self, scope: str) -> str:
         # Lock-free fast path: every upload worker asks for a token, and a live one needs no disk read.
@@ -216,23 +234,32 @@ class GoogleAuth:
         with self.lock:
             token = self._load()
             if not _has_scope(token, scope):
-                raise GoogleError("Reconnect your Google account to allow Drive backup and Photos uploads")
+                name = next(SERVICE_NAMES[service] for service, value in SERVICES.items() if value == scope)
+                raise GoogleError(f"Connect {name} on the Cloud page first")
             if _live(token):
                 return str(token["access_token"])
             refresh = token.get("refresh_token")
             if not refresh:
                 raise GoogleError("Google sign-in expired; connect again")
             client = self._client()
-            refreshed = request_json(
-                TOKEN_ENDPOINT,
-                method="POST",
-                form={
-                    "client_id": client["client_id"],
-                    "client_secret": client["client_secret"],
-                    "refresh_token": refresh,
-                    "grant_type": "refresh_token",
-                },
-            )
+            try:
+                refreshed = request_json(
+                    TOKEN_ENDPOINT,
+                    method="POST",
+                    form={
+                        "client_id": client["client_id"],
+                        "client_secret": client["client_secret"],
+                        "refresh_token": refresh,
+                        "grant_type": "refresh_token",
+                    },
+                )
+            except GoogleError as exc:
+                if str(exc) != "invalid_grant":
+                    raise
+                # Access was removed or ran out. Remember only what was allowed, to ask for the same again.
+                protect_json(self.token_path, {"scope": token["scope"]})
+                self._token_cache = None
+                raise GoogleError("Google signed Kira out. Connect again on the Cloud page.") from exc
             token.update(refreshed)
             token["refresh_token"] = refresh
             token["expires_at"] = time.time() + int(refreshed.get("expires_in", 3600)) - 60

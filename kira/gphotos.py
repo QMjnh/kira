@@ -683,7 +683,7 @@ class PhotosSync:
         pending, waiting = self._upload_plan(entries)
         plan = json.loads(self.state.get("gphotos_cleanup_plan") or '{"items": []}')
         return {
-            "upload_connected": auth["photos_upload"],
+            "upload_connected": auth["photos"],
             "web_signed_in": bool(web.get("connected") or web.get("signed_in")),
             "web": web,
             "ipad_archive": self.ipad_archive_enabled(web.get("account")),
