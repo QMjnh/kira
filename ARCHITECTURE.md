@@ -28,6 +28,11 @@ cd kira
 
 `start-kira.ps1` runs `python server.py --port 8787 --data-dir kira-data`. Working data (SQLite state, manifest cache, thumbnails, encrypted tokens, settings) lives in `kira-data/` (override with `-DataDir`); the photo library folder itself is chosen in the UI. A `WriterLease` (`.writer.lock`) prevents two Kira processes from sharing one data directory simultaneously, and Kira refuses to start while another one answers on its port.
 
+| Flag | Effect |
+| --- | --- |
+| `--host` | Listen on exactly this address. Without it, Kira listens on loopback and the iPad page switches network access on and off (outside Windows it always listens on every address). |
+| `--port`, `--data-dir`, `--no-open` | Port, working folder, and whether to open the browser. |
+
 ### Tests & linting
 
 ```powershell
@@ -57,7 +62,7 @@ ruff format .
 | `kira/main.py` | CLI flags, already-running check, `WriterLease` acquisition, server lifecycle. |
 | `kira/logs.py` | `log`, written to the console and a rotating `kira.log` (problems and milestones only). |
 | `kira/app.py` | `KiraApp`: settings, pairing secrets, and wiring for all services below. |
-| `kira/api.py` | HTTP layer: declarative `AUTHED_ROUTES` table, loopback & token auth, scoped Shortcut HMAC tokens, raw-body streaming uploads, range-capable file serving, QR pairing. |
+| `kira/api.py` | HTTP layer: loopback server plus the switchable network listener, declarative `AUTHED_ROUTES` table, loopback & token auth, scoped Shortcut HMAC tokens, raw-body streaming uploads, range-capable file serving, QR pairing. |
 | `kira/errors.py` | `KiraError` HTTP-status exception type. |
 | `kira/writer.py` | Cross-platform OS file lock (`WriterLease`) ensuring a single writer per data dir with graceful in-flight request draining. |
 | `kira/library.py` | Core library: shoot folders, `_kira.json` manifests, `ingest_file` classification, Review queue, rescans, Finals, `to-edit` tags, move between shoots, rejects, trash, previews. |
@@ -165,6 +170,7 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 
 ### Desktop & iPad pairing
 
+- On Windows, `KiraHTTPServer` listens on `127.0.0.1` and, while iPad access is on, a second listener on `0.0.0.0` shares its app and port (`POST /api/network`, saved as `network` in `config.json`). Switching never interrupts the desktop UI, and requests on connections left open by the iPad are refused once it is off. New installs start off; a `config.json` without the key keeps it on.
 - Desktop-only routes (`requires_local=True` in `AUTHED_ROUTES`) reject non-loopback clients.
 - Pairing presents a one-time QR secret or 6-digit code and returns a persistent device token supplied via `X-Kira-Token` (or `token` query parameter).
 - Shortcuts receive path-scoped HMAC tokens (`_shortcut_token`) rather than the master device token.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import os
 import threading
 import webbrowser
 from http import HTTPStatus
@@ -61,7 +62,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Kira — connects your camera, phone, PC and cloud into one photo workflow"
     )
-    parser.add_argument("--host", default="0.0.0.0", help="Interface to listen on")
+    parser.add_argument("--host", help="Listen on this address only, instead of turning iPad access on and off in Kira")
     parser.add_argument("--port", type=int, default=8787, help="TCP port")
     parser.add_argument(
         "--data-dir",
@@ -79,7 +80,15 @@ def start_server(args: argparse.Namespace) -> KiraHTTPServer:
         raise KiraError(
             HTTPStatus.CONFLICT, f"Kira {version} is already running at http://127.0.0.1:{args.port}. Stop it first."
         )
-    return build_server(args.host, args.port, args.data_dir)
+    # Elsewhere one port cannot be open to this PC and to the network separately, so there it is always both.
+    host = args.host or ("127.0.0.1" if os.name == "nt" else "0.0.0.0")
+    server = build_server(host, args.port, args.data_dir)
+    if not args.host and server.app.network_enabled:
+        try:
+            server.set_network(True)
+        except OSError as exc:
+            log.warning("The iPad cannot connect: another program uses port %s (%s)", args.port, exc)
+    return server
 
 
 def main() -> None:
@@ -92,7 +101,9 @@ def main() -> None:
         raise SystemExit(1) from exc
     actual_port = server.server_address[1]
     local_url = f"http://127.0.0.1:{actual_port}"
-    ipad_url = f"http://{discover_local_ip()}:{actual_port}"
+    ipad_url = (
+        f"http://{discover_local_ip()}:{actual_port}" if server.on_network else "off (turn on from the iPad page)"
+    )
     log.info("Kira %s started at %s, working folder %s", APP_VERSION, local_url, server.app.root)
     print()
     print(f"Kira {APP_VERSION} is running")

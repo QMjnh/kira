@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import socket
+import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -37,11 +38,13 @@ from .metadata import file_kind
 MAX_JSON_BODY = 1024 * 1024
 MAX_DRAINED_BODY = 16 * 1024 * 1024
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024
+NETWORK_ADDRESS = "0.0.0.0"
 APP_ROOT = Path(__file__).resolve().parent.parent
 
 # (pattern, methods, handler, requires_local). "{name}" segments become params.
 # Routes that are not desktop-only are the ones the iPad and its Shortcuts use.
 AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
+    (("api", "network"), ("POST",), "_h_network", True),
     (("api", "library"), ("GET",), "_h_library", False),
     (("api", "library", "root"), ("POST",), "_h_library_root", True),
     (("api", "browse"), ("GET",), "_h_browse", True),
@@ -231,10 +234,13 @@ def _sniff_extension(path: Path) -> str:
     return ""
 
 
-class KiraHTTPServer(ThreadingHTTPServer):
+class _Listener(ThreadingHTTPServer):
+    """One address Kira answers on. All listeners of a running Kira share its app and writer lease."""
+
     daemon_threads = True
     # On Windows this option lets two programs listen on the same port, each getting some of the requests.
     allow_reuse_address = os.name != "nt"
+    accepting = True
 
     def __init__(self, address: tuple[str, int], app: KiraApp, static_root: Path) -> None:
         self.app = app
@@ -243,17 +249,6 @@ class KiraHTTPServer(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address) -> None:
         log.exception("Connection from %s failed", client_address[0])
-
-    def server_close(self) -> None:
-        try:
-            self.app.close()
-        finally:
-            try:
-                super().server_close()
-            finally:
-                lease = getattr(self, "writer_lease", None)
-                if lease:
-                    lease.close()
 
     def process_request(self, request, client_address) -> None:
         lease = getattr(self, "writer_lease", None)
@@ -273,6 +268,48 @@ class KiraHTTPServer(ThreadingHTTPServer):
             lease = getattr(self, "writer_lease", None)
             if lease:
                 lease.release_request()
+
+
+class KiraHTTPServer(_Listener):
+    def __init__(self, address: tuple[str, int], app: KiraApp, static_root: Path) -> None:
+        self._network: _Listener | None = None
+        self._network_lock = threading.Lock()
+        super().__init__(address, app, static_root)  # closes itself, and the app, when the port is taken
+
+    @property
+    def network_fixed(self) -> bool:
+        """Started with ``--host`` on a network address, which leaves nothing to switch."""
+        return not ipaddress.ip_address(self.server_address[0]).is_loopback
+
+    @property
+    def on_network(self) -> bool:
+        return self.network_fixed or self._network is not None
+
+    def set_network(self, enabled: bool) -> None:
+        """Start or stop answering other devices. This PC's own connections carry on either way."""
+        with self._network_lock:
+            if enabled and not self.on_network:
+                listener = _Listener((NETWORK_ADDRESS, self.server_address[1]), self.app, self.static_root)
+                listener.writer_lease = getattr(self, "writer_lease", None)
+                threading.Thread(target=listener.serve_forever, name="kira-network", daemon=True).start()
+                self._network = listener
+            elif not enabled and self._network:
+                listener, self._network = self._network, None
+                listener.accepting = False
+                listener.shutdown()
+                listener.server_close()
+
+    def server_close(self) -> None:
+        try:
+            self.set_network(False)
+            self.app.close()
+        finally:
+            try:
+                super().server_close()
+            finally:
+                lease = getattr(self, "writer_lease", None)
+                if lease:
+                    lease.close()
 
 
 class _ChunkedBody:
@@ -335,6 +372,9 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         self._body_read = False
         try:
+            if not self.server.accepting:  # a connection the iPad kept open after access was switched off
+                self.close_connection = True
+                raise KiraError(HTTPStatus.SERVICE_UNAVAILABLE, "iPad access is turned off on the desktop")
             if path == "/" and method == "GET" and "state" in query and ("code" in query or "error" in query):
                 self._google_oauth_callback(query)
                 return
@@ -408,6 +448,22 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
         except (OSError, ValueError):
             self.close_connection = True
+
+    # -- This PC --------------------------------------------------------------------
+
+    def _h_network(self, params: dict, query: dict) -> None:
+        enabled = self._read_json().get("enabled")
+        if not isinstance(enabled, bool):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "enabled must be true or false")
+        if self.server.network_fixed:
+            raise KiraError(HTTPStatus.CONFLICT, "Kira was started with --host. Restart it without to change this.")
+        try:
+            self.server.set_network(enabled)
+        except OSError as exc:
+            port = self.server.server_address[1]
+            raise KiraError(HTTPStatus.CONFLICT, f"Another program is using port {port} on this network") from exc
+        self.app.save_network(enabled)
+        self._bootstrap()
 
     # -- Library --------------------------------------------------------------------
 
@@ -1220,6 +1276,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "pair_url": self._pair_url(ipad_url),
                 "pair_qr_url": "/api/pair-qr.svg",
                 "data_dir": str(self.app.root),
+                "network": self.server.on_network,
+                "network_fixed": self.server.network_fixed,
                 "version": APP_VERSION,
             }
         )

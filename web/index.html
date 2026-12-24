@@ -270,8 +270,16 @@
           <a class="quiet-button" href="#received">Recently received from iPad →</a>
         </div>
         <div class="card stack desktop-only" id="ipad-setup">
-          <h2>Pair your iPad</h2>
-          <div class="pairing">
+          <div class="row spread">
+            <h2>Pair your iPad</h2>
+            <button id="network-off" class="quiet-button small hidden" type="button">Turn off iPad access</button>
+          </div>
+          <div id="network-closed" class="stack hidden">
+            <p>iPad access is off, so only this PC can open Kira. Turn it on to let your iPad connect over your Wi-Fi.</p>
+            <p class="muted small-text">If Windows asks, allow Kira on private networks. Use this at home or on your own hotspot, not on public Wi-Fi.</p>
+            <div class="row"><button id="network-on" class="primary-button" type="button">Turn on iPad access</button></div>
+          </div>
+          <div id="network-open" class="pairing">
             <img id="pair-qr" alt="Pairing QR code" width="148" height="148">
             <div>Scan with the iPad camera, or open <b id="ipad-url"></b> and enter <b id="pair-code-display" class="code"></b>. On the iPad, add the two ready-made shortcuts.</div>
           </div>

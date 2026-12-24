@@ -2494,12 +2494,29 @@
     updateImport();
     el('ipad-download-all').href = withToken('/api/ipad/outbox.zip');
     el('ipad-download-all').classList.toggle('hidden', !waiting.length);
-    if (state.desktop && state.bootstrap) {
-      el('pair-qr').src = state.bootstrap.pair_qr_url;
-      el('ipad-url').textContent = state.bootstrap.ipad_url;
-      el('pair-code-display').textContent = state.bootstrap.pair_code;
-    }
+    if (state.desktop && state.bootstrap) renderPairing();
   }
+
+  function renderPairing() {
+    const {network, network_fixed: fixed, pair_qr_url: qr, ipad_url: url, pair_code: code} = state.bootstrap;
+    el('network-closed').classList.toggle('hidden', network);
+    el('network-open').classList.toggle('hidden', !network);
+    el('network-off').classList.toggle('hidden', !network || fixed);
+    if (!network) return;
+    el('pair-qr').src = qr;
+    el('ipad-url').textContent = url;
+    el('pair-code-display').textContent = code;
+  }
+
+  const setNetwork = (enabled) => async () => {
+    state.bootstrap = await post('/api/network', {enabled});
+    renderPairing();
+  };
+  el('network-on').addEventListener('click', () => guarded(el('network-on'), setNetwork(true)));
+  el('network-off').addEventListener('click', () => {
+    if (!confirm('Turn off iPad access? Your iPad stays paired, but it cannot reach Kira until you turn this on again.')) return;
+    guarded(el('network-off'), setNetwork(false));
+  });
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && state.token && !el('view-ipad').classList.contains('hidden')) guarded(null, loadIpad);

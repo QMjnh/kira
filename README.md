@@ -155,7 +155,7 @@ Open **Import** (defaults to **Google Photos**) and click **Scan Google Photos**
 
 ## iPad Editing & Shortcuts
 
-Pair your iPad once from the **iPad** page (scan the QR code or enter the 6-digit pairing code). Kira remembers which photos have already been sent so clicking **Send to iPad** again won't duplicate them unless you confirm a resend.
+On the **iPad** page, click **Turn on iPad access** (until then only your PC can open Kira), then pair your iPad once by scanning the QR code or entering the 6-digit pairing code. If Windows asks, allow Kira on private networks. Kira remembers which photos have already been sent so clicking **Send to iPad** again won't duplicate them unless you confirm a resend.
 
 ### Ready-made Shortcuts
 
@@ -246,6 +246,7 @@ python scripts/migrate_old_folders.py --apply  # move and classify files
 
 - **Local-first by design:** Your originals and edits live in plain folders on your own drive.
 - **Loopback-only desktop UI:** Administrative and desktop-only endpoints reject non-loopback clients.
+- **Closed to your network until you say so:** A new Kira answers only your PC. **Turn on iPad access** on the iPad page opens it to your network, and **Turn off iPad access** closes it again. If you used Kira before this switch existed, access stays on.
 - **Trusted networks only:** iPad pairing requires a one-time QR/6-digit code and issues a persistent device token, with narrowly scoped tokens for Shortcuts. Traffic between your PC and iPad uses plain HTTP, so run Kira on a trusted home network or private hotspot and keep your PC awake until transfers finish.
 - **Keep Shortcut connection files private:** `Kira-Return.txt` grants upload access and `Kira-Cleanup.txt` grants retrieval of eligible edits; both live in your iCloud Shortcuts folder.
 
