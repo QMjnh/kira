@@ -10,3 +10,4 @@ test_data_delete/
 local-audit/
 desktop/bin/
 desktop/obj/
+desktop/build/

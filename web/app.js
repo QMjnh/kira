@@ -2732,7 +2732,7 @@
     const account = status.account;
     el('google-notice').classList.toggle('hidden', account.configured && !account.signed_out);
     el('google-notice').textContent = account.configured ? 'Google signed Kira out. Connect again to continue.'
-      : state.bootstrap?.installed ? 'This copy of Kira was built without Google sign-in.'
+      : state.bootstrap?.installed ? 'This copy of Kira comes without Google sign-in. The README explains how to add your own under “Google Setup”.'
       : `To enable backup and uploads, save your Google OAuth credentials as google-oauth-client.json in ${state.bootstrap?.data_dir || 'Kira’s data folder'}.`;
     document.querySelectorAll('[data-google]').forEach((button) => { button.disabled = !account.configured; });
     el('google-account').classList.toggle('hidden', !account.connected);
