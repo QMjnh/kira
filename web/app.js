@@ -2214,11 +2214,22 @@
 
   // -- Folder browser -------------------------------------------------------------------------
 
+  // Only the Windows app has this; it shows the Windows folder picker. A browser gets Kira's own.
+  const windowsApp = window.chrome?.webview;
+  windowsApp?.addEventListener('message', ({data}) => { if (data.type === 'folder') useFolder(data.path); });
+
   document.querySelectorAll('[data-browse]').forEach((button) => button.addEventListener('click', () => {
     state.browseTarget = button.dataset.browse;
-    browse(el(state.browseTarget).value || '');
+    const start = el(state.browseTarget).value || '';
+    if (windowsApp) return windowsApp.postMessage({type: 'pick-folder', start});
+    browse(start);
     el('browse-dialog').showModal();
   }));
+
+  function useFolder(path) {
+    el(state.browseTarget).value = path;
+    el(state.browseTarget).dispatchEvent(new Event('change'));
+  }
 
   async function browse(path) {
     try {
@@ -2240,8 +2251,7 @@
     if (target) browse(target.dataset.path);
   });
   el('browse-choose').addEventListener('click', () => {
-    el(state.browseTarget).value = state.browsePath;
-    el(state.browseTarget).dispatchEvent(new Event('change'));
+    useFolder(state.browsePath);
     el('browse-dialog').close();
   });
 
@@ -2591,8 +2601,9 @@
     ]);
     if (request !== cloudRequest) return;
     const account = status.account;
-    el('google-account-state').textContent = !account.configured
-      ? `To enable backup and uploads, save your Google OAuth credentials as google-oauth-client.json in ${state.bootstrap?.data_dir || 'Kira’s data folder'}.`
+    el('google-account-state').textContent = !account.configured && state.bootstrap?.installed
+      ? 'This copy of Kira was built without Google sign-in.'
+      : !account.configured ? `To enable backup and uploads, save your Google OAuth credentials as google-oauth-client.json in ${state.bootstrap?.data_dir || 'Kira’s data folder'}.`
       : account.connected ? (account.needs_consent ? 'Connected, but Kira needs extra permissions. Click Reconnect.' : 'Connected for Drive backup and Photos uploads.') : 'Not connected.';
     el('google-connect').textContent = account.connected ? 'Reconnect' : 'Connect Google';
     el('google-connect').disabled = !account.configured;

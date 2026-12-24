@@ -247,7 +247,7 @@ python scripts/migrate_old_folders.py --apply  # move and classify files
 - **Local-first by design:** Your originals and edits live in plain folders on your own drive.
 - **Loopback-only desktop UI:** Administrative and desktop-only endpoints reject non-loopback clients.
 - **Closed to your network until you say so:** A new Kira answers only your PC. **Turn on iPad access** on the iPad page opens it to your network, and **Turn off iPad access** closes it again. If you used Kira before this switch existed, access stays on.
-- **Trusted networks only:** iPad pairing requires a one-time QR/6-digit code and issues a persistent device token, with narrowly scoped tokens for Shortcuts. Traffic between your PC and iPad uses plain HTTP, so run Kira on a trusted home network or private hotspot and keep your PC awake until transfers finish.
+- **Trusted networks only:** iPad pairing requires a one-time QR/6-digit code and issues a persistent device token, with narrowly scoped tokens for Shortcuts. Traffic between your PC and iPad uses plain HTTP, so run Kira on a trusted home network or private hotspot. Kira keeps your PC from falling asleep during transfers, but closing a laptop's lid still stops them.
 - **Keep Shortcut connection files private:** `Kira-Return.txt` grants upload access and `Kira-Cleanup.txt` grants retrieval of eligible edits; both live in your iCloud Shortcuts folder.
 
 ---

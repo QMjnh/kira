@@ -18,6 +18,7 @@ import sys
 import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +37,7 @@ from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
 from .paths import APP_ROOT, adopt_data_dir
+from .winshell import keep_awake
 
 MAX_JSON_BODY = 1024 * 1024
 MAX_DRAINED_BODY = 16 * 1024 * 1024
@@ -414,7 +416,9 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                     continue
                 if local_only:
                     self._require_local()
-                getattr(self, handler_name)(params, query)
+                transfer = path.startswith("/api/ipad/") and not self._is_loopback()
+                with keep_awake() if transfer else nullcontext():
+                    getattr(self, handler_name)(params, query)
                 return
             if seen_methods:
                 raise KiraError(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed")
@@ -1296,6 +1300,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "pair_qr_url": "/api/pair-qr.svg",
                 "data_dir": str(self.app.root),
                 "installed": self.server.installed,
+                "launch": os.environ.get("KIRA_LAUNCH", ""),  # tells the desktop app this is the Kira it started
                 "network": self.server.on_network,
                 "network_fixed": self.server.network_fixed,
                 "version": APP_VERSION,

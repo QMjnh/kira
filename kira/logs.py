@@ -20,10 +20,15 @@ def start(folder: Path) -> None:
     file.setLevel(logging.INFO)
     file.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     log.addHandler(file)
-    if sys.stdout is not None:  # the installed app runs without a console
+    if sys.stdout is not None:
         console = logging.StreamHandler(sys.stdout)
         console.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", "%H:%M:%S"))
         log.addHandler(console)
+    elif sys.stderr is not None:  # the desktop app starts Kira without a console and shows its errors
+        sys.stderr.reconfigure(encoding="utf-8")
+        errors = logging.StreamHandler(sys.stderr)
+        errors.setLevel(logging.ERROR)
+        log.addHandler(errors)
     threading.excepthook = _thread_failed
 
 

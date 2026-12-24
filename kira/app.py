@@ -51,6 +51,7 @@ class KiraApp:
                 "Check iPad backups in Google Photos",
                 self.photos.check_ipad_backups,
                 conflicts=("photos-cleanup", "photos-check", "photos-upload", "gphotos-scan"),
+                awake=False,  # it runs every ten minutes, so the PC would never sleep
             )
         except KiraError as exc:
             if exc.status != HTTPStatus.CONFLICT:

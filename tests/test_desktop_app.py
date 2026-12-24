@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import http.client
 import json
 import os
@@ -24,6 +25,8 @@ from kira.errors import KiraError
 from kira.google_auth import GoogleAuth
 from kira.main import STATIC_ROOT, build_server, running_version
 from kira.paths import APP_ROOT
+from kira.tasks import TaskRunner
+from kira.winshell import KEEP_STATE, SYSTEM_BUSY
 from kira.writer import WriterLease
 
 
@@ -71,7 +74,8 @@ class InstalledProcessTest(TempFolderTest):
     def start(self, *arguments: str) -> subprocess.Popen:
         process = subprocess.Popen(
             [sys.executable, str(APP_ROOT / "server.py"), "--port", str(self.port), "--no-open", *arguments],
-            env={**os.environ, "LOCALAPPDATA": str(self.profile)},
+            env={**os.environ, "LOCALAPPDATA": str(self.profile), "KIRA_LAUNCH": "this one"},
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -104,6 +108,7 @@ class InstalledProcessTest(TempFolderTest):
         self.assertEqual(Path(state["data_dir"]), data)
         self.assertTrue(state["installed"])
         self.assertFalse(state["network"])
+        self.assertEqual(state["launch"], "this one")
         self.assertEqual(call(self.port, "GET", "/api/library?token=not-the-token")[0], 401)
         with socket.create_connection(("127.0.0.1", self.port), timeout=5) as dropped:
             dropped.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0))  # close with a reset
@@ -124,6 +129,25 @@ class InstalledProcessTest(TempFolderTest):
         second = self.start("--data-dir", str(self.temp / "other"))
         self.assertEqual(second.wait(timeout=20), 1)
         self.assertIn(b"is already running at http://127.0.0.1", second.stdout.read())
+
+    def test_without_a_console_only_problems_reach_the_app_that_started_it(self) -> None:
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", self.port))
+            other.listen()
+            arguments = ["kira", "--installed", "--no-open", "--port", str(self.port)]
+            code = f"import sys; sys.stdout = None; sys.argv = {arguments!r}; from kira.main import main; main()"
+            result = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=APP_ROOT,
+                env={**os.environ, "LOCALAPPDATA": str(self.profile)},
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                capture_output=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 1)
+        lines = result.stderr.decode("utf-8").splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith(f"Kira could not start: Another program is using port {self.port}."))
 
     def test_carries_on_from_an_older_copy_and_remembers_it(self) -> None:
         checkout = self.older_kira()
@@ -249,6 +273,21 @@ class StartupTest(TempFolderTest):
                 build_server("127.0.0.1", port, self.temp / "data")
         WriterLease(self.temp / "data").close()
         self.assertIsNone(running_version(port))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows power management")
+class KeepAwakeTest(unittest.TestCase):
+    def test_the_pc_stays_awake_for_tasks_except_the_recurring_background_check(self) -> None:
+        def state(_task: object) -> int:
+            # Setting the state returns the one before it.
+            return ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(KEEP_STATE)) & 0xFFFFFFFF
+
+        runner = TaskRunner()
+        for awake, expected in ((True, KEEP_STATE | SYSTEM_BUSY), (False, KEEP_STATE)):
+            task = runner.start("test", "Test", state, awake=awake)
+            while (view := runner.get(task["id"]))["state"] == "running":
+                time.sleep(0.01)
+            self.assertEqual((view["state"], view["result"]), ("done", expected))
 
 
 @unittest.skipUnless(os.name == "nt" and library.av, "needs Windows, and PyAV to make a clip")
