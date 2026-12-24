@@ -18,6 +18,7 @@
   <a href="#google-drive--google-photos">Cloud Sync</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a> ·
   <a href="ARCHITECTURE.md">Architecture</a> ·
+  <a href="PRIVACY.md">Privacy</a> ·
   <a href="#license">License</a>
 </p>
 
