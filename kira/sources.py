@@ -27,13 +27,25 @@ from .library import SKIPPED_SOURCE_DIRS, TRASH_DIR, Library
 from .media import RAW_EXTENSIONS, natural_key, resolve_directory, sha256_file, utc_now
 from .metadata import file_kind
 from .tasks import ordered_parallel
-from .winshell import Guid, com_call, guid
+from .winshell import REMOVABLE_DRIVE, Guid, com_call, drives, guid
 
 SCAN_WORKERS = 6
 LINKS_DIR = "_trash"
 LINKS_NOTE = "DUPLICATES.txt"
 OUTSIDE_DIR = "Outside the library"
 WHY_NOTE = "WHY.txt"
+
+
+def camera_cards() -> list[dict]:
+    """Memory cards in a reader, and cameras that show up as a drive.
+
+    Each is offered whole: some cameras keep their videos outside ``DCIM``.
+    """
+    return [
+        {"path": root, "name": f"{label or 'Memory card'} ({root[:2]})"}
+        for root, label in drives(REMOVABLE_DRIVE).items()
+        if os.path.isdir(os.path.join(root, "DCIM"))
+    ]
 
 
 def _visible(name: str) -> bool:

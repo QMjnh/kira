@@ -11,7 +11,6 @@ import tempfile
 import threading
 import time
 import zipfile
-from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
@@ -482,66 +481,6 @@ class GooglePhotosWebService:
             return found
 
         return self._read_batches(requested, self.HASH_BATCH_SIZE, lookup)
-
-    def find_by_name_and_time(self, wanted: list[dict]) -> dict[int, dict]:
-        """Find library items by original filename and capture time (UTC epoch ms).
-
-        Used when hashes cannot match, e.g. picker downloads that Google stripped of location.
-        Returns ``{index into wanted: {media_key, dedup_key}}``; ambiguous entries are left out.
-        """
-        if not wanted:
-            return {}
-        # This match can archive a file. A lone reused filename hours away is not enough.
-        tolerance_ms = 2000
-        times = sorted((entry["time_ms"], index) for index, entry in enumerate(wanted))
-        oldest = times[0][0] - tolerance_ms
-        candidates: dict[int, list[dict]] = {}
-        with self._client() as (client, payloads):
-            page_id, timestamp, seen_pages = None, None, set()
-            while True:
-                try:
-                    page = client.send_api_request(
-                        payloads.GetLibraryPageByTakenDate(
-                            timestamp=timestamp, page_id=page_id, source="both", page_size=500
-                        )
-                    ).data
-                except Exception as exc:
-                    raise GooglePhotosWebError(f"Could not scan the Google Photos library: {exc}") from exc
-                for item in page.items:
-                    taken = self._epoch_ms(item.timestamp)
-                    if not item.media_key or taken is None:
-                        continue
-                    start = bisect_left(times, (taken - tolerance_ms, 0))
-                    stop = bisect_right(times, (taken + tolerance_ms, len(wanted)))
-                    for _, index in times[start:stop]:
-                        candidates.setdefault(index, []).append(
-                            {"media_key": str(item.media_key), "dedup_key": str(item.dedup_key or "")}
-                        )
-                token = (str(page.next_page_id or ""), str(page.last_item_timestamp or ""))
-                last = self._epoch_ms(page.last_item_timestamp)
-                if not token[0] or (last is not None and last < oldest):
-                    break
-                if token in seen_pages:
-                    raise GooglePhotosWebError("Google Photos repeated a page. Scan incomplete, please retry.")
-                seen_pages.add(token)
-                page_id, timestamp = page.next_page_id, page.last_item_timestamp
-
-            keys = list(dict.fromkeys(item["media_key"] for items in candidates.values() for item in items))
-            # Reuse the timeline client for small selections. Larger sets can read batches concurrently.
-            if len(keys) <= self.INFO_BATCH_SIZE:
-                details = self._read_details(client, payloads, keys) if keys else {}
-        if len(keys) > self.INFO_BATCH_SIZE:
-            details = self.media_details(keys)
-
-        found: dict[int, dict] = {}
-        for index, items in candidates.items():
-            name = wanted[index]["name"].casefold()
-            if any(not details.get(item["media_key"], {}).get("file_name") for item in items):
-                continue
-            same_name = [item for item in items if details[item["media_key"]]["file_name"].casefold() == name]
-            if len(same_name) == 1 and same_name[0]["dedup_key"]:
-                found[index] = {"media_key": same_name[0]["media_key"], "dedup_key": same_name[0]["dedup_key"]}
-        return found
 
     @staticmethod
     def _epoch_ms(value: object) -> int | None:

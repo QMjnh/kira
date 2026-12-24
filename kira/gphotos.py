@@ -9,8 +9,8 @@
   never deletes anything, and uses the unofficial web client.
 * Optional iPad cleanup archives a smaller Kira upload only after the larger
   matching edit from Update Photos is visible in the same Google account.
-* **Google Photos import** combines picker and grid selections in GooglePhotosIndex.
-  Only an explicit request adds filed items to an album and archives them.
+* **Google Photos import** lives in GooglePhotosIndex. Only an explicit request adds
+  filed items to an album and archives them.
 """
 
 from __future__ import annotations
@@ -22,34 +22,22 @@ import threading
 import time
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from datetime import datetime
 from http import HTTPStatus
 from io import BytesIO
 from pathlib import Path
 from typing import NamedTuple
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 
 from PIL import Image, ImageChops, ImageOps, ImageStat
 
-from . import http_pool
 from .errors import KiraError
-from .google_auth import (
-    PHOTOS_APPEND_SCOPE,
-    PICKER_SCOPE,
-    GoogleAuth,
-    GoogleError,
-    error_message,
-    request_json,
-    send_file,
-    upload_with_retries,
-)
+from .google_auth import PHOTOS_APPEND_SCOPE, GoogleAuth, GoogleError, request_json, send_file, upload_with_retries
 from .google_photos_web import GooglePhotosWebService
 from .library import Library, format_group
 from .media import CHUNK_COPY_SIZE, RAW_EXTENSIONS, VIDEO_EXTENSIONS, utc_now
 from .tasks import ordered_parallel
 
 LIBRARY_API = "https://photoslibrary.googleapis.com/v1"
-PICKER_API = "https://photospicker.googleapis.com/v1"
 PHOTOS_UPLOAD_WORKERS = 10
 BATCH_CREATE_SIZE = 50
 UPLOADABLE = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".webp", ".tif", ".tiff", ".gif", ".avif"}
@@ -669,107 +657,10 @@ class PhotosSync:
         self.state.set("gphotos_cleanup_plan", json.dumps(plan))
         return {"archived": len(done)}
 
-    # -- Pick from Google Photos -------------------------------------------------------------
-
-    def picker_start(self) -> dict:
-        token = self.auth.access_token(PICKER_SCOPE)
-        session = request_json(f"{PICKER_API}/sessions", method="POST", token=token, payload={})
-        return {
-            "id": session["id"],
-            "picker_uri": session["pickerUri"],
-            "ready": False,
-            "polling": session.get("pollingConfig", {}),
-        }
-
-    def picker_status(self, session_id: str) -> dict:
-        token = self.auth.access_token(PICKER_SCOPE)
-        session = request_json(f"{PICKER_API}/sessions/{quote(session_id, safe='')}", token=token)
-        ready = bool(session.get("mediaItemsSet"))
-        result = {
-            "id": session_id,
-            "picker_uri": session.get("pickerUri", ""),
-            "ready": ready,
-            "polling": session.get("pollingConfig", {}),
-        }
-        if ready:
-            # Keep the authenticated media URLs server-side. Refresh them at import time.
-            result["items"] = [
-                {k: item[k] for k in ("picker_id", "file_name", "video", "time_ms")}
-                for item in self.picker_items(session_id)
-            ]
-        return result
-
-    def picker_items(self, session_id: str, ids: list[str] | None = None) -> list[dict]:
-        token = self.auth.access_token(PICKER_SCOPE)
-        items, page, seen = {}, "", set()
-        while True:
-            query = urlencode({"sessionId": session_id, "pageSize": 100, **({"pageToken": page} if page else {})})
-            response = request_json(f"{PICKER_API}/mediaItems?{query}", token=token)
-            for raw in response.get("mediaItems", []):
-                key = raw["id"]
-                items[key] = {
-                    "picker_id": key,
-                    "file_name": _picked_name(raw),
-                    "video": raw.get("type") == "VIDEO",
-                    "time_ms": _rfc3339_ms(raw.get("createTime")),
-                    "base_url": raw["mediaFile"].get("baseUrl", ""),
-                    "video_status": raw["mediaFile"]
-                    .get("mediaFileMetadata", {})
-                    .get("videoMetadata", {})
-                    .get("processingStatus"),
-                }
-            page = response.get("nextPageToken", "")
-            if not page:
-                break
-            if page in seen:
-                raise GoogleError("Google repeated a picker page. Please select again.")
-            seen.add(page)
-        if ids is None:
-            return list(items.values())
-        if any(key not in items for key in ids):
-            raise KiraError(HTTPStatus.CONFLICT, "The picker selection has changed. Please choose again.")
-        return [items[key] for key in dict.fromkeys(ids)]
-
-    def finish_picker(self, session_id: str) -> None:
+    def organize_import(self, keys: list[str], album_title: str, cancelled) -> dict:
+        """Add imported items to the shoot's album in Google Photos and archive them there."""
+        outcome = {"album": album_title, "archived": 0, "error": None}
         try:
-            request_json(
-                f"{PICKER_API}/sessions/{quote(session_id, safe='')}",
-                method="DELETE",
-                token=self.auth.access_token(PICKER_SCOPE),
-            )
-        except GoogleError:
-            pass
-
-    def download_picked(self, item: dict, staged: Path, cancelled) -> tuple[str, str]:
-        if item["video"] and item.get("video_status") not in (None, "READY"):
-            raise GoogleError("Google has not finished processing this video. Retry later.")
-        if not item["base_url"]:
-            raise GoogleError("Google did not provide a download link. Retry this item.")
-        suffix = "=dv" if item["video"] else "=d"
-        return _download(item["base_url"] + suffix, self.auth.access_token(PICKER_SCOPE), staged, cancelled)
-
-    def organize_import(self, keys: list[str], picked: list[dict], album_title: str, cancelled) -> dict:
-        """Grid items already have web IDs. Resolve picker IDs only for opt-in album filing."""
-        outcome = {"album": album_title, "archived": 0, "not_found": [], "error": None}
-        try:
-            if picked:
-                by_hash = self.web.lookup_hashes([entry["hash"] for entry in picked])
-                remaining = []
-                for entry in picked:
-                    hit = by_hash.get(entry["hash"])
-                    if hit:
-                        keys.append(hit["media_key"])
-                    elif entry["time_ms"] is not None:
-                        remaining.append(entry)
-                    else:
-                        outcome["not_found"].append(entry["name"])
-                if remaining and not cancelled.is_set():
-                    by_name = self.web.find_by_name_and_time(remaining)
-                    for index, entry in enumerate(remaining):
-                        if index in by_name:
-                            keys.append(by_name[index]["media_key"])
-                        else:
-                            outcome["not_found"].append(entry["name"])
             keys = list(dict.fromkeys(keys))
             for start in range(0, len(keys), GooglePhotosWebService.MAX_MEDIA_ITEMS):
                 if cancelled.is_set():
@@ -792,8 +683,7 @@ class PhotosSync:
         pending, waiting = self._upload_plan(entries)
         plan = json.loads(self.state.get("gphotos_cleanup_plan") or '{"items": []}')
         return {
-            "upload_connected": auth["photos_upload"],
-            "picker_connected": auth["photos_picker"],
+            "upload_connected": auth["photos"],
             "web_signed_in": bool(web.get("connected") or web.get("signed_in")),
             "web": web,
             "ipad_archive": self.ipad_archive_enabled(web.get("account")),
@@ -829,18 +719,6 @@ def _same_ipad_export(old: Path, old_sha: str, new: Path, new_sha: str) -> bool:
     return abs(a / b - 1) < 0.002 and max(diff.mean) <= 4 and max(diff.rms) <= 6
 
 
-def _picked_name(item: dict) -> str:
-    fallback = "mp4" if item.get("type") == "VIDEO" else "jpg"
-    return item.get("mediaFile", {}).get("filename") or f"{item.get('id', 'photo')}.{fallback}"
-
-
-def _rfc3339_ms(value: object) -> int | None:
-    try:
-        return int(datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp() * 1000)
-    except (TypeError, ValueError):
-        return None
-
-
 class _Uploaded(NamedTuple):
     shoot: dict
     photo: dict
@@ -869,42 +747,3 @@ def _mime(path: Path) -> str:
         ".gif": "image/gif",
         ".avif": "image/avif",
     }.get(suffix, "application/octet-stream")
-
-
-def _download(url: str, token: str, destination: Path, cancelled, attempts: int = 3) -> tuple[str, str]:
-    def validate(response) -> None:
-        if response.status_code >= 400:
-            raise GoogleError(error_message(response.content, response.status_code), response.status_code)
-        mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
-        if not (mime.startswith(("image/", "video/")) or mime == "application/octet-stream"):
-            raise GoogleError("Google did not return a media file.")
-
-    for attempt in range(attempts):
-        last = attempt == attempts - 1
-        try:
-            download = http_pool.download_file(
-                url,
-                destination,
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=(15, 90),
-                cancelled=cancelled,
-                validate_response=validate,
-                compute_sha1=True,
-                mode="wb",
-            )
-            length = download.headers.get("content-length", "")
-            if not download.size or (length.isdigit() and download.size != int(length)):
-                raise GoogleError("Incomplete picker download. Retry this item.")
-            return download.sha256, base64.b64encode(download.sha1 or b"").decode("ascii")
-        except InterruptedError as exc:
-            raise GoogleError("Download cancelled") from exc
-        except GoogleError as exc:
-            transient = exc.status is not None and (exc.status >= 500 or exc.status == 429)
-            if not transient or last:
-                raise
-        except Exception as exc:
-            if last:
-                raise GoogleError(f"Could not download from Google Photos: {exc}") from exc
-        if cancelled.wait(1 + attempt):
-            raise GoogleError("Download cancelled")
-    raise GoogleError("Download failed")

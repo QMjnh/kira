@@ -54,9 +54,17 @@
     return {value, leavesFilter: filter === 'to-edit' && !value};
   }
 
+  // A name for a new shoot from its first and last day ("2026-12-24"), exact only when they are close together.
+  function shootNameFor(first, last) {
+    if (!first || first === last) return first || '';
+    const [from, to] = [first.slice(0, 7), last.slice(0, 7)];
+    return from === to ? from : `${from} to ${to}`;
+  }
+
   const exported = {
     TO_EDIT_TAG, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
     versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
+    shootNameFor,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = exported;
   else root.KiraShoot = exported;

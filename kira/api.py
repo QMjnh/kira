@@ -17,7 +17,6 @@ import socket
 import sys
 import threading
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime
 from http import HTTPStatus
@@ -30,13 +29,14 @@ import qrcode
 import qrcode.image.svg
 
 from . import APP_NAME, APP_VERSION, archives
-from .app import KiraApp
+from .app import KiraApp, suggested_library
 from .errors import KiraError
-from .google_auth import GoogleError
+from .google_auth import SERVICES, GoogleError
 from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
 from .paths import APP_ROOT, adopt_data_dir
+from .sources import camera_cards
 from .winshell import keep_awake
 
 MAX_JSON_BODY = 1024 * 1024
@@ -74,6 +74,8 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     ),
     (("api", "shoots", "{shoot_id}", "photos", "{photo_id}", "{name}"), ("GET", "HEAD"), "_h_file", False),
     (("api", "import"), ("POST",), "_h_import", True),
+    (("api", "import", "cards"), ("GET",), "_h_import_cards", True),
+    (("api", "import", "source"), ("GET",), "_h_import_source", True),
     (("api", "import", "check"), ("POST",), "_h_import_check", True),
     (("api", "review"), ("GET",), "_h_review_list", False),
     (("api", "review", "{review_id}", "preview"), ("GET", "HEAD"), "_h_review_preview", False),
@@ -130,15 +132,13 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "gphotos", "thumbnail"), ("GET", "HEAD"), "_h_gphotos_thumbnail", True),
     (("api", "gphotos", "video"), ("GET", "HEAD"), "_h_gphotos_video", True),
     (("api", "photos", "check"), ("POST",), "_h_photos_check", True),
+    (("api", "photos", "web"), ("POST",), "_h_photos_web", True),
     (("api", "photos", "ipad-archive"), ("POST",), "_h_ipad_archive", True),
     (("api", "photos", "ipad-auto-backup"), ("POST",), "_h_ipad_auto_backup", True),
     (("api", "photos", "upload-finals"), ("POST",), "_h_photos_upload", True),
     (("api", "photos", "cleanup", "plan"), ("POST",), "_h_cleanup_plan", True),
     (("api", "photos", "cleanup"), ("GET",), "_h_cleanup_get", True),
     (("api", "photos", "cleanup", "apply"), ("POST",), "_h_cleanup_apply", True),
-    (("api", "photos", "picker"), ("POST",), "_h_picker_start", True),
-    (("api", "photos", "picker", "{session_id}"), ("GET",), "_h_picker_status", True),
-    (("api", "photos", "picker", "{session_id}", "import"), ("POST",), "_h_gphotos_import", True),
 ]
 
 STATIC_PATHS = {
@@ -473,7 +473,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         except OSError as exc:
             port = self.server.server_address[1]
             raise KiraError(HTTPStatus.CONFLICT, f"Another program is using port {port} on this network") from exc
-        self.app.save_network(enabled)
+        self.app.save_setting("network", enabled)
         self._bootstrap()
 
     def _h_data_folder(self, params: dict, query: dict) -> None:
@@ -496,7 +496,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._send_json(overview)
 
     def _h_library_root(self, params: dict, query: dict) -> None:
-        self._send_json(self.app.set_library_root(str(self._read_json().get("path", ""))))
+        body = self._read_json()
+        self._send_json(self.app.set_library_root(str(body.get("path", "")), anyway=body.get("anyway") is True))
 
     def _h_browse(self, params: dict, query: dict) -> None:
         self._send_json(browse_directories(_query(query, "path")))
@@ -648,6 +649,12 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             lambda task: library.import_folder(source, shoot_id, progress=task.progress),
         )
         self._send_json(task, status=HTTPStatus.ACCEPTED)
+
+    def _h_import_cards(self, params: dict, query: dict) -> None:
+        self._send_json({"cards": camera_cards()})
+
+    def _h_import_source(self, params: dict, query: dict) -> None:
+        self._send_json(self.app.library.source_summary(Path(_query(query, "path"))))
 
     def _h_import_check(self, params: dict, query: dict) -> None:
         result = self.app.library.check_source(Path(str(self._read_json().get("source", ""))))
@@ -1024,9 +1031,11 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _h_google_connect(self, params: dict, query: dict) -> None:
-        self._discard_optional_body()
+        service = self._read_json().get("service")
+        if service not in SERVICES:
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose Google Drive or Google Photos")
         port = self.server.server_address[1]
-        self._send_json({"url": self.app.auth.start(f"http://127.0.0.1:{port}/")})
+        self._send_json({"url": self.app.auth.start(f"http://127.0.0.1:{port}/", service)})
 
     def _h_google_disconnect(self, params: dict, query: dict) -> None:
         self._discard_optional_body()
@@ -1138,45 +1147,32 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             self.app.library.shoot(shoot_id)
         elif not name or (year and not re.fullmatch(r"[0-9]{4}", year)):
             raise KiraError(HTTPStatus.BAD_REQUEST, "Choose a shoot or enter a new name and four-digit year")
-        session_id = params.get("session_id") or body.get("picker_session", "")
-        picker_ids = body.get("picker_ids")
-        if not isinstance(session_id, str) or (
-            picker_ids is not None
-            and (
-                not session_id
-                or not isinstance(picker_ids, list)
-                or not picker_ids
-                or not all(isinstance(key, str) and key for key in picker_ids)
-            )
-        ):
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid picker selection")
-        if session_id and not picker_ids and not params.get("session_id"):
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose items from the picker")
         organize = body.get("organize", False)
         if not isinstance(organize, bool):
             raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid album option")
         if organize and not index.web.status()["connected"]:
             raise KiraError(HTTPStatus.CONFLICT, "Sign in to Photos web to add items to an album and archive them")
         self.app.library._require_online()
-        keys = body.get("media_keys", [])
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            picker = pool.submit(self.app.photos.picker_items, session_id, picker_ids) if session_id else None
-            items = [] if picker and keys == [] else index.selection(keys)
-            picked = picker.result() if picker else []
-        if not items and not picked:
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Select photos or videos to download")
+        items = index.selection(body.get("media_keys", []))
         task = self.app.tasks.start(
             "gphotos-import",
             "Download Google Photos",
-            lambda task: index.import_selected(
-                items, shoot_id, name, year, task, picked=picked, session_id=session_id, organize=organize
-            ),
+            lambda task: index.import_selected(items, shoot_id, name, year, task, organize=organize),
             conflicts=("gphotos-scan", "gphotos-import"),
         )
         self._send_json(task, status=HTTPStatus.ACCEPTED)
 
     def _h_photos_check(self, params: dict, query: dict) -> None:
         self._start("photos-check", "Check what Google Photos holds", self.app.photos.check)
+
+    def _h_photos_web(self, params: dict, query: dict) -> None:
+        enabled = self._read_json().get("enabled")
+        if not isinstance(enabled, bool):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "enabled must be true or false")
+        if not enabled:
+            self.app.web.disconnect()
+        self.app.save_setting("photos_web", enabled)
+        self._bootstrap()
 
     def _h_ipad_archive(self, params: dict, query: dict) -> None:
         enabled = self._read_json().get("enabled")
@@ -1215,13 +1211,6 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             ),
             status=HTTPStatus.ACCEPTED,
         )
-
-    def _h_picker_start(self, params: dict, query: dict) -> None:
-        self._discard_optional_body()
-        self._send_json(self.app.photos.picker_start())
-
-    def _h_picker_status(self, params: dict, query: dict) -> None:
-        self._send_json(self.app.photos.picker_status(params["session_id"]))
 
     # -- Request helpers -----------------------------------------------------------------
 
@@ -1278,11 +1267,11 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         error = _query(query, "error")
         if error:
             raise GoogleError(f"Google sign-in was cancelled: {error}")
-        self.app.auth.finish(_query(query, "code"), _query(query, "state"))
+        name = self.app.auth.finish(_query(query, "code"), _query(query, "state"))
         self._send_html(
             "<!doctype html><meta charset='utf-8'><title>Kira</title>"
             "<body style='font:16px system-ui;padding:40px'>"
-            "<h1>Google connected</h1>"
+            f"<h1>{name} connected</h1>"
             "<p>You can close this window and return to Kira.</p>"
             "<script>setTimeout(() => window.close(), 1200)</script></body>"
         )
@@ -1303,6 +1292,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "launch": os.environ.get("KIRA_LAUNCH", ""),  # tells the desktop app this is the Kira it started
                 "network": self.server.on_network,
                 "network_fixed": self.server.network_fixed,
+                "photos_web": self.app.photos_web_enabled,
+                "suggested_library": None if self.app.library.root else suggested_library(),
                 "version": APP_VERSION,
             }
         )

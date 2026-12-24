@@ -58,6 +58,7 @@ from .media import (
     match_key,
     media_identity,
     natural_key,
+    resolve_directory,
     safe_filename,
     sha256_file,
     utc_now,
@@ -93,6 +94,7 @@ SKIPPED_SOURCE_DIRS = {
     "_unmatched",
     ".trashes",
     ".spotlight-v100",
+    "thmbnl",  # Sony's own thumbnails of the videos on a card
 }
 TEMPORARY_SUFFIXES = {".tmp", ".part", ".crdownload", ".download", ".kira-download"}
 SETTLE_SECONDS = 2.0
@@ -474,7 +476,9 @@ class Library:
         if clean.startswith(("_", ".")):
             raise KiraError(HTTPStatus.BAD_REQUEST, "Shoot names cannot start with _ or .")
         with self.lock:
-            folder_year = str(year or datetime.now().year)
+            this_year = str(datetime.now().year)
+            named = re.match(r"(?:19|20)\d\d(?!\d)", clean)  # "2025-12 Xmas" belongs to 2025, whenever it is imported
+            folder_year = str(year or min(named.group() if named else this_year, this_year))
             if not re.fullmatch(r"\d{4}", folder_year):
                 raise KiraError(HTTPStatus.BAD_REQUEST, "Year must have four digits")
             folder = root / folder_year / clean
@@ -1785,6 +1789,23 @@ class Library:
             "not_imported": missing[:50],
             "sha256": [match[2] for match in known.values()],
         }
+
+    def source_summary(self, source: Path) -> dict:
+        """What a card or folder holds, and when the new part was taken, without opening any file."""
+        source = resolve_directory(str(source))
+        receipts = self.state.import_receipts(source)
+        total, new = 0, []
+        try:
+            for path, (size, mtime) in self._source_entries(source).items():
+                if file_kind(path) in {"photo", "video"}:
+                    total += 1
+                    if receipts.get(self.state.receipt_key(path, size, mtime)) not in self.by_sha:
+                        new.append(mtime)
+        except OSError as exc:
+            raise KiraError(HTTPStatus.CONFLICT, f"Could not read {source}: {exc.strerror or exc}") from exc
+        # Cameras write a file as they take it, so its date stands in for the capture time here.
+        days = [str(datetime.fromtimestamp(mtime / 1e9).date()) for mtime in new if mtime > 0]
+        return {"total": total, "new": len(new), "first": min(days, default=None), "last": max(days, default=None)}
 
     # -- Rescanning a shoot folder ----------------------------------------------------
 

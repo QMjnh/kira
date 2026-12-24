@@ -63,6 +63,7 @@
   const {
     TO_EDIT_TAG, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
     versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
+    shootNameFor,
   } = KiraShoot;
   const photoById = (id) => state.shoot?.byId.get(id);
   const views = ['pair', 'setup', 'library', 'shoot', 'import', 'drives', 'review', 'ipad', 'received', 'cloud'];
@@ -117,6 +118,7 @@
     if (!response.ok) {
       const error = new Error(payload.error || `Request failed (${response.status})`);
       error.status = response.status;
+      error.suggestion = payload.suggestion;
       throw error;
     }
     return payload;
@@ -142,12 +144,10 @@
   async function route() {
     if (!state.token) return show('pair');
     if (!state.library) await loadLibrary();
-    if (!state.library.configured) {
-      el('setup-existing').classList.toggle('hidden', !state.bootstrap?.installed);
-      return show('setup');
-    }
+    el('nav').classList.toggle('hidden', !state.library.configured);
+    if (!state.library.configured) return showSetup();
     // Keep existing Google Photos bookmarks on the unified Import page.
-    if (location.hash === '#gphotos') history.replaceState(null, '', '#import');
+    if (location.hash === '#gphotos') history.replaceState(null, '', '#import/google');
     const [view, arg] = (location.hash.slice(1) || 'library').split('/');
     if (view === 'shoot' && arg) { show('shoot'); return openShoot(arg); }
     if (!views.includes(view) || view === 'pair' || view === 'setup') return show('library');
@@ -163,12 +163,18 @@
 
   // -- Start-up and pairing --------------------------------------------------------------
 
+  function useBootstrap(bootstrap) {
+    state.bootstrap = bootstrap;
+    document.body.classList.toggle('photos-web', bootstrap.photos_web);
+    el('photos-web-toggle').textContent = bootstrap.photos_web ? 'Turn off' : 'Turn on';
+  }
+
   async function start() {
     const pairingSecret = new URLSearchParams(location.search).get('pair');
     try {
       const response = await fetch('/api/bootstrap');
       if (response.ok) {
-        state.bootstrap = await response.json();
+        useBootstrap(await response.json());
         state.desktop = true;
         state.token = state.bootstrap.token;
         localStorage.setItem('kira-token', state.token);
@@ -192,7 +198,6 @@
       }
     }
     setConnected(Boolean(state.token));
-    el('nav').classList.toggle('hidden', !state.token);
     await route();
     setInterval(refreshBadges, 15000);
   }
@@ -211,7 +216,6 @@
       state.token = response.token;
       localStorage.setItem('kira-token', state.token);
       setConnected(true);
-      el('nav').classList.remove('hidden');
       await loadLibrary();
       location.hash = 'ipad';
       route();
@@ -252,16 +256,35 @@
     } catch { /* offline */ }
   }
 
+  function showSetup() {
+    show('setup');
+    el('setup-existing').classList.toggle('hidden', !state.bootstrap?.installed);
+    const suggested = state.bootstrap?.suggested_library;
+    if (!suggested || el('setup-path').value) return;
+    el('setup-path').value = suggested.path;
+    el('setup-space').textContent = suggested.existing
+      ? 'There is already a Kira library here. Kira will open it.'
+      : `Suggested because ${suggested.drive} has the most free space, ${bytes(suggested.free)}.`;
+  }
+  ['input', 'change'].forEach((type) => el('setup-path').addEventListener(type, () => { el('setup-space').textContent = ''; }));
+
+  let folderInUse = ''; // the last one Kira advised against; choosing it again means the user wants it
   el('setup-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     el('setup-error').textContent = '';
+    const path = el('setup-path').value;
     try {
-      await post('/api/library/root', {path: el('setup-path').value});
-      await loadLibrary();
-      location.hash = 'library';
+      await post('/api/library/root', {path, anyway: path === folderInUse});
+      const empty = !(await loadLibrary()).shoots.length;
+      if (empty) localStorage.setItem('kira-welcome', '1');
+      location.hash = empty ? 'import' : 'library';
       route();
     } catch (error) {
       el('setup-error').textContent = error.message;
+      if (!error.suggestion) return;
+      folderInUse = path;
+      el('setup-path').value = error.suggestion;
+      el('setup-space').textContent = '';
     }
   });
 
@@ -288,7 +311,10 @@
     const lib = state.library;
     el('library-root').textContent = lib.root;
     el('library-offline').classList.toggle('hidden', lib.online);
-    el('library-empty').classList.toggle('hidden', lib.shoots.length > 0);
+    const welcome = state.desktop && Boolean(localStorage.getItem('kira-welcome'));
+    el('next-steps').classList.toggle('hidden', !welcome);
+    if (welcome) guarded(null, renderNextSteps);
+    el('library-empty').classList.toggle('hidden', welcome || lib.shoots.length > 0);
     el('empty-trash').classList.toggle('hidden', !lib.trash_count);
     el('empty-trash').textContent = `Empty trash (${plural(lib.trash_count || 0, 'file')})`;
     el('shoot-grid').innerHTML = lib.shoots.map((shoot) => {
@@ -297,6 +323,22 @@
       return `<a class="shoot-card" href="#shoot/${shoot.id}">${cover}<div class="shoot-card-body"><b>${escapeHtml(shoot.name)}</b><span class="muted">${escapeHtml(dates)}</span><span class="muted">${plural(shoot.photo_count, 'photo')}${shoot.to_edit_count ? ` · ${shoot.to_edit_count} to edit` : ''} · ${shoot.edited_count} edited</span></div></a>`;
     }).join('');
   }
+
+  // What a new user can do next. It goes away once everything is done, or when they hide it.
+  async function renderNextSteps() {
+    const {account} = await api('/api/google/status');
+    const done = {import: state.library.shoots.length > 0, ipad: state.bootstrap.network, cloud: account.connected};
+    document.querySelectorAll('[data-step]').forEach((step) => {
+      step.classList.toggle('done', done[step.dataset.step]);
+      step.classList.toggle('hidden', step.dataset.step === 'cloud' && !account.configured);
+    });
+    if (document.querySelector('[data-step]:not(.done):not(.hidden)')) return;
+    localStorage.removeItem('kira-welcome');
+  }
+  el('next-steps-hide').addEventListener('click', () => {
+    localStorage.removeItem('kira-welcome');
+    renderLibrary();
+  });
 
   el('empty-trash').addEventListener('click', () => guarded(el('empty-trash'), async () => {
     if (!confirm(`Permanently erase ${plural(state.library.trash_count, 'file')} in the library's _trash folder? This cannot be undone.`)) return;
@@ -2258,17 +2300,76 @@
   // -- Import ---------------------------------------------------------------------------------
 
   el('import-from').addEventListener('change', (event) => {
-    location.hash = event.target.value === 'folder' ? 'import/folder' : 'import';
+    localStorage.setItem('kira-import', event.target.value);
+    location.hash = `import/${event.target.value}`;
   });
 
-  function showImport(source) {
-    const folder = source === 'folder';
+  function showImport(source = localStorage.getItem('kira-import')) {
+    const folder = source !== 'google' || !state.bootstrap?.photos_web;
     el('import-from').value = folder ? 'folder' : 'google';
     el('import-folder').classList.toggle('hidden', !folder);
     el('import-google').classList.toggle('hidden', folder);
     el('gp-source-actions').classList.toggle('hidden', folder);
-    if (folder) return renderImport();
-    return loadGPhotos();
+    if (!folder) return loadGPhotos();
+    renderImport();
+    guarded(null, async () => { if (!(await findCards())) await describeSource(); });
+  }
+
+  // Memory cards show up while the page is open. True when that changed the folder to import from.
+  let cards = [];
+  async function findCards() {
+    const found = (await api('/api/import/cards')).cards;
+    if (JSON.stringify(found) === JSON.stringify(cards)) return false;
+    const input = el('import-source');
+    const removed = cards.some((card) => card.path === input.value) && !found.some((card) => card.path === input.value);
+    cards = found;
+    renderCards();
+    if (input.value && !removed) return false;
+    input.value = cards[0]?.path || '';
+    await describeSource();
+    return true;
+  }
+  setInterval(() => {
+    if (!state.desktop || document.hidden || !el('import-folder').checkVisibility()) return;
+    findCards().catch(() => { /* offline */ });
+  }, 4000);
+
+  function renderCards() {
+    el('import-cards').innerHTML = cards.map((card) => `<button type="button" class="quiet-button small ${card.path === el('import-source').value ? 'active' : ''}" data-card="${escapeHtml(card.path)}">${escapeHtml(card.name)}</button>`).join('');
+  }
+  el('import-cards').addEventListener('click', (event) => {
+    const card = event.target.closest('[data-card]');
+    if (!card) return;
+    el('import-source').value = card.dataset.card;
+    describeSource();
+  });
+  el('import-source').addEventListener('change', () => describeSource());
+
+  let sourceRequest = 0;
+  let suggestedName = '';
+  async function describeSource() {
+    const request = ++sourceRequest;
+    const path = el('import-source').value.trim();
+    renderCards();
+    let found = {};
+    let message = 'Plug in a memory card, or choose a folder.';
+    if (path) {
+      el('import-found').textContent = 'Looking for photos…';
+      try {
+        found = await api(`/api/import/source?path=${encodeURIComponent(path)}`);
+        const fresh = found.new === found.total ? '' : found.new ? ` · ${found.new} new` : ' · all imported';
+        message = found.total ? `${plural(found.total, 'photo or video', 'photos and videos')}${fresh}` : 'No photos or videos here.';
+      } catch (error) {
+        message = error.message;
+      }
+      if (request !== sourceRequest) return;
+    }
+    el('import-found').textContent = message;
+    // Only replace a name the user has not touched.
+    const name = el('import-shoot-name');
+    if (name.value && name.value !== suggestedName) return;
+    suggestedName = shootNameFor(found.first, found.last);
+    name.value = suggestedName;
   }
 
   function shootOptions(select) {
@@ -2305,6 +2406,7 @@
       watchTask(task, async (done) => {
         await loadLibrary();
         renderImport();
+        describeSource();
         if (done.state === 'done') {
           el('import-result').innerHTML = describeImport(done.result) + `<a href="#shoot/${done.result.shoot_id}">Open the shoot →</a>`;
         } else {
@@ -2541,7 +2643,7 @@
   }
 
   const setNetwork = (enabled) => async () => {
-    state.bootstrap = await post('/api/network', {enabled});
+    useBootstrap(await post('/api/network', {enabled}));
     renderPairing();
   };
   el('network-on').addEventListener('click', () => guarded(el('network-on'), setNetwork(true)));
@@ -2601,14 +2703,17 @@
     ]);
     if (request !== cloudRequest) return;
     const account = status.account;
-    el('google-account-state').textContent = !account.configured && state.bootstrap?.installed
-      ? 'This copy of Kira was built without Google sign-in.'
-      : !account.configured ? `To enable backup and uploads, save your Google OAuth credentials as google-oauth-client.json in ${state.bootstrap?.data_dir || 'Kira’s data folder'}.`
-      : account.connected ? (account.needs_consent ? 'Connected, but Kira needs extra permissions. Click Reconnect.' : 'Connected for Drive backup and Photos uploads.') : 'Not connected.';
-    el('google-connect').textContent = account.connected ? 'Reconnect' : 'Connect Google';
-    el('google-connect').disabled = !account.configured;
-    el('google-disconnect').classList.toggle('hidden', !account.connected);
+    el('google-notice').classList.toggle('hidden', account.configured && !account.signed_out);
+    el('google-notice').textContent = account.configured ? 'Google signed Kira out. Connect again to continue.'
+      : state.bootstrap?.installed ? 'This copy of Kira was built without Google sign-in.'
+      : `To enable backup and uploads, save your Google OAuth credentials as google-oauth-client.json in ${state.bootstrap?.data_dir || 'Kira’s data folder'}.`;
+    document.querySelectorAll('[data-google]').forEach((button) => { button.disabled = !account.configured; });
+    el('google-account').classList.toggle('hidden', !account.connected);
+    el('google-account-state').textContent = `Connected for ${[account.drive && 'Drive backup', account.photos && 'Photos uploads'].filter(Boolean).join(' and ')}.`;
     const drive = status.drive;
+    el('drive-connect').classList.toggle('hidden', drive.connected);
+    el('drive-backup').classList.toggle('hidden', !drive.connected);
+    el('drive-facts').classList.toggle('hidden', !drive.connected && !drive.last_run);
     const uploadSize = drive.pending_bytes >= 1e9 ? `${(drive.pending_bytes / 1e9).toFixed(2)} GB` : bytes(drive.pending_bytes);
     el('drive-facts').innerHTML = `
       <dt>Selected</dt><dd>${plural(drive.finals ?? 0, 'Final')} · ${plural(drive.unedited ?? 0, 'unedited JPEG')}</dd>
@@ -2623,19 +2728,24 @@
     if (!zipSupport) {
       el('drive-facts').innerHTML = '<dt>Update needed</dt><dd>Restart Kira and reload to enable ZIP backups.</dd>';
     }
-    el('drive-restore').classList.toggle('hidden', !status.restorable);
-    el('drive-restore').disabled = !drive.connected;
+    el('drive-restore').classList.toggle('hidden', !status.restorable || !drive.connected);
     const photos = status.photos;
+    const web = state.bootstrap.photos_web;
+    el('photos-connect').classList.toggle('hidden', photos.upload_connected);
+    el('photos-upload').classList.toggle('hidden', !photos.upload_connected);
     el('photos-facts').innerHTML = `
       <dt>New uploads</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` · ${photos.skipped_finals} unsupported` : ''}</dd>
       ${photos.ipad_auto_backup ? `<dt>iPad edits awaiting confirmation</dt><dd>${photos.waiting_for_ipad}</dd>` : ''}
-      <dt>Album sync</dt><dd>${photos.web_signed_in ? 'Ready' : 'Sign in to Photos web'}</dd>
+      ${web ? `<dt>Album sync</dt><dd>${photos.web_signed_in ? 'Ready' : 'Sign in to Photos web'}</dd>
       <dt>Web session</dt><dd>${photos.web_signed_in ? `signed in${photos.web.account ? ` as ${escapeHtml(photos.web.account)}` : ''}` : 'not signed in'}</dd>
-      <dt>Last check</dt><dd>${escapeHtml(when(photos.last_check))}</dd>
-      ${photos.phone_not_in_photos ? `<dt>Phone originals without an exact match</dt><dd>${photos.phone_not_in_photos}</dd>` : ''}`;
-    el('photos-upload').disabled = !photos.upload_connected || (!photos.web_signed_in && !photos.pending_finals);
-    el('photos-upload').textContent = photos.web_signed_in ? 'Sync Finals' : 'Upload only';
+      <dt>Last check</dt><dd>${escapeHtml(when(photos.last_check))}</dd>` : ''}
+      ${web && photos.phone_not_in_photos ? `<dt>Phone originals without an exact match</dt><dd>${photos.phone_not_in_photos}</dd>` : ''}`;
+    el('photos-upload').disabled = !photos.web_signed_in && !photos.pending_finals;
+    el('photos-upload').textContent = photos.web_signed_in ? 'Sync Finals' : 'Upload Finals';
+    el('photos-facts').classList.toggle('hidden', !web && !photos.upload_connected);
     el('photos-check').disabled = !photos.web_signed_in;
+    // It keeps iPad edits from uploading even without Photos web, so it stays in reach while it is on.
+    el('photos-ipad-backup-option').classList.toggle('web-on', !photos.ipad_auto_backup);
     el('photos-ipad-backup').checked = !!photos.ipad_auto_backup;
     el('photos-ipad-backup').disabled = typeof photos.ipad_auto_backup !== 'boolean';
     el('photos-ipad-archive').checked = !!photos.ipad_archive;
@@ -2678,15 +2788,16 @@
     renderCleanup();
   });
 
-  el('google-connect').addEventListener('click', () => guarded(el('google-connect'), async () => {
-    const {url} = await post('/api/google/connect');
+  document.querySelectorAll('[data-google]').forEach((button) => button.addEventListener('click', () => guarded(button, async () => {
+    const {google: service} = button.dataset;
+    const {url} = await post('/api/google/connect', {service});
     window.open(url, '_blank');
     const poll = setInterval(async () => {
       const status = await api('/api/google/status');
-      if (status.account.connected && !status.account.needs_consent) { clearInterval(poll); loadCloud(); }
+      if (status.account[service]) { clearInterval(poll); loadCloud(); }
     }, 3000);
     setTimeout(() => clearInterval(poll), 300000);
-  }));
+  })));
   el('google-disconnect').addEventListener('click', () => guarded(el('google-disconnect'), async () => { await post('/api/google/disconnect'); loadCloud(); }));
 
   el('web-signin').addEventListener('click', () => guarded(el('web-signin'), async () => {
@@ -2697,6 +2808,15 @@
       return loadCloud();
     }
     if (await webSignIn('photos-result')) loadCloud();
+  }));
+
+  el('photos-web-toggle').addEventListener('click', () => guarded(el('photos-web-toggle'), async () => {
+    const enabled = !state.bootstrap.photos_web;
+    if (!enabled && !confirm('Turn this off? Kira signs out of Photos web. Your library and Google Photos stay as they are.')) return;
+    useBootstrap(await post('/api/photos/web', {enabled}));
+    if (enabled) toast('Turned on. Next, sign in to Photos web.');
+    else setBadge('gphotos-badge', 0);
+    await loadCloud();
   }));
 
   // Opens the Google Photos web sign-in window and reports progress in `output`; true once signed in.
@@ -2736,10 +2856,11 @@
     (r) => `<p class="notice ${r.failed.length ? 'warn' : 'ok'}">${plural(r.written, 'ZIP')} saved, ${r.unchanged} unchanged. ${escapeHtml(r.folder)}</p>${failures(r)}`,
     () => ({folder: el('card-destination').value, all_jpegs: el('card-all').checked}));
   cloudTask(el('drive-restore'), '/api/backup/restore', 'drive-result', (r) => `<p class="notice ok">${r.restored} files restored from Drive.</p>${failures(r)}`);
+  const withAlbums = () => state.bootstrap.photos_web;
   cloudTask(el('photos-upload'), '/api/photos/upload-finals', 'photos-result', (r) => `
-    <p class="notice ${r.failed.length || r.album_warning ? 'warn' : 'ok'}">${plural(r.uploaded, 'new upload')} · ${plural(r.albums, 'album')} synced</p>
+    <p class="notice ${r.failed.length || (withAlbums() && r.album_warning) ? 'warn' : 'ok'}">${plural(r.uploaded, 'new upload')}${withAlbums() ? ` · ${plural(r.albums, 'album')} synced` : ''}</p>
     ${r.added || r.removed ? `<p>Album entries added: ${r.added} · removed: ${r.removed}. Nothing archived or deleted.</p>` : ''}
-    ${r.album_warning ? `<p class="notice warn">${escapeHtml(r.album_warning)}</p>` : ''}
+    ${withAlbums() && r.album_warning ? `<p class="notice warn">${escapeHtml(r.album_warning)}</p>` : ''}
     ${r.waiting_for_ipad?.length ? `<details class="notice warn"><summary>${plural(r.waiting_for_ipad.length, 'iPad edit')} awaiting an exact match in Google Photos</summary>
       <p>Save the final export to Apple Photos once. After Google Photos finishes backing up, sync again to update the albums.</p>
       <ul>${r.waiting_for_ipad.map(item => `<li>${escapeHtml(item.shoot)} · ${escapeHtml(item.file)}</li>`).join('')}</ul></details>` : ''}
@@ -3048,7 +3169,6 @@
     if (!google) return '';
     const parts = [];
     if (google.archived) parts.push(`<p class="notice ok">${plural(google.archived, 'item')} filed in “${escapeHtml(google.album)}” and archived in Google Photos.</p>`);
-    if (google.not_found.length) parts.push(`<p class="muted">${plural(google.not_found.length, 'item')} left unchanged in Google Photos because no unique match was found.</p>`);
     if (google.error) parts.push(`<p class="error-text">Google Photos filing: ${escapeHtml(google.error)}</p>`);
     return parts.join('');
   }
@@ -3119,7 +3239,7 @@
     const months = state.gpMonth ? [] : gp.months.filter((item) => state.gpFilter ? item[state.gpFilter] : item.items > item.skipped);
     el('gp-months').innerHTML = months.map((item) => {
       const cover = item.cover ? `<img loading="lazy" src="${escapeHtml(gpThumb(item.cover))}" alt="" onerror="${noCover()}">` : '<div class="no-cover"></div>';
-      return `<a class="shoot-card" href="#import" data-gp-month="${escapeHtml(item.month)}">${cover}<div class="shoot-card-body"><b>${escapeHtml(monthName(item.month))}</b><span class="muted">${escapeHtml(plural(item.items, 'item'))}</span><span class="muted">${escapeHtml(gpCounts(item))}</span></div></a>`;
+      return `<a class="shoot-card" href="#import/google" data-gp-month="${escapeHtml(item.month)}">${cover}<div class="shoot-card-body"><b>${escapeHtml(monthName(item.month))}</b><span class="muted">${escapeHtml(plural(item.items, 'item'))}</span><span class="muted">${escapeHtml(gpCounts(item))}</span></div></a>`;
     }).join('');
 
     const items = state.gpMonth ? gp.items : [];

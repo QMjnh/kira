@@ -14,6 +14,8 @@ from PIL import Image
 IID_IMAGE_FACTORY = "{BCC18B79-BA16-442F-80C4-8A59C30C463B}"  # IShellItemImageFactory
 THUMBNAIL_ONLY = 0x8  # SIIGBF_THUMBNAILONLY: fail rather than return the file type's icon
 KEEP_STATE, SYSTEM_BUSY = 0x80000000, 0x1  # ES_CONTINUOUS, ES_SYSTEM_REQUIRED
+REMOVABLE_DRIVE, FIXED_DRIVE = 2, 3  # DRIVE_REMOVABLE, DRIVE_FIXED
+NO_DISK_PROMPTS = 0x1  # SEM_FAILCRITICALERRORS
 
 
 @contextmanager
@@ -28,6 +30,26 @@ def keep_awake() -> Iterator[None]:
         yield
     finally:
         set_state(ctypes.c_uint(KEEP_STATE))
+
+
+def drives(kind: int) -> dict[str, str]:
+    """Drives of one kind that are ready to use, as ``{root: label}``."""
+    if os.name != "nt":
+        return {}
+    kernel32 = ctypes.WinDLL("kernel32")
+    previous = wintypes.DWORD()
+    # Windows would otherwise ask the user to insert a disk into an empty card reader.
+    kernel32.SetThreadErrorMode(NO_DISK_PROMPTS, ctypes.byref(previous))
+    try:
+        found = {}
+        for root in (f"{letter}:\\" for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+            if kernel32.GetDriveTypeW(root) == kind:
+                label = ctypes.create_unicode_buffer(261)
+                if kernel32.GetVolumeInformationW(root, label, len(label), None, None, None, None, 0):
+                    found[root] = label.value
+        return found
+    finally:
+        kernel32.SetThreadErrorMode(previous, None)
 
 
 class Guid(ctypes.Structure):

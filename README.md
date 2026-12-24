@@ -67,7 +67,7 @@ Clone or download this repository, open a terminal in the folder, and run:
 .\start-kira.ps1
 ```
 
-Kira opens the desktop dashboard at `http://127.0.0.1:8787` and asks where your photo library should live (for example, `G:\Kira Library`). It's an ordinary folder you can browse even without Kira.
+Kira opens the desktop dashboard at `http://127.0.0.1:8787` and asks where your photos should live, suggesting a folder on the drive with the most free space. It's an ordinary folder you can browse even without Kira. Then import from a memory card or folder. The iPad and Google are optional and can wait.
 
 <details>
 <summary>Options &amp; PowerShell script note</summary>
@@ -129,20 +129,20 @@ G:\Kira Library\2026\2026-07 NYC\
 
 ## A Shoot, End to End
 
-1. **Import** — Open **Import** and choose **Folder or card** (pick your SD card and shoot name; Kira copies only new files and verifies every byte) or **Google Photos** (pull phone photos, videos, and Live Photos directly into a shoot).
+1. **Import** — Open **Import** and import from a **folder or card** (Kira finds a connected SD card and suggests a shoot name from the dates; it copies only new files and verifies every byte) or **Google Photos** *(experimental, off until you turn it on)* to pull phone photos, videos, and Live Photos directly into a shoot.
 2. **Cull, Compare & Quick Edit** — Reject misses (`X`), compare close shots side by side (`C`), test crops/tone/straightening with **Quick edit** (`Q`), and flag keepers for full editing with **To edit** (`E`).
 3. **Edit on iPad or Desktop**
    - **iPad:** Select keepers and click **Send to iPad** (choose **RAW when available** or **JPEG**). Import with Shortcuts, edit in Lightroom or Apple Photos, and share finished exports back with **Send to Kira**.
    - **Desktop editors:** Open files right from the shoot folder (**Open folder**), save edits alongside them, and click **Rescan folder** — or drag and drop exports onto the shoot page.
 4. **Back up to Drive** — On **Cloud**, click **Back up to Drive** to build or update verified per-shoot ZIPs (and optionally save backup ZIPs to an SD card).
 5. **Sync Finals to Google Photos** — On **Cloud**, click **Sync Finals** to publish and organize eligible Finals in **★ All Finals** and private **Finals · Shoot** albums.
-6. **Verify before erasing a card** — On **Import → Folder or card**, click **Is it safe to wipe?** to check every file on the card against your library and Drive backups. *(RAW files, videos, and photos without a Final may still have only one local copy; formatting also erases any backup ZIPs on the card.)*
+6. **Verify before erasing a card** — On **Import**, with the card chosen, click **Is it safe to wipe?** to check every file on the card against your library and Drive backups. *(RAW files, videos, and photos without a Final may still have only one local copy; formatting also erases any backup ZIPs on the card.)*
 
 ---
 
 ## Import from Google Photos
 
-Open **Import** (defaults to **Google Photos**) and click **Scan Google Photos** to index metadata without downloading originals.
+*Experimental.* Google doesn't let apps read your whole Google Photos library, so this uses the Google Photos website with your sign-in, and can stop working when Google changes the site. On **Cloud**, turn on **More with Google Photos** and click **Sign in to Photos web**. Then open **Import**, choose **Google Photos**, and click **Scan Google Photos** to index metadata without downloading originals.
 
 - **Browse & filter:** Group **By month** or **Every item**, filter by media type (**Photos & videos**, **Photos only**, **Videos only**), and slice by **Not in library**, **Same shot, other file**, **In library**, or **Skipped**.
 - **Select across months:** Tick thumbnails, Shift-click ranges, or click **Select all** to include items below **Show more**. Selections persist across months until cleared or reloaded.
@@ -206,6 +206,8 @@ Both cloud workflows live on the **Cloud** page and run independently.
 
 ### Google Photos Finals & Clean-Up
 
+Without **More with Google Photos**, Kira only uploads your Finals to your timeline (**Upload Finals**). Albums, exact-copy checks and clean-up need it turned on and a Photos web sign-in.
+
 - **Sync Finals:** Adds each eligible photo's Final to **★ All Finals** and a private **Finals · Shoot** album. Skips rejects, RAWs, videos, and phone originals. Reuses exact copies already in Google Photos (zero duplicate uploads) and removes superseded or rejected entries from managed Finals albums on the next sync. Ordinary albums and your main timeline are never modified by sync.
 - **Check for exact copies:** Matches phone photos, edits, and Google Photos imports against Google Photos by hash (independent of Drive ZIP selection).
 - **Clean up:** Lists older edits, unedited originals that have a Final, recompressed copies, and rejected stills that exist in Google Photos. Review, tick what you want, and click **Hide selected in Google Photos** to **Archive** them (nothing is ever trashed).
@@ -214,9 +216,9 @@ Both cloud workflows live on the **Cloud** page and run independently.
 
 ### Google Setup
 
-1. Create a **Desktop app** OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the **Google Drive API**, **Photos Library API**, and **Google Photos Picker API** enabled.
+1. Create a **Desktop app** OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the **Google Drive API** and **Photos Library API** enabled.
 2. Save the downloaded credentials JSON as `google-oauth-client.json` in Kira's data folder (`kira-data`) or next to `server.py`.
-3. Click **Connect Google** on the **Cloud** page. For Google Photos scanning, grid imports, album organization, exact-copy checks, and clean-up, also click **Sign in to Photos web** (uses an isolated temporary Chrome or Edge profile). *Note: Photos web uses Google Photos' unofficial web interface; if Google changes it, OAuth uploads and Drive ZIP backups keep working.*
+3. On the **Cloud** page, click **Connect Google Drive**, **Connect Google Photos**, or both. Each asks Google only for its own permission. For Google Photos imports, albums, exact-copy checks, and clean-up, also turn on **More with Google Photos** and click **Sign in to Photos web** (uses an isolated temporary Chrome or Edge profile). *Note: Photos web uses Google Photos' unofficial web interface; if Google changes it, OAuth uploads and Drive ZIP backups keep working.*
 
 ---
 
