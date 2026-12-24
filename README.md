@@ -67,7 +67,7 @@ Clone or download this repository, open a terminal in the folder, and run:
 .\start-kira.ps1
 ```
 
-Kira opens the desktop dashboard at `http://127.0.0.1:8787` and asks where your photo library should live (for example, `G:\Kira Library`). It's an ordinary folder you can browse even without Kira.
+Kira opens the desktop dashboard at `http://127.0.0.1:8787` and asks where your photos should live, suggesting a folder on the drive with the most free space. It's an ordinary folder you can browse even without Kira. Then import from a memory card or folder. The iPad and Google are optional and can wait.
 
 <details>
 <summary>Options &amp; PowerShell script note</summary>
@@ -129,14 +129,14 @@ G:\Kira Library\2026\2026-07 NYC\
 
 ## A Shoot, End to End
 
-1. **Import** — Open **Import** and choose **Folder or card** (pick your SD card and shoot name; Kira copies only new files and verifies every byte) or **Google Photos** *(experimental, off until you turn it on)* to pull phone photos, videos, and Live Photos directly into a shoot.
+1. **Import** — Open **Import** and import from a **folder or card** (Kira finds a connected SD card and suggests a shoot name from the dates; it copies only new files and verifies every byte) or **Google Photos** *(experimental, off until you turn it on)* to pull phone photos, videos, and Live Photos directly into a shoot.
 2. **Cull, Compare & Quick Edit** — Reject misses (`X`), compare close shots side by side (`C`), test crops/tone/straightening with **Quick edit** (`Q`), and flag keepers for full editing with **To edit** (`E`).
 3. **Edit on iPad or Desktop**
    - **iPad:** Select keepers and click **Send to iPad** (choose **RAW when available** or **JPEG**). Import with Shortcuts, edit in Lightroom or Apple Photos, and share finished exports back with **Send to Kira**.
    - **Desktop editors:** Open files right from the shoot folder (**Open folder**), save edits alongside them, and click **Rescan folder** — or drag and drop exports onto the shoot page.
 4. **Back up to Drive** — On **Cloud**, click **Back up to Drive** to build or update verified per-shoot ZIPs (and optionally save backup ZIPs to an SD card).
 5. **Sync Finals to Google Photos** — On **Cloud**, click **Sync Finals** to publish and organize eligible Finals in **★ All Finals** and private **Finals · Shoot** albums.
-6. **Verify before erasing a card** — On **Import → Folder or card**, click **Is it safe to wipe?** to check every file on the card against your library and Drive backups. *(RAW files, videos, and photos without a Final may still have only one local copy; formatting also erases any backup ZIPs on the card.)*
+6. **Verify before erasing a card** — On **Import**, with the card chosen, click **Is it safe to wipe?** to check every file on the card against your library and Drive backups. *(RAW files, videos, and photos without a Final may still have only one local copy; formatting also erases any backup ZIPs on the card.)*
 
 ---
 

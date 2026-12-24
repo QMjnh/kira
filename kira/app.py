@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import shutil
 from http import HTTPStatus
 from pathlib import Path
 
@@ -14,10 +16,53 @@ from .google_photos_web import GooglePhotosWebService
 from .gphotos import PhotosSync
 from .gpindex import GooglePhotosIndex
 from .ipad import Outbox
-from .library import Library
+from .library import SKIPPED_SOURCE_DIRS, STAGING_DIR, Library
 from .media import atomic_json_write, utc_now
+from .metadata import file_kind
 from .sources import SourceBrowser
 from .tasks import TaskRunner
+from .winshell import FIXED_DRIVE, drives
+
+LIBRARY_NAME = "Kira Library"
+
+
+def suggested_library() -> dict:
+    """A folder for a new library on the disk with the most free space. Cards and network drives do not count."""
+    home = Path.home()
+    # The user's own Pictures folder rather than the one Windows may point into OneDrive.
+    folder = (home / "Pictures" if (home / "Pictures").is_dir() else home) / LIBRARY_NAME
+    names = drives(FIXED_DRIVE)
+    free = {}
+    for root in {home.anchor, *names}:
+        try:
+            free[root] = shutil.disk_usage(root).free
+        except OSError:
+            continue
+    best = max(free, key=free.get, default=home.anchor)
+    if best != home.anchor:
+        folder = Path(best) / LIBRARY_NAME
+    return {
+        "path": str(folder),
+        "drive": f"{names[best]} ({best[:2]})" if names.get(best) else f"drive {best[:2]}",
+        "free": free.get(best, 0),
+        "existing": _is_library(folder),
+    }
+
+
+def _is_library(folder: Path) -> bool:
+    return (folder / STAGING_DIR).is_dir()
+
+
+def _in_use(folder: Path) -> bool:
+    """Whether a folder already holds photos or folders that are not a Kira library's."""
+    if not folder.is_dir() or _is_library(folder):
+        return False
+    with os.scandir(folder) as entries:
+        return any(
+            entry.is_dir() or file_kind(entry.name) != "other"
+            for entry in entries
+            if not entry.name.startswith(".") and entry.name.casefold() not in SKIPPED_SOURCE_DIRS
+        )
 
 
 class KiraApp:
@@ -88,13 +133,21 @@ class KiraApp:
         atomic_json_write(self.config_path, payload)
         return payload
 
-    def set_library_root(self, value: str) -> dict:
+    def set_library_root(self, value: str, *, anyway: bool = False) -> dict:
+        """``anyway`` accepts a folder that holds other files, such as shoots from before Kira."""
         path = Path(str(value).strip()).expanduser()
         if not path.is_absolute():
             raise KiraError(HTTPStatus.BAD_REQUEST, "Choose a full folder path, for example G:\\Kira Library")
         if path.resolve() == self.root or path.resolve().is_relative_to(self.root):
             raise KiraError(HTTPStatus.BAD_REQUEST, "The library cannot live inside Kira's working folder")
         try:
+            if not anyway and _in_use(path):
+                raise KiraError(
+                    HTTPStatus.CONFLICT,
+                    f"{path} already has other files in it, so Kira suggests a new folder inside. "
+                    "To use the first one anyway, choose it again.",
+                    suggestion=str(path / LIBRARY_NAME),
+                )
             path.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise KiraError(HTTPStatus.BAD_REQUEST, f"Could not use {path}: {exc}") from exc

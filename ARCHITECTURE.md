@@ -93,12 +93,12 @@ ruff format .
 | `kira/drive.py` | Google Drive v3 backup & restore: verified in-place ZIP updates, `drive_sources` unified view over ZIP members and legacy individual backups, parallel restore. |
 | `kira/gphotos.py` | Google Photos sync: presence checks (base64 SHA-1), Final uploads via official API, managed private album reconciliation (**★ All Finals** & **Finals · Shoot**), Clean up plan/apply (Archive), and optional automatic smaller-iPad-edit archiving. |
 | `kira/gpindex.py` | Google Photos metadata index: scans without downloading originals, multi-stage library matching (links → exact hashes → name + capture time), **Skip** state, bounded parallel grid downloader (photos, standalone videos, Live Photos), and desktop-only streaming video proxy. |
-| `kira/sources.py` | Local drives browser: parallel hashing of external folders/cards, cross-drive duplicate detection, `_trash` duplicate shortcuts on cards, moving library-duplicate files on the library drive into library trash. |
+| `kira/sources.py` | Finding memory cards; Local drives browser: parallel hashing of external folders/cards, cross-drive duplicate detection, `_trash` duplicate shortcuts on cards, moving library-duplicate files on the library drive into library trash. |
 | `kira/google_auth.py` | OAuth for Drive (`drive.file`) and Photos (append-only), consented to one at a time and kept in one DPAPI-encrypted token; retry helpers. |
 | `kira/google_photos_web.py` | Unofficial Google Photos web client wrapper (`gpwc`): library listing, item details, hash lookups, album reconciliation, and Archive. |
 | `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
 | `kira/http_pool.py` | Shared thread-safe HTTP transport (`curl_cffi` HTTP/2–3 with automatic vendored `requests` HTTP/1.1 fallback) and bounded-RAM multi-stream `Range` downloader. |
-| `kira/winshell.py` | Windows calls through `ctypes`: COM helpers for shortcuts, File Explorer's video frames, and keeping the PC awake during tasks and iPad transfers. |
+| `kira/winshell.py` | Windows calls through `ctypes`: COM helpers for shortcuts, File Explorer's video frames, listing drives, and keeping the PC awake during tasks and iPad transfers. |
 | `kira/tasks.py` | Background task runner with progress, cancellation, and `ordered_parallel` worker helper. |
 
 ### Frontend (`web/`) & Scripts (`scripts/`)

@@ -2,6 +2,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {
   filterPhotos, adjacentPhoto, triageChange, viewablePhotoFiles, defaultPhotoVersion, canQuickEditFile, finalButtonState,
+  shootNameFor,
 } = require('../web/shoot.js');
 
 const original = {role: 'original', name: 'IMG.JPG'};
@@ -56,4 +57,11 @@ test('Final action distinguishes automatic, pinned and unedited versions', () =>
   assert.equal(finalButtonState({...marked, ...pinned}, original).label, 'Unpin Final');
   assert.equal(finalButtonState({...marked, final: edit.name}, edit).label, 'Keep as Final');
   assert.equal(finalButtonState({...still, kind: 'video'}, original).finalable, false);
+});
+
+test('a new shoot is named after the days it was taken', () => {
+  assert.equal(shootNameFor('2026-12-24', '2026-12-24'), '2026-12-24');
+  assert.equal(shootNameFor('2026-12-20', '2026-12-24'), '2026-12');
+  assert.equal(shootNameFor('2025-12-31', '2026-01-02'), '2025-12 to 2026-01');
+  assert.equal(shootNameFor(null, null), '');
 });

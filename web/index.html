@@ -49,15 +49,16 @@
       <!-- First run: choose the library folder -->
       <section id="view-setup" class="view hidden" aria-labelledby="setup-title">
         <div class="card narrow">
-          <div class="eyebrow">First step</div>
-          <h1 id="setup-title">Where should your photo library live?</h1>
-          <p>Kira keeps every original and every edit here, one folder per shoot. Pick a drive with room to grow, for example <code>G:\Kira Library</code>. It's an ordinary folder you can open without Kira.</p>
+          <div class="eyebrow">Welcome to Kira</div>
+          <h1 id="setup-title">Where should your photos live?</h1>
+          <p>Kira copies every photo and every edit here, one folder per shoot. It's an ordinary folder you can open without Kira.</p>
           <form id="setup-form" class="stack">
             <label for="setup-path">Library folder</label>
             <div class="row">
               <input id="setup-path" type="text" placeholder="G:\Kira Library" required>
               <button class="quiet-button" type="button" data-browse="setup-path">Browse…</button>
             </div>
+            <p id="setup-space" class="muted small-text"></p>
             <button class="primary-button" type="submit">Use this folder</button>
           </form>
           <p id="setup-error" class="error-text" role="alert"></p>
@@ -90,6 +91,14 @@
             <button id="new-shoot" class="quiet-button" type="button">New shoot</button>
             <a class="primary-button link-button" href="#import">Import photos</a>
           </div>
+        </div>
+        <div id="next-steps" class="card stack desktop-only hidden">
+          <div class="row spread"><h2>Get started</h2><button id="next-steps-hide" class="quiet-button small" type="button">Hide</button></div>
+          <ol class="steps">
+            <li data-step="import"><a href="#import">Import your first photos</a><span class="muted small-text">From a memory card or any folder. Kira copies them and leaves the originals where they are.</span></li>
+            <li data-step="ipad"><a href="#ipad">Connect your iPad</a><span class="muted small-text">Optional. Edit photos there and send them back over your Wi-Fi.</span></li>
+            <li data-step="cloud"><a href="#cloud">Back up to Google</a><span class="muted small-text">Optional. Keep your finished photos in Google Drive or Google Photos too.</span></li>
+          </ol>
         </div>
         <p id="library-offline" class="notice warn hidden">The library drive is not connected. You can browse previews; imports and changes wait until it's back.</p>
         <div id="shoot-grid" class="shoot-grid"></div>
@@ -155,12 +164,14 @@
         </div>
         <div id="import-folder" class="hidden">
           <form id="import-form" class="card stack">
-            <p class="muted">Kira copies new photos from the selected folder and skips files already in your library. The source stays unchanged.</p>
+            <p class="muted">Kira copies new photos and skips files already in your library. The card or folder stays unchanged.</p>
             <label for="import-source">From</label>
+            <div id="import-cards" class="row wrap"></div>
             <div class="row">
-              <input id="import-source" type="text" placeholder="E:\DCIM" required>
+              <input id="import-source" type="text" placeholder="E:\" required>
               <button class="quiet-button" type="button" data-browse="import-source">Browse…</button>
             </div>
+            <p id="import-found" class="muted small-text" aria-live="polite"></p>
             <label for="import-shoot">Into shoot</label>
             <select id="import-shoot"></select>
             <input id="import-shoot-name" type="text" placeholder="New shoot name, e.g. 2026-07 NYC">
@@ -392,7 +403,7 @@
         <div class="grid-2">
           <div class="card stack">
             <h2>Google Drive backup</h2>
-            <p class="muted small-text">One ZIP per shoot with each Final and its unedited JPEG, when available. Kira updates changed ZIPs in place. RAW files, videos, earlier edits and rejected shots stay out.</p>
+            <p class="muted small-text">One ZIP per shoot with the Final of each photo (your pinned version or latest edit) and its unedited JPEG, when available. Kira updates changed ZIPs in place. RAW files, videos, earlier edits and rejected shots stay out.</p>
             <div id="drive-connect" class="row wrap hidden">
               <button class="primary-button" type="button" data-google="drive">Connect Google Drive</button>
               <span class="muted small-text">Kira only sees the files it puts there.</span>

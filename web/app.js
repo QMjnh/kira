@@ -63,6 +63,7 @@
   const {
     TO_EDIT_TAG, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
     versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
+    shootNameFor,
   } = KiraShoot;
   const photoById = (id) => state.shoot?.byId.get(id);
   const views = ['pair', 'setup', 'library', 'shoot', 'import', 'drives', 'review', 'ipad', 'received', 'cloud'];
@@ -117,6 +118,7 @@
     if (!response.ok) {
       const error = new Error(payload.error || `Request failed (${response.status})`);
       error.status = response.status;
+      error.suggestion = payload.suggestion;
       throw error;
     }
     return payload;
@@ -142,10 +144,8 @@
   async function route() {
     if (!state.token) return show('pair');
     if (!state.library) await loadLibrary();
-    if (!state.library.configured) {
-      el('setup-existing').classList.toggle('hidden', !state.bootstrap?.installed);
-      return show('setup');
-    }
+    el('nav').classList.toggle('hidden', !state.library.configured);
+    if (!state.library.configured) return showSetup();
     // Keep existing Google Photos bookmarks on the unified Import page.
     if (location.hash === '#gphotos') history.replaceState(null, '', '#import/google');
     const [view, arg] = (location.hash.slice(1) || 'library').split('/');
@@ -198,7 +198,6 @@
       }
     }
     setConnected(Boolean(state.token));
-    el('nav').classList.toggle('hidden', !state.token);
     await route();
     setInterval(refreshBadges, 15000);
   }
@@ -217,7 +216,6 @@
       state.token = response.token;
       localStorage.setItem('kira-token', state.token);
       setConnected(true);
-      el('nav').classList.remove('hidden');
       await loadLibrary();
       location.hash = 'ipad';
       route();
@@ -258,16 +256,35 @@
     } catch { /* offline */ }
   }
 
+  function showSetup() {
+    show('setup');
+    el('setup-existing').classList.toggle('hidden', !state.bootstrap?.installed);
+    const suggested = state.bootstrap?.suggested_library;
+    if (!suggested || el('setup-path').value) return;
+    el('setup-path').value = suggested.path;
+    el('setup-space').textContent = suggested.existing
+      ? 'There is already a Kira library here. Kira will open it.'
+      : `Suggested because ${suggested.drive} has the most free space, ${bytes(suggested.free)}.`;
+  }
+  ['input', 'change'].forEach((type) => el('setup-path').addEventListener(type, () => { el('setup-space').textContent = ''; }));
+
+  let folderInUse = ''; // the last one Kira advised against; choosing it again means the user wants it
   el('setup-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     el('setup-error').textContent = '';
+    const path = el('setup-path').value;
     try {
-      await post('/api/library/root', {path: el('setup-path').value});
-      await loadLibrary();
-      location.hash = 'library';
+      await post('/api/library/root', {path, anyway: path === folderInUse});
+      const empty = !(await loadLibrary()).shoots.length;
+      if (empty) localStorage.setItem('kira-welcome', '1');
+      location.hash = empty ? 'import' : 'library';
       route();
     } catch (error) {
       el('setup-error').textContent = error.message;
+      if (!error.suggestion) return;
+      folderInUse = path;
+      el('setup-path').value = error.suggestion;
+      el('setup-space').textContent = '';
     }
   });
 
@@ -294,7 +311,10 @@
     const lib = state.library;
     el('library-root').textContent = lib.root;
     el('library-offline').classList.toggle('hidden', lib.online);
-    el('library-empty').classList.toggle('hidden', lib.shoots.length > 0);
+    const welcome = state.desktop && Boolean(localStorage.getItem('kira-welcome'));
+    el('next-steps').classList.toggle('hidden', !welcome);
+    if (welcome) guarded(null, renderNextSteps);
+    el('library-empty').classList.toggle('hidden', welcome || lib.shoots.length > 0);
     el('empty-trash').classList.toggle('hidden', !lib.trash_count);
     el('empty-trash').textContent = `Empty trash (${plural(lib.trash_count || 0, 'file')})`;
     el('shoot-grid').innerHTML = lib.shoots.map((shoot) => {
@@ -303,6 +323,22 @@
       return `<a class="shoot-card" href="#shoot/${shoot.id}">${cover}<div class="shoot-card-body"><b>${escapeHtml(shoot.name)}</b><span class="muted">${escapeHtml(dates)}</span><span class="muted">${plural(shoot.photo_count, 'photo')}${shoot.to_edit_count ? ` · ${shoot.to_edit_count} to edit` : ''} · ${shoot.edited_count} edited</span></div></a>`;
     }).join('');
   }
+
+  // What a new user can do next. It goes away once everything is done, or when they hide it.
+  async function renderNextSteps() {
+    const {account} = await api('/api/google/status');
+    const done = {import: state.library.shoots.length > 0, ipad: state.bootstrap.network, cloud: account.connected};
+    document.querySelectorAll('[data-step]').forEach((step) => {
+      step.classList.toggle('done', done[step.dataset.step]);
+      step.classList.toggle('hidden', step.dataset.step === 'cloud' && !account.configured);
+    });
+    if (document.querySelector('[data-step]:not(.done):not(.hidden)')) return;
+    localStorage.removeItem('kira-welcome');
+  }
+  el('next-steps-hide').addEventListener('click', () => {
+    localStorage.removeItem('kira-welcome');
+    renderLibrary();
+  });
 
   el('empty-trash').addEventListener('click', () => guarded(el('empty-trash'), async () => {
     if (!confirm(`Permanently erase ${plural(state.library.trash_count, 'file')} in the library's _trash folder? This cannot be undone.`)) return;
@@ -2274,8 +2310,66 @@
     el('import-folder').classList.toggle('hidden', !folder);
     el('import-google').classList.toggle('hidden', folder);
     el('gp-source-actions').classList.toggle('hidden', folder);
-    if (folder) return renderImport();
-    return loadGPhotos();
+    if (!folder) return loadGPhotos();
+    renderImport();
+    guarded(null, async () => { if (!(await findCards())) await describeSource(); });
+  }
+
+  // Memory cards show up while the page is open. True when that changed the folder to import from.
+  let cards = [];
+  async function findCards() {
+    const found = (await api('/api/import/cards')).cards;
+    if (JSON.stringify(found) === JSON.stringify(cards)) return false;
+    const input = el('import-source');
+    const removed = cards.some((card) => card.path === input.value) && !found.some((card) => card.path === input.value);
+    cards = found;
+    renderCards();
+    if (input.value && !removed) return false;
+    input.value = cards[0]?.path || '';
+    await describeSource();
+    return true;
+  }
+  setInterval(() => {
+    if (!state.desktop || document.hidden || !el('import-folder').checkVisibility()) return;
+    findCards().catch(() => { /* offline */ });
+  }, 4000);
+
+  function renderCards() {
+    el('import-cards').innerHTML = cards.map((card) => `<button type="button" class="quiet-button small ${card.path === el('import-source').value ? 'active' : ''}" data-card="${escapeHtml(card.path)}">${escapeHtml(card.name)}</button>`).join('');
+  }
+  el('import-cards').addEventListener('click', (event) => {
+    const card = event.target.closest('[data-card]');
+    if (!card) return;
+    el('import-source').value = card.dataset.card;
+    describeSource();
+  });
+  el('import-source').addEventListener('change', () => describeSource());
+
+  let sourceRequest = 0;
+  let suggestedName = '';
+  async function describeSource() {
+    const request = ++sourceRequest;
+    const path = el('import-source').value.trim();
+    renderCards();
+    let found = {};
+    let message = 'Plug in a memory card, or choose a folder.';
+    if (path) {
+      el('import-found').textContent = 'Looking for photos…';
+      try {
+        found = await api(`/api/import/source?path=${encodeURIComponent(path)}`);
+        const fresh = found.new === found.total ? '' : found.new ? ` · ${found.new} new` : ' · all imported';
+        message = found.total ? `${plural(found.total, 'photo or video', 'photos and videos')}${fresh}` : 'No photos or videos here.';
+      } catch (error) {
+        message = error.message;
+      }
+      if (request !== sourceRequest) return;
+    }
+    el('import-found').textContent = message;
+    // Only replace a name the user has not touched.
+    const name = el('import-shoot-name');
+    if (name.value && name.value !== suggestedName) return;
+    suggestedName = shootNameFor(found.first, found.last);
+    name.value = suggestedName;
   }
 
   function shootOptions(select) {
@@ -2312,6 +2406,7 @@
       watchTask(task, async (done) => {
         await loadLibrary();
         renderImport();
+        describeSource();
         if (done.state === 'done') {
           el('import-result').innerHTML = describeImport(done.result) + `<a href="#shoot/${done.result.shoot_id}">Open the shoot →</a>`;
         } else {

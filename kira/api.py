@@ -29,13 +29,14 @@ import qrcode
 import qrcode.image.svg
 
 from . import APP_NAME, APP_VERSION, archives
-from .app import KiraApp
+from .app import KiraApp, suggested_library
 from .errors import KiraError
 from .google_auth import SERVICES, GoogleError
 from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
 from .paths import APP_ROOT, adopt_data_dir
+from .sources import camera_cards
 from .winshell import keep_awake
 
 MAX_JSON_BODY = 1024 * 1024
@@ -73,6 +74,8 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     ),
     (("api", "shoots", "{shoot_id}", "photos", "{photo_id}", "{name}"), ("GET", "HEAD"), "_h_file", False),
     (("api", "import"), ("POST",), "_h_import", True),
+    (("api", "import", "cards"), ("GET",), "_h_import_cards", True),
+    (("api", "import", "source"), ("GET",), "_h_import_source", True),
     (("api", "import", "check"), ("POST",), "_h_import_check", True),
     (("api", "review"), ("GET",), "_h_review_list", False),
     (("api", "review", "{review_id}", "preview"), ("GET", "HEAD"), "_h_review_preview", False),
@@ -493,7 +496,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._send_json(overview)
 
     def _h_library_root(self, params: dict, query: dict) -> None:
-        self._send_json(self.app.set_library_root(str(self._read_json().get("path", ""))))
+        body = self._read_json()
+        self._send_json(self.app.set_library_root(str(body.get("path", "")), anyway=body.get("anyway") is True))
 
     def _h_browse(self, params: dict, query: dict) -> None:
         self._send_json(browse_directories(_query(query, "path")))
@@ -645,6 +649,12 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             lambda task: library.import_folder(source, shoot_id, progress=task.progress),
         )
         self._send_json(task, status=HTTPStatus.ACCEPTED)
+
+    def _h_import_cards(self, params: dict, query: dict) -> None:
+        self._send_json({"cards": camera_cards()})
+
+    def _h_import_source(self, params: dict, query: dict) -> None:
+        self._send_json(self.app.library.source_summary(Path(_query(query, "path"))))
 
     def _h_import_check(self, params: dict, query: dict) -> None:
         result = self.app.library.check_source(Path(str(self._read_json().get("source", ""))))
@@ -1283,6 +1293,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "network": self.server.on_network,
                 "network_fixed": self.server.network_fixed,
                 "photos_web": self.app.photos_web_enabled,
+                "suggested_library": None if self.app.library.root else suggested_library(),
                 "version": APP_VERSION,
             }
         )
