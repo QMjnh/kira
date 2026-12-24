@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import socket
+import sys
 import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -249,7 +250,9 @@ class _Listener(ThreadingHTTPServer):
         super().__init__(address, KiraRequestHandler)
 
     def handle_error(self, request, client_address) -> None:
-        log.exception("Connection from %s failed", client_address[0])
+        # Browsers and the iPad drop connections they no longer need, which is nothing to look into.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            log.exception("Connection from %s failed", client_address[0])
 
     def process_request(self, request, client_address) -> None:
         lease = getattr(self, "writer_lease", None)

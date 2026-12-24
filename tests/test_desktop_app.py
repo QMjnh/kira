@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -104,6 +105,8 @@ class InstalledProcessTest(TempFolderTest):
         self.assertTrue(state["installed"])
         self.assertFalse(state["network"])
         self.assertEqual(call(self.port, "GET", "/api/library?token=not-the-token")[0], 401)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as dropped:
+            dropped.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0))  # close with a reset
 
         process.stdin.close()
         self.assertEqual(process.wait(timeout=15), 0)
@@ -114,6 +117,7 @@ class InstalledProcessTest(TempFolderTest):
         self.assertIn("/api/library?token=[redacted]", text)
         self.assertNotIn("not-the-token", text)
         self.assertNotIn("/api/bootstrap", text)  # requests that worked stay out of the file
+        self.assertNotIn("Traceback", text)
 
     def test_a_second_kira_on_the_port_says_so_instead_of_sharing_it(self) -> None:
         self.start_app()
