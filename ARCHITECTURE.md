@@ -13,7 +13,8 @@ This document is for contributors and anyone working on the code. For usage and 
 - **Python 3.11+** and **Pillow** (`pip install pillow`) — required for thumbnails, previews, Quick Edit rendering, and visual/pixel-identity matching.
 - **Vendored dependencies** live in `vendor/`, including `requests`, `urllib3`, `certifi`, `qrcode`, pinned `gpwc`, and pinned `websocket-client` (see `vendor/*-PINNED.txt`).
 - **Optional runtime packages:**
-  - `av` (PyAV) — extracts video frames for thumbnails.
+  - `pi_heif` (or `pillow_heif`) — opens HEIC photos. Prefer `pi_heif` for anything distributed: it is decode-only, while `pillow_heif` ships the GPL x265 encoder.
+  - `av` (PyAV) — extracts video frames for thumbnails and verifies recompressed Google Photos videos. Its wheels bundle GPL encoders and about 80 MB of FFmpeg, so the desktop app goes without: Windows supplies the frame (`kira/winshell.py`) and `is_complete_video` checks the file's structure.
   - `curl_cffi` — native C HTTP/2 (and optional HTTP/3) transport for faster Google API & media transfers; falls back cleanly to vendored `requests` HTTP/1.1 keep-alive pools.
 - **Browser sign-in** uses installed Chrome or Edge with a temporary profile (no Playwright or bundled browser).
 
@@ -25,7 +26,14 @@ cd kira
 .\start-kira.ps1
 ```
 
-`start-kira.ps1` runs `python server.py --port 8787 --data-dir kira-data`. Working data (SQLite state, manifest cache, thumbnails, encrypted tokens, settings) lives in `kira-data/` (override with `-DataDir`); the photo library folder itself is chosen in the UI. A `WriterLease` (`.writer.lock`) prevents two Kira processes from sharing one data directory simultaneously.
+`start-kira.ps1` runs `python server.py --port 8787 --data-dir kira-data`. Working data (SQLite state, manifest cache, thumbnails, encrypted tokens, settings) lives in `kira-data/` (override with `-DataDir`); the photo library folder itself is chosen in the UI. A `WriterLease` (`.writer.lock`) prevents two Kira processes from sharing one data directory simultaneously, and Kira refuses to start while another one answers on its port.
+
+| Flag | Effect |
+| --- | --- |
+| `--installed` | For the desktop app: working data in `%LOCALAPPDATA%\Kira\data` and logs in `%LOCALAPPDATA%\Kira\logs`, since updates replace the program folder. First run can adopt an older copy's `kira-data` in place (`data-folder.json` remembers it); if that folder is later missing, Kira stops with an error rather than starting empty. |
+| `--stop-with-stdin` | Stop cleanly when standard input closes, so the backend never outlives the app that started it. |
+| `--host` | Listen on exactly this address. Without it, Kira listens on loopback and the iPad page switches network access on and off (outside Windows it always listens on every address). |
+| `--port`, `--data-dir`, `--no-open` | Port, working folder, and whether to open the browser. |
 
 ### Tests & linting
 
@@ -53,9 +61,11 @@ ruff format .
 | --- | --- |
 | `server.py` | Entry-point shim running `kira.main.main()`. |
 | `kira/__init__.py` | Prepends `vendor/` to `sys.path`; defines `APP_NAME` and `APP_VERSION`. |
-| `kira/main.py` | CLI flags (`--host`, `--port`, `--data-dir`, `--no-open`), `WriterLease` acquisition, server lifecycle. |
+| `kira/main.py` | CLI flags, already-running check, `WriterLease` acquisition, server lifecycle, and restart on an adopted working folder. |
+| `kira/paths.py` | Program folder, the installed app's working folder, and adopting an older copy's. |
+| `kira/logs.py` | `log`, written to the console and a rotating `kira.log` (problems and milestones only). |
 | `kira/app.py` | `KiraApp`: settings, pairing secrets, and wiring for all services below. |
-| `kira/api.py` | HTTP layer: declarative `AUTHED_ROUTES` table, loopback & token auth, scoped Shortcut HMAC tokens, raw-body streaming uploads, range-capable file serving, QR pairing. |
+| `kira/api.py` | HTTP layer: loopback server plus the switchable network listener, declarative `AUTHED_ROUTES` table, loopback & token auth, scoped Shortcut HMAC tokens, raw-body streaming uploads, range-capable file serving, QR pairing. |
 | `kira/errors.py` | `KiraError` HTTP-status exception type. |
 | `kira/writer.py` | Cross-platform OS file lock (`WriterLease`) ensuring a single writer per data dir with graceful in-flight request draining. |
 | `kira/library.py` | Core library: shoot folders, `_kira.json` manifests, `ingest_file` classification, Review queue, rescans, Finals, `to-edit` tags, move between shoots, rejects, trash, previews. |
@@ -74,6 +84,7 @@ ruff format .
 | `kira/google_photos_web.py` | Unofficial Google Photos web client wrapper (`gpwc`): library listing, item details, hash lookups, album reconciliation, and Archive. |
 | `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
 | `kira/http_pool.py` | Shared thread-safe HTTP transport (`curl_cffi` HTTP/2–3 with automatic vendored `requests` HTTP/1.1 fallback) and bounded-RAM multi-stream `Range` downloader. |
+| `kira/winshell.py` | Windows shell calls through `ctypes`: COM helpers for shortcuts and File Explorer's video frames. |
 | `kira/tasks.py` | Background task runner with progress, cancellation, and `ordered_parallel` worker helper. |
 
 ### Frontend (`web/`) & Scripts (`scripts/`)
@@ -162,6 +173,7 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 
 ### Desktop & iPad pairing
 
+- On Windows, `KiraHTTPServer` listens on `127.0.0.1` and, while iPad access is on, a second listener on `0.0.0.0` shares its app and port (`POST /api/network`, saved as `network` in `config.json`). Switching never interrupts the desktop UI, and requests on connections left open by the iPad are refused once it is off. New installs start off; a `config.json` without the key keeps it on.
 - Desktop-only routes (`requires_local=True` in `AUTHED_ROUTES`) reject non-loopback clients.
 - Pairing presents a one-time QR secret or 6-digit code and returns a persistent device token supplied via `X-Kira-Token` (or `token` query parameter).
 - Shortcuts receive path-scoped HMAC tokens (`_shortcut_token`) rather than the master device token.

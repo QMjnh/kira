@@ -6,6 +6,7 @@ The library uses them to spot resized or recompressed copies and edited versions
 from __future__ import annotations
 
 import functools
+import importlib
 import math
 from io import BytesIO
 
@@ -15,12 +16,14 @@ except ImportError:  # pragma: no cover - Pillow is an explicit runtime dependen
     Image = None
     ImageOps = None
 
-try:  # Optional: lets Pillow open iPhone HEIC photos for previews and matching.
-    from pillow_heif import register_heif_opener
-
-    register_heif_opener()
-except ImportError:  # pragma: no cover - HEIC files then match by metadata only
-    pass
+# Optional: lets Pillow open iPhone HEIC photos for previews and matching; without either, they match
+# by metadata only. pi_heif is the decode-only build, small and free of pillow_heif's GPL encoder.
+for _package in ("pi_heif", "pillow_heif"):
+    try:
+        importlib.import_module(_package).register_heif_opener()
+        break
+    except ImportError:  # pragma: no cover
+        continue
 
 VISUAL_SIZE = 32
 

@@ -7,12 +7,15 @@ import hmac
 import html
 import ipaddress
 import json
+import logging
 import mimetypes
 import os
 import re
 import secrets
 import shutil
 import socket
+import sys
+import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -29,17 +32,21 @@ from . import APP_NAME, APP_VERSION, archives
 from .app import KiraApp
 from .errors import KiraError
 from .google_auth import GoogleError
+from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
+from .paths import APP_ROOT, adopt_data_dir
 
 MAX_JSON_BODY = 1024 * 1024
 MAX_DRAINED_BODY = 16 * 1024 * 1024
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024
-APP_ROOT = Path(__file__).resolve().parent.parent
+NETWORK_ADDRESS = "0.0.0.0"
 
 # (pattern, methods, handler, requires_local). "{name}" segments become params.
 # Routes that are not desktop-only are the ones the iPad and its Shortcuts use.
 AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
+    (("api", "network"), ("POST",), "_h_network", True),
+    (("api", "data-folder"), ("POST",), "_h_data_folder", True),
     (("api", "library"), ("GET",), "_h_library", False),
     (("api", "library", "root"), ("POST",), "_h_library_root", True),
     (("api", "browse"), ("GET",), "_h_browse", True),
@@ -229,25 +236,23 @@ def _sniff_extension(path: Path) -> str:
     return ""
 
 
-class KiraHTTPServer(ThreadingHTTPServer):
+class _Listener(ThreadingHTTPServer):
+    """One address Kira answers on. All listeners of a running Kira share its app and writer lease."""
+
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows this option lets two programs listen on the same port, each getting some of the requests.
+    allow_reuse_address = os.name != "nt"
+    accepting = True
 
     def __init__(self, address: tuple[str, int], app: KiraApp, static_root: Path) -> None:
         self.app = app
         self.static_root = static_root
         super().__init__(address, KiraRequestHandler)
 
-    def server_close(self) -> None:
-        try:
-            self.app.close()
-        finally:
-            try:
-                super().server_close()
-            finally:
-                lease = getattr(self, "writer_lease", None)
-                if lease:
-                    lease.close()
+    def handle_error(self, request, client_address) -> None:
+        # Browsers and the iPad drop connections they no longer need, which is nothing to look into.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            log.exception("Connection from %s failed", client_address[0])
 
     def process_request(self, request, client_address) -> None:
         lease = getattr(self, "writer_lease", None)
@@ -267,6 +272,51 @@ class KiraHTTPServer(ThreadingHTTPServer):
             lease = getattr(self, "writer_lease", None)
             if lease:
                 lease.release_request()
+
+
+class KiraHTTPServer(_Listener):
+    installed = False  # an installed Kira keeps its data in the Windows profile and can adopt an older folder
+    restart = False  # asks main() to start again, on the working folder chosen since, once this server stops
+
+    def __init__(self, address: tuple[str, int], app: KiraApp, static_root: Path) -> None:
+        self._network: _Listener | None = None
+        self._network_lock = threading.Lock()
+        super().__init__(address, app, static_root)  # closes itself, and the app, when the port is taken
+
+    @property
+    def network_fixed(self) -> bool:
+        """Started with ``--host`` on a network address, which leaves nothing to switch."""
+        return not ipaddress.ip_address(self.server_address[0]).is_loopback
+
+    @property
+    def on_network(self) -> bool:
+        return self.network_fixed or self._network is not None
+
+    def set_network(self, enabled: bool) -> None:
+        """Start or stop answering other devices. This PC's own connections carry on either way."""
+        with self._network_lock:
+            if enabled and not self.on_network:
+                listener = _Listener((NETWORK_ADDRESS, self.server_address[1]), self.app, self.static_root)
+                listener.writer_lease = getattr(self, "writer_lease", None)
+                threading.Thread(target=listener.serve_forever, name="kira-network", daemon=True).start()
+                self._network = listener
+            elif not enabled and self._network:
+                listener, self._network = self._network, None
+                listener.accepting = False
+                listener.shutdown()
+                listener.server_close()
+
+    def server_close(self) -> None:
+        try:
+            self.set_network(False)
+            self.app.close()
+        finally:
+            try:
+                super().server_close()
+            finally:
+                lease = getattr(self, "writer_lease", None)
+                if lease:
+                    lease.close()
 
 
 class _ChunkedBody:
@@ -299,10 +349,14 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def app(self) -> KiraApp:
         return self.server.app
 
-    def log_message(self, format: str, *args: object) -> None:
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        message = re.sub(r"([?&]token=)[^&\s]+", r"\1[redacted]", format % args)
-        print(f"[{timestamp}] {self.client_address[0]} {message}")
+    def log_message(self, format: str, *args: object, level: int = logging.INFO) -> None:
+        message = re.sub(r"([?&](?:token|pair|code|state)=)[^&\s]+", r"\1[redacted]", format % args)
+        log.log(level, "%s %s", self.client_address[0], message)
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        # Requests that worked only matter on the console; the log file keeps the ones that did not.
+        served = isinstance(code, int) and code < HTTPStatus.BAD_REQUEST
+        self.log_message('"%s" %s', self.requestline, code, level=logging.DEBUG if served else logging.INFO)
 
     def do_GET(self) -> None:
         self._dispatch("GET")
@@ -325,6 +379,9 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         self._body_read = False
         try:
+            if not self.server.accepting:  # a connection the iPad kept open after access was switched off
+                self.close_connection = True
+                raise KiraError(HTTPStatus.SERVICE_UNAVAILABLE, "iPad access is turned off on the desktop")
             if path == "/" and method == "GET" and "state" in query and ("code" in query or "error" in query):
                 self._google_oauth_callback(query)
                 return
@@ -366,7 +423,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             self._drain_unread(method)
             self._send_json({"error": exc.message, **exc.extra}, status=exc.status)
         except GoogleError as exc:
-            print(f"[Google] {method} {path}: {' '.join(str(exc).splitlines())}", flush=True)
+            log.warning("[Google] %s %s: %s", method, path, " ".join(str(exc).splitlines()))
             self._drain_unread(method)
             if path == "/" and "state" in query:
                 self._send_html(
@@ -382,8 +439,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
             return
-        except Exception as exc:  # pragma: no cover - last-resort server protection
-            print(f"Unhandled request error: {exc!r}")
+        except Exception:  # pragma: no cover - last-resort server protection
+            log.exception("Unhandled error in %s %s", method, path)
             self._send_json({"error": "Internal server error"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _drain_unread(self, method: str) -> None:
@@ -398,6 +455,34 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
         except (OSError, ValueError):
             self.close_connection = True
+
+    # -- This PC --------------------------------------------------------------------
+
+    def _h_network(self, params: dict, query: dict) -> None:
+        enabled = self._read_json().get("enabled")
+        if not isinstance(enabled, bool):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "enabled must be true or false")
+        if self.server.network_fixed:
+            raise KiraError(HTTPStatus.CONFLICT, "Kira was started with --host. Restart it without to change this.")
+        try:
+            self.server.set_network(enabled)
+        except OSError as exc:
+            port = self.server.server_address[1]
+            raise KiraError(HTTPStatus.CONFLICT, f"Another program is using port {port} on this network") from exc
+        self.app.save_network(enabled)
+        self._bootstrap()
+
+    def _h_data_folder(self, params: dict, query: dict) -> None:
+        if not self.server.installed:
+            raise KiraError(HTTPStatus.CONFLICT, "Start Kira with --data-dir to use another working folder")
+        value = str(self._read_json().get("path", ""))
+        if any(task["state"] == "running" for task in self.app.tasks.list()):
+            raise KiraError(HTTPStatus.CONFLICT, "Wait for running tasks to finish first")
+        folder = adopt_data_dir(value, self.app.root)
+        self._send_json({"data_dir": str(folder)})
+        self.close_connection = True
+        self.server.restart = True
+        threading.Thread(target=self.server.shutdown, name="kira-restart", daemon=True).start()
 
     # -- Library --------------------------------------------------------------------
 
@@ -1210,6 +1295,9 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "pair_url": self._pair_url(ipad_url),
                 "pair_qr_url": "/api/pair-qr.svg",
                 "data_dir": str(self.app.root),
+                "installed": self.server.installed,
+                "network": self.server.on_network,
+                "network_fixed": self.server.network_fixed,
                 "version": APP_VERSION,
             }
         )

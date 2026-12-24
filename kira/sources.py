@@ -27,6 +27,7 @@ from .library import SKIPPED_SOURCE_DIRS, TRASH_DIR, Library
 from .media import RAW_EXTENSIONS, natural_key, resolve_directory, sha256_file, utc_now
 from .metadata import file_kind
 from .tasks import ordered_parallel
+from .winshell import Guid, com_call, guid
 
 SCAN_WORKERS = 6
 LINKS_DIR = "_trash"
@@ -499,23 +500,7 @@ class SourceBrowser:
         return {"moved": len(moved), "failed": failed, "trash_folder": str(batch.parent) if moved else ""}
 
 
-class _Guid(ctypes.Structure):
-    _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16), ("d", ctypes.c_ubyte * 8)]
-
-
-def _guid(text: str) -> _Guid:
-    value = _Guid()
-    ctypes.oledll.ole32.CLSIDFromString(text, ctypes.byref(value))
-    return value
-
-
-def _com_call(pointer: ctypes.c_void_p, index: int, types: tuple = (), *arguments) -> None:
-    """Call method ``index`` of a COM interface; failures raise OSError."""
-    table = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-    ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, *types)(table[index])(pointer, *arguments)
-
-
-_QUERY = (ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p))
+_QUERY = (ctypes.POINTER(Guid), ctypes.POINTER(ctypes.c_void_p))
 _TEXT = (ctypes.c_wchar_p,)
 _SAVE = (ctypes.c_wchar_p, ctypes.c_int)
 
@@ -542,21 +527,21 @@ def _make_shortcuts(links: list[dict]) -> None:
         pass  # this thread already runs COM in another mode, which works for the shell link too
     shell_link, persist = ctypes.c_void_p(), ctypes.c_void_p()
     ole32.CoCreateInstance(
-        ctypes.byref(_guid("{00021401-0000-0000-C000-000000000046}")),
+        ctypes.byref(guid("{00021401-0000-0000-C000-000000000046}")),
         None,
         1,  # CLSCTX_INPROC_SERVER
-        ctypes.byref(_guid("{000214F9-0000-0000-C000-000000000046}")),  # IShellLinkW
+        ctypes.byref(guid("{000214F9-0000-0000-C000-000000000046}")),  # IShellLinkW
         ctypes.byref(shell_link),
     )
     try:
-        iid_persist_file = _guid("{0000010B-0000-0000-C000-000000000046}")
-        _com_call(shell_link, 0, _QUERY, ctypes.byref(iid_persist_file), ctypes.byref(persist))
+        iid_persist_file = guid("{0000010B-0000-0000-C000-000000000046}")
+        com_call(shell_link, 0, _QUERY, ctypes.byref(iid_persist_file), ctypes.byref(persist))
         try:
             for link in links:
-                _com_call(shell_link, 20, _TEXT, link["target"])  # SetPath
-                _com_call(shell_link, 7, _TEXT, link["reason"][:250])  # SetDescription
-                _com_call(persist, 6, _SAVE, link["link"], 1)  # IPersistFile.Save
+                com_call(shell_link, 20, _TEXT, link["target"])  # SetPath
+                com_call(shell_link, 7, _TEXT, link["reason"][:250])  # SetDescription
+                com_call(persist, 6, _SAVE, link["link"], 1)  # IPersistFile.Save
         finally:
-            _com_call(persist, 2)  # Release
+            com_call(persist, 2)  # Release
     finally:
-        _com_call(shell_link, 2)
+        com_call(shell_link, 2)

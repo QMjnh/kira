@@ -320,6 +320,25 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(GooglePhotosWebError, "requested media"):
                 download("still.mp4")
 
+    def test_recompressed_videos_are_checked_by_structure_without_the_decoder(self) -> None:
+        def atom(name: bytes, body: bytes) -> bytes:
+            return (len(body) + 8).to_bytes(4, "big") + name + body
+
+        def movie(handler: bytes) -> bytes:
+            return atom(b"moov", atom(b"trak", atom(b"mdia", atom(b"hdlr", bytes(8) + handler + bytes(12)))))
+
+        head, media = atom(b"ftyp", b"isom" + bytes(4)), atom(b"mdat", b"frames" * 50)
+        clip = self.root / "clip.mp4"
+        with patch.dict("sys.modules", {"av": None}):
+            for good in (head + movie(b"vide") + media, head + media + movie(b"vide")):
+                clip.write_bytes(good)
+                self.service._check_video(clip)
+            whole = head + movie(b"vide") + media
+            for bad in (whole[:-1], (head + media + movie(b"vide"))[:-1], head + movie(b"soun") + media, head, b"no"):
+                clip.write_bytes(bad)
+                with self.assertRaisesRegex(GooglePhotosWebError, "unreadable video"):
+                    self.service._check_video(clip)
+
     def test_browser_sign_in_verifies_and_encrypts_the_session(self) -> None:
         browser = SimpleNamespace(
             wait_until_closed=lambda _deadline: True,

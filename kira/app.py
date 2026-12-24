@@ -61,6 +61,15 @@ class KiraApp:
     def token(self) -> str:
         return str(self.config["token"])
 
+    @property
+    def network_enabled(self) -> bool:
+        """Whether the iPad may connect. Settings from before this was a choice keep it on."""
+        return bool(self.config.get("network", True))
+
+    def save_network(self, enabled: bool) -> None:
+        self.config["network"] = enabled
+        atomic_json_write(self.config_path, self.config)
+
     def _load_config(self) -> dict:
         if self.config_path.exists():
             try:
@@ -69,7 +78,7 @@ class KiraApp:
                     return payload
             except (OSError, json.JSONDecodeError):
                 pass
-        payload = {"token": secrets.token_urlsafe(32), "created_at": utc_now()}
+        payload = {"token": secrets.token_urlsafe(32), "created_at": utc_now(), "network": False}
         atomic_json_write(self.config_path, payload)
         return payload
 

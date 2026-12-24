@@ -43,7 +43,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-from . import quick_edit, visual
+from . import quick_edit, visual, winshell
 from .errors import KiraError
 from .media import (
     APPLE_VARIANT,
@@ -68,7 +68,7 @@ from .tasks import ordered_parallel
 
 try:  # Optional: PyAV pulls a frame out of videos for their thumbnails.
     import av
-except ImportError:  # pragma: no cover - videos then show without a thumbnail
+except ImportError:  # pragma: no cover - Windows then supplies the frame
     av = None
 
 # Library files are the user's own; panoramas and stitched scans exceed Pillow's bomb guard.
@@ -997,7 +997,7 @@ class Library:
     def _video_frame(path: Path) -> Image.Image | None:
         """A keyframe about a second in (past any fade from black), turned upright."""
         if av is None:
-            return None
+            return winshell.video_frame(path) if os.name == "nt" else None
         with av.open(str(path)) as container:
             stream = container.streams.video[0]
             stream.codec_context.skip_frame = "NONKEY"

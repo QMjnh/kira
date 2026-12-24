@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import concurrent.futures
 import threading
-import traceback
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from http import HTTPStatus
 
 from .errors import KiraError
+from .logs import log
 from .media import utc_now
 
 MAX_FINISHED = 50
@@ -130,7 +130,7 @@ class TaskRunner:
             task.state, task.error = "failed", exc.message
         except Exception as exc:  # noqa: BLE001 - surfaced to the user as the task error
             task.state, task.error = "failed", str(exc) or exc.__class__.__name__
-            traceback.print_exc()
+            log.exception("%s failed", task.title)
         finally:
             # Never leave a dead worker marked running: it would block every later task of its kind.
             if task.state == "running":

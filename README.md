@@ -54,8 +54,9 @@ You never have to tell Kira what a file is. It matches exact bytes, capture meta
 pip install pillow
 ```
 
-*Optional accelerators:*
-- `pip install av` — video thumbnails (PyAV)
+*Optional extras:*
+- `pip install pi-heif` — previews and matching for iPhone HEIC photos
+- `pip install av` — thumbnails for videos Windows cannot show itself, such as iPhone HEVC clips on a PC without the HEVC extension (PyAV)
 - `pip install curl_cffi` — faster HTTP/2 & HTTP/3 transfers for Google Drive and Google Photos
 
 ### 2. Run Kira
@@ -76,6 +77,8 @@ To store Kira's working data (catalog cache, thumbnails, SQLite state, settings)
 ```powershell
 .\start-kira.ps1 -DataDir "E:\Kira"
 ```
+
+If something goes wrong, look in `logs\kira.log` in that folder. It records startup, problems, and failed requests, without access tokens.
 
 If PowerShell blocks local scripts, allow them for the current terminal session and re-run:
 
@@ -152,7 +155,7 @@ Open **Import** (defaults to **Google Photos**) and click **Scan Google Photos**
 
 ## iPad Editing & Shortcuts
 
-Pair your iPad once from the **iPad** page (scan the QR code or enter the 6-digit pairing code). Kira remembers which photos have already been sent so clicking **Send to iPad** again won't duplicate them unless you confirm a resend.
+On the **iPad** page, click **Turn on iPad access** (until then only your PC can open Kira), then pair your iPad once by scanning the QR code or entering the 6-digit pairing code. If Windows asks, allow Kira on private networks. Kira remembers which photos have already been sent so clicking **Send to iPad** again won't duplicate them unless you confirm a resend.
 
 ### Ready-made Shortcuts
 
@@ -212,7 +215,7 @@ Both cloud workflows live on the **Cloud** page and run independently.
 ### Google Setup
 
 1. Create a **Desktop app** OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the **Google Drive API**, **Photos Library API**, and **Google Photos Picker API** enabled.
-2. Save the downloaded credentials JSON as `google-oauth-client.json` next to `server.py`.
+2. Save the downloaded credentials JSON as `google-oauth-client.json` in Kira's data folder (`kira-data`) or next to `server.py`.
 3. Click **Connect Google** on the **Cloud** page. For Google Photos scanning, grid imports, album organization, exact-copy checks, and clean-up, also click **Sign in to Photos web** (uses an isolated temporary Chrome or Edge profile). *Note: Photos web uses Google Photos' unofficial web interface; if Google changes it, OAuth uploads and Drive ZIP backups keep working.*
 
 ---
@@ -243,6 +246,7 @@ python scripts/migrate_old_folders.py --apply  # move and classify files
 
 - **Local-first by design:** Your originals and edits live in plain folders on your own drive.
 - **Loopback-only desktop UI:** Administrative and desktop-only endpoints reject non-loopback clients.
+- **Closed to your network until you say so:** A new Kira answers only your PC. **Turn on iPad access** on the iPad page opens it to your network, and **Turn off iPad access** closes it again. If you used Kira before this switch existed, access stays on.
 - **Trusted networks only:** iPad pairing requires a one-time QR/6-digit code and issues a persistent device token, with narrowly scoped tokens for Shortcuts. Traffic between your PC and iPad uses plain HTTP, so run Kira on a trusted home network or private hotspot and keep your PC awake until transfers finish.
 - **Keep Shortcut connection files private:** `Kira-Return.txt` grants upload access and `Kira-Cleanup.txt` grants retrieval of eligible edits; both live in your iCloud Shortcuts folder.
 
