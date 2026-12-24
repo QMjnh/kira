@@ -78,6 +78,8 @@ To store Kira's working data (catalog cache, thumbnails, SQLite state, settings)
 .\start-kira.ps1 -DataDir "E:\Kira"
 ```
 
+If something goes wrong, look in `logs\kira.log` in that folder. It records startup, problems, and failed requests, without access tokens.
+
 If PowerShell blocks local scripts, allow them for the current terminal session and re-run:
 
 ```powershell

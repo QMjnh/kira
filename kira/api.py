@@ -7,6 +7,7 @@ import hmac
 import html
 import ipaddress
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -29,6 +30,7 @@ from . import APP_NAME, APP_VERSION, archives
 from .app import KiraApp
 from .errors import KiraError
 from .google_auth import GoogleError
+from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
 
@@ -238,6 +240,9 @@ class KiraHTTPServer(ThreadingHTTPServer):
         self.static_root = static_root
         super().__init__(address, KiraRequestHandler)
 
+    def handle_error(self, request, client_address) -> None:
+        log.exception("Connection from %s failed", client_address[0])
+
     def server_close(self) -> None:
         try:
             self.app.close()
@@ -299,10 +304,14 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def app(self) -> KiraApp:
         return self.server.app
 
-    def log_message(self, format: str, *args: object) -> None:
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        message = re.sub(r"([?&]token=)[^&\s]+", r"\1[redacted]", format % args)
-        print(f"[{timestamp}] {self.client_address[0]} {message}")
+    def log_message(self, format: str, *args: object, level: int = logging.INFO) -> None:
+        message = re.sub(r"([?&](?:token|pair|code|state)=)[^&\s]+", r"\1[redacted]", format % args)
+        log.log(level, "%s %s", self.client_address[0], message)
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        # Requests that worked only matter on the console; the log file keeps the ones that did not.
+        served = isinstance(code, int) and code < HTTPStatus.BAD_REQUEST
+        self.log_message('"%s" %s', self.requestline, code, level=logging.DEBUG if served else logging.INFO)
 
     def do_GET(self) -> None:
         self._dispatch("GET")
@@ -366,7 +375,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             self._drain_unread(method)
             self._send_json({"error": exc.message, **exc.extra}, status=exc.status)
         except GoogleError as exc:
-            print(f"[Google] {method} {path}: {' '.join(str(exc).splitlines())}", flush=True)
+            log.warning("[Google] %s %s: %s", method, path, " ".join(str(exc).splitlines()))
             self._drain_unread(method)
             if path == "/" and "state" in query:
                 self._send_html(
@@ -382,8 +391,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
             return
-        except Exception as exc:  # pragma: no cover - last-resort server protection
-            print(f"Unhandled request error: {exc!r}")
+        except Exception:  # pragma: no cover - last-resort server protection
+            log.exception("Unhandled error in %s %s", method, path)
             self._send_json({"error": "Internal server error"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _drain_unread(self, method: str) -> None:

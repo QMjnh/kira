@@ -7,10 +7,11 @@ import threading
 import webbrowser
 from pathlib import Path
 
-from . import APP_VERSION
+from . import APP_VERSION, logs
 from .api import APP_ROOT, KiraHTTPServer, discover_local_ip
 from .app import KiraApp
 from .errors import KiraError
+from .logs import log
 from .writer import WriterLease
 
 STATIC_ROOT = Path(__file__).resolve().parent.parent / "web"
@@ -28,7 +29,9 @@ def build_server(host: str, port: int, data_dir: Path) -> KiraHTTPServer:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Kira — connects your camera, phone, PC and cloud into one photo workflow")
+    parser = argparse.ArgumentParser(
+        description="Kira — connects your camera, phone, PC and cloud into one photo workflow"
+    )
     parser.add_argument("--host", default="0.0.0.0", help="Interface to listen on")
     parser.add_argument("--port", type=int, default=8787, help="TCP port")
     parser.add_argument(
@@ -43,13 +46,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    logs.start(args.data_dir / "logs")
     try:
         server = build_server(args.host, args.port, args.data_dir)
     except KiraError as exc:
-        raise SystemExit(str(exc)) from exc
+        log.error("Kira could not start: %s", exc)
+        raise SystemExit(1) from exc
     actual_port = server.server_address[1]
     local_url = f"http://127.0.0.1:{actual_port}"
     ipad_url = f"http://{discover_local_ip()}:{actual_port}"
+    log.info("Kira %s started at %s, working folder %s", APP_VERSION, local_url, server.app.root)
     print()
     print(f"Kira {APP_VERSION} is running")
     print(f"Desktop dashboard: {local_url}")
@@ -64,8 +70,9 @@ def main() -> None:
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
-        print("\nStopping Kira...")
+        pass
     finally:
+        log.info("Stopping Kira")
         server.server_close()
 
 
