@@ -219,11 +219,15 @@ sealed class MainWindow : Form
             ToolTipIcon.None);
     }
 
+    /// <summary>What the installer asks for before it replaces or removes Kira.</summary>
+    public async void AskToQuit() => await QuitAsync();
+
     async Task QuitAsync()
     {
         var task = await backend.RunningTaskAsync();
         if (task != null)
         {
+            BringForward();
             var answer = MessageBox.Show(
                 $"Kira is still working on: {task}.\n\nFiles it has finished are safe, and you can run it again later. Quit now?",
                 "Kira", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
