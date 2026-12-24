@@ -1300,6 +1300,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "pair_qr_url": "/api/pair-qr.svg",
                 "data_dir": str(self.app.root),
                 "installed": self.server.installed,
+                "launch": os.environ.get("KIRA_LAUNCH", ""),  # tells the desktop app this is the Kira it started
                 "network": self.server.on_network,
                 "network_fixed": self.server.network_fixed,
                 "version": APP_VERSION,
