@@ -142,7 +142,10 @@
   async function route() {
     if (!state.token) return show('pair');
     if (!state.library) await loadLibrary();
-    if (!state.library.configured) return show('setup');
+    if (!state.library.configured) {
+      el('setup-existing').classList.toggle('hidden', !state.bootstrap?.installed);
+      return show('setup');
+    }
     // Keep existing Google Photos bookmarks on the unified Import page.
     if (location.hash === '#gphotos') history.replaceState(null, '', '#import');
     const [view, arg] = (location.hash.slice(1) || 'library').split('/');
@@ -259,6 +262,25 @@
       route();
     } catch (error) {
       el('setup-error').textContent = error.message;
+    }
+  });
+
+  el('existing-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    el('existing-error').textContent = '';
+    el('existing-use').disabled = true;
+    try {
+      const {data_dir: folder} = await post('/api/data-folder', {path: el('existing-path').value});
+      // Kira restarts on that folder, which has its own token, so load the page again once it answers.
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const next = await fetch('/api/bootstrap').then((response) => response.json()).catch(() => null);
+        if (next?.data_dir === folder) return location.reload();
+      }
+      throw new Error('Kira did not come back. Close it and start it again.');
+    } catch (error) {
+      el('existing-error').textContent = error.message;
+      el('existing-use').disabled = false;
     }
   });
 
@@ -2570,7 +2592,7 @@
     if (request !== cloudRequest) return;
     const account = status.account;
     el('google-account-state').textContent = !account.configured
-      ? 'Add Google OAuth credentials (google-oauth-client.json) next to Kira to enable backup and uploads.'
+      ? `To enable backup and uploads, save your Google OAuth credentials as google-oauth-client.json in ${state.bootstrap?.data_dir || 'Kira’s data folder'}.`
       : account.connected ? (account.needs_consent ? 'Connected, but Kira needs extra permissions. Click Reconnect.' : 'Connected for Drive backup and Photos uploads.') : 'Not connected.';
     el('google-connect').textContent = account.connected ? 'Reconnect' : 'Connect Google';
     el('google-connect').disabled = !account.configured;

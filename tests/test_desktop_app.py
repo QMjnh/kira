@@ -7,18 +7,29 @@ import json
 import os
 import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from kira import library
-from kira.api import APP_ROOT, KiraHTTPServer
+from kira import library, paths
+from kira.api import KiraHTTPServer
 from kira.app import KiraApp
 from kira.errors import KiraError
+from kira.google_auth import GoogleAuth
 from kira.main import STATIC_ROOT, build_server, running_version
+from kira.paths import APP_ROOT
 from kira.writer import WriterLease
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 def call(port: int, method: str, path: str, body: object = None, token: str = "", host: str = "127.0.0.1"):
@@ -36,6 +47,132 @@ class TempFolderTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = Path(tempfile.mkdtemp(prefix="kira-app-")).resolve()
         self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
+
+    def older_kira(self) -> Path:
+        """A stopped source copy with a library chosen and Google credentials beside its working folder."""
+        checkout = self.temp / "old copy"
+        app = KiraApp(checkout / "kira-data", APP_ROOT)
+        app.set_library_root(str(self.temp / "Library"))
+        app.library.create_shoot("2026-07 NYC")
+        app.close()
+        (checkout / paths.CLIENT_FILE).write_text('{"installed": {"client_id": "own"}}', encoding="utf-8")
+        return checkout
+
+
+class InstalledProcessTest(TempFolderTest):
+    """Runs Kira the way the desktop app does: no console, its own profile, stopped by closing stdin."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.profile = self.temp / "profile"
+        self.port = free_port()
+
+    def start(self, *arguments: str) -> subprocess.Popen:
+        process = subprocess.Popen(
+            [sys.executable, str(APP_ROOT / "server.py"), "--port", str(self.port), "--no-open", *arguments],
+            env={**os.environ, "LOCALAPPDATA": str(self.profile)},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.addCleanup(process.stdin.close)
+        return process
+
+    def start_app(self) -> tuple[subprocess.Popen, dict]:
+        process = self.start("--installed", "--stop-with-stdin", "--host", "127.0.0.1")
+        return process, self.wait_for(lambda state: True)
+
+    def wait_for(self, ready) -> dict:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                state = call(self.port, "GET", "/api/bootstrap")[1]
+                if ready(state):
+                    return state
+            except OSError:
+                pass
+            time.sleep(0.1)
+        self.fail("Kira did not answer")
+
+    def test_keeps_data_in_the_profile_logs_problems_and_stops_with_its_parent(self) -> None:
+        process, state = self.start_app()
+        data = self.profile / "Kira" / "data"
+        self.assertEqual(Path(state["data_dir"]), data)
+        self.assertTrue(state["installed"])
+        self.assertFalse(state["network"])
+        self.assertEqual(call(self.port, "GET", "/api/library?token=not-the-token")[0], 401)
+
+        process.stdin.close()
+        self.assertEqual(process.wait(timeout=15), 0)
+        WriterLease(data).close()  # the working folder is free again
+        text = (self.profile / "Kira" / "logs" / "kira.log").read_text(encoding="utf-8")
+        self.assertIn("started at", text)
+        self.assertIn("Stopping Kira", text)
+        self.assertIn("/api/library?token=[redacted]", text)
+        self.assertNotIn("not-the-token", text)
+        self.assertNotIn("/api/bootstrap", text)  # requests that worked stay out of the file
+
+    def test_a_second_kira_on_the_port_says_so_instead_of_sharing_it(self) -> None:
+        self.start_app()
+        second = self.start("--data-dir", str(self.temp / "other"))
+        self.assertEqual(second.wait(timeout=20), 1)
+        self.assertIn(b"is already running at http://127.0.0.1", second.stdout.read())
+
+    def test_carries_on_from_an_older_copy_and_remembers_it(self) -> None:
+        checkout = self.older_kira()
+        process, state = self.start_app()
+        status, reply = call(self.port, "POST", "/api/data-folder", {"path": str(checkout)}, state["token"])
+        self.assertEqual((status, Path(reply["data_dir"])), (200, checkout / "kira-data"))
+
+        state = self.wait_for(lambda state: state["data_dir"] == reply["data_dir"])
+        overview = call(self.port, "GET", "/api/library", token=state["token"])[1]
+        self.assertTrue(overview["configured"])
+        self.assertEqual([shoot["name"] for shoot in overview["shoots"]], ["2026-07 NYC"])
+        self.assertTrue((checkout / "kira-data" / paths.CLIENT_FILE).is_file())
+
+        process.stdin.close()
+        self.assertEqual(process.wait(timeout=15), 0)
+        self.assertEqual(self.start_app()[1]["data_dir"], reply["data_dir"])
+
+
+class WorkingFolderTest(TempFolderTest):
+    def setUp(self) -> None:
+        super().setUp()
+        environment = patch.dict(os.environ, {"LOCALAPPDATA": str(self.temp / "profile")})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_a_missing_adopted_folder_is_an_error_not_a_fresh_start(self) -> None:
+        checkout = self.older_kira()
+        paths.adopt_data_dir(str(checkout / "kira-data"), self.temp / "current")
+        self.assertEqual(paths.installed_data_dir(), checkout / "kira-data")
+        checkout.rename(self.temp / "unplugged")
+        with self.assertRaisesRegex(KiraError, "not available"):
+            paths.installed_data_dir()
+
+    def test_refuses_folders_that_are_not_kiras_or_are_in_use(self) -> None:
+        checkout = self.older_kira()
+        for wrong in (self.temp, self.temp / "nowhere", "kira-data", ""):
+            with self.assertRaisesRegex(KiraError, "not a Kira working folder"):
+                paths.adopt_data_dir(str(wrong), self.temp / "current")
+        lease = WriterLease(checkout / "kira-data")
+        self.addCleanup(lease.close)
+        with self.assertRaisesRegex(KiraError, "stop it first"):
+            paths.adopt_data_dir(str(checkout), self.temp / "current")
+        self.assertEqual(paths.installed_data_dir(), self.temp / "profile" / "Kira" / "data")
+
+    def test_google_credentials_in_the_working_folder_win_over_the_program_folder(self) -> None:
+        data, program = self.temp / "data", self.temp / "program"
+        for folder in (data, program):
+            folder.mkdir()
+            (folder / paths.CLIENT_FILE).write_text(json.dumps({"client_id": folder.name}), encoding="utf-8")
+        with patch.dict(os.environ, {"KIRA_GOOGLE_CLIENT_ID": ""}):
+            self.assertEqual(GoogleAuth(data, program)._client()["client_id"], "data")
+            (data / paths.CLIENT_FILE).unlink()
+            self.assertEqual(GoogleAuth(data, program)._client()["client_id"], "program")
 
 
 @unittest.skipUnless(os.name == "nt", "one port cannot be open to this PC and the network separately elsewhere")

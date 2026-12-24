@@ -34,17 +34,18 @@ from .google_auth import GoogleError
 from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
+from .paths import APP_ROOT, adopt_data_dir
 
 MAX_JSON_BODY = 1024 * 1024
 MAX_DRAINED_BODY = 16 * 1024 * 1024
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024
 NETWORK_ADDRESS = "0.0.0.0"
-APP_ROOT = Path(__file__).resolve().parent.parent
 
 # (pattern, methods, handler, requires_local). "{name}" segments become params.
 # Routes that are not desktop-only are the ones the iPad and its Shortcuts use.
 AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "network"), ("POST",), "_h_network", True),
+    (("api", "data-folder"), ("POST",), "_h_data_folder", True),
     (("api", "library"), ("GET",), "_h_library", False),
     (("api", "library", "root"), ("POST",), "_h_library_root", True),
     (("api", "browse"), ("GET",), "_h_browse", True),
@@ -271,6 +272,9 @@ class _Listener(ThreadingHTTPServer):
 
 
 class KiraHTTPServer(_Listener):
+    installed = False  # an installed Kira keeps its data in the Windows profile and can adopt an older folder
+    restart = False  # asks main() to start again, on the working folder chosen since, once this server stops
+
     def __init__(self, address: tuple[str, int], app: KiraApp, static_root: Path) -> None:
         self._network: _Listener | None = None
         self._network_lock = threading.Lock()
@@ -464,6 +468,18 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             raise KiraError(HTTPStatus.CONFLICT, f"Another program is using port {port} on this network") from exc
         self.app.save_network(enabled)
         self._bootstrap()
+
+    def _h_data_folder(self, params: dict, query: dict) -> None:
+        if not self.server.installed:
+            raise KiraError(HTTPStatus.CONFLICT, "Start Kira with --data-dir to use another working folder")
+        value = str(self._read_json().get("path", ""))
+        if any(task["state"] == "running" for task in self.app.tasks.list()):
+            raise KiraError(HTTPStatus.CONFLICT, "Wait for running tasks to finish first")
+        folder = adopt_data_dir(value, self.app.root)
+        self._send_json({"data_dir": str(folder)})
+        self.close_connection = True
+        self.server.restart = True
+        threading.Thread(target=self.server.shutdown, name="kira-restart", daemon=True).start()
 
     # -- Library --------------------------------------------------------------------
 
@@ -1276,6 +1292,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "pair_url": self._pair_url(ipad_url),
                 "pair_qr_url": "/api/pair-qr.svg",
                 "data_dir": str(self.app.root),
+                "installed": self.server.installed,
                 "network": self.server.on_network,
                 "network_fixed": self.server.network_fixed,
                 "version": APP_VERSION,

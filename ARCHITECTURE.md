@@ -30,6 +30,8 @@ cd kira
 
 | Flag | Effect |
 | --- | --- |
+| `--installed` | For the desktop app: working data in `%LOCALAPPDATA%\Kira\data` and logs in `%LOCALAPPDATA%\Kira\logs`, since updates replace the program folder. First run can adopt an older copy's `kira-data` in place (`data-folder.json` remembers it); if that folder is later missing, Kira stops with an error rather than starting empty. |
+| `--stop-with-stdin` | Stop cleanly when standard input closes, so the backend never outlives the app that started it. |
 | `--host` | Listen on exactly this address. Without it, Kira listens on loopback and the iPad page switches network access on and off (outside Windows it always listens on every address). |
 | `--port`, `--data-dir`, `--no-open` | Port, working folder, and whether to open the browser. |
 
@@ -59,7 +61,8 @@ ruff format .
 | --- | --- |
 | `server.py` | Entry-point shim running `kira.main.main()`. |
 | `kira/__init__.py` | Prepends `vendor/` to `sys.path`; defines `APP_NAME` and `APP_VERSION`. |
-| `kira/main.py` | CLI flags, already-running check, `WriterLease` acquisition, server lifecycle. |
+| `kira/main.py` | CLI flags, already-running check, `WriterLease` acquisition, server lifecycle, and restart on an adopted working folder. |
+| `kira/paths.py` | Program folder, the installed app's working folder, and adopting an older copy's. |
 | `kira/logs.py` | `log`, written to the console and a rotating `kira.log` (problems and milestones only). |
 | `kira/app.py` | `KiraApp`: settings, pairing secrets, and wiring for all services below. |
 | `kira/api.py` | HTTP layer: loopback server plus the switchable network listener, declarative `AUTHED_ROUTES` table, loopback & token auth, scoped Shortcut HMAC tokens, raw-body streaming uploads, range-capable file serving, QR pairing. |

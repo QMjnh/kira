@@ -61,6 +61,19 @@
             <button class="primary-button" type="submit">Use this folder</button>
           </form>
           <p id="setup-error" class="error-text" role="alert"></p>
+          <details id="setup-existing" class="hidden">
+            <summary>Already use Kira on this PC?</summary>
+            <form id="existing-form" class="stack">
+              <p class="muted small-text">Carry on with the library, settings and Google sign-in of an older copy. Stop that copy first, then choose its <code>kira-data</code> folder. It stays where it is.</p>
+              <label for="existing-path">Folder of the older copy</label>
+              <div class="row">
+                <input id="existing-path" type="text" placeholder="D:\Kira\kira-data" required>
+                <button class="quiet-button" type="button" data-browse="existing-path">Browse…</button>
+              </div>
+              <button id="existing-use" class="quiet-button" type="submit">Continue from this folder</button>
+            </form>
+            <p id="existing-error" class="error-text" role="alert"></p>
+          </details>
         </div>
       </section>
 

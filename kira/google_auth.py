@@ -22,6 +22,7 @@ from urllib.parse import urlencode
 
 from . import http_pool
 from .media import CHUNK_COPY_SIZE, atomic_json_write
+from .paths import CLIENT_FILE
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 PHOTOS_APPEND_SCOPE = "https://www.googleapis.com/auth/photoslibrary.appendonly"
@@ -101,7 +102,8 @@ def error_message(body: bytes, status: int) -> str:
 class GoogleAuth:
     def __init__(self, data_root: Path, app_root: Path) -> None:
         self.root = data_root
-        self.credentials_path = app_root / "google-oauth-client.json"
+        # The working folder first: updating an installed Kira replaces its program folder.
+        self.credentials_paths = (data_root / CLIENT_FILE, app_root / CLIENT_FILE)
         self.token_path = data_root / "google-token.json"
         self.lock = threading.RLock()
         self.pending: dict[str, dict] = {}
@@ -111,10 +113,11 @@ class GoogleAuth:
         client_id = os.environ.get("KIRA_GOOGLE_CLIENT_ID", "").strip()
         if client_id:
             return {"client_id": client_id, "client_secret": os.environ.get("KIRA_GOOGLE_CLIENT_SECRET", "").strip()}
-        if not self.credentials_path.exists():
-            raise GoogleError(f"Add Google OAuth credentials at {self.credentials_path}")
+        credentials = next((path for path in self.credentials_paths if path.exists()), None)
+        if credentials is None:
+            raise GoogleError(f"Add Google OAuth credentials at {self.credentials_paths[0]}")
         try:
-            payload = json.loads(self.credentials_path.read_text(encoding="utf-8"))
+            payload = json.loads(credentials.read_text(encoding="utf-8"))
             client = payload.get("installed") or payload.get("web") or payload
             return {"client_id": str(client["client_id"]), "client_secret": str(client.get("client_secret", ""))}
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
