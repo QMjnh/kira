@@ -30,6 +30,9 @@ DisableProgramGroupPage=yes
 DisableReadyPage=yes
 ; Kira is asked to quit below, which also stops its engine properly.
 CloseApplications=no
+; Kira would inherit this when it is opened again after an update, and then could not follow links to folders on
+; another drive. It protects installers that run as administrator, which this one never does.
+RedirectionGuard=no
 
 [Messages]
 SelectDirLabel3=This is only for the program itself. Kira asks where to keep your photos when you first open it.
@@ -140,5 +143,7 @@ begin
       'Also remove Kira''s settings, thumbnails and Google sign-in from this PC?' + #13#10#13#10
       + 'Your photo library is not touched either way.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES) then
     DeleteSettings;
-  RemoveDir(Profile);
+  { The folder can be a link to another drive. Removing that would lose the way to what was kept. }
+  if not DirExists(Profile + '\data') and not FileExists(Profile + '\data-folder.json') then
+    RemoveDir(Profile);
 end;

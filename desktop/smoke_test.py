@@ -99,6 +99,12 @@ def main() -> None:
     if bootstrap() or SHORTCUT.exists():
         raise SystemExit("Kira is already on this PC. Quit and remove it first.")
 
+    # Some people keep Kira's settings on another drive through a link.
+    elsewhere = temp / "other drive"
+    elsewhere.mkdir()
+    profile.mkdir()
+    subprocess.run(["cmd", "/c", "mklink", "/J", profile / "Kira", elsewhere], check=True, stdout=subprocess.DEVNULL)
+
     setup()
     check("it installs without asking anything", (program / "Kira.exe").exists() and SHORTCUT.exists())
     print(f"      {on_disk(program) / 1e6:.1f} MB on disk", flush=True)
@@ -108,7 +114,7 @@ def main() -> None:
     started = time.monotonic()
     kira = wait("it starts without Python on this PC", bootstrap)
     print(f"      after {time.monotonic() - started:.1f} s", flush=True)
-    check("with its data in the Windows profile", Path(kira["data_dir"]) == profile / "Kira" / "data")
+    check("with its data in the Windows profile", Path(kira["data_dir"]).samefile(profile / "Kira" / "data"))
     use(kira)
 
     stale = program / "app" / "stale.txt"
@@ -129,6 +135,7 @@ def main() -> None:
         "but keeps the settings and the photos",
         (profile / "Kira/data/config.json").exists() and (temp / "Library").exists(),
     )
+    check("and the way to them", (profile / "Kira" / "data").resolve() == elsewhere / "data")
     for path in temp.rglob("*"):
         if path.is_file():
             path.chmod(0o666)  # the library protects its photos
