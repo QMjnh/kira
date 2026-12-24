@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 
@@ -10,6 +13,21 @@ from PIL import Image
 
 IID_IMAGE_FACTORY = "{BCC18B79-BA16-442F-80C4-8A59C30C463B}"  # IShellItemImageFactory
 THUMBNAIL_ONLY = 0x8  # SIIGBF_THUMBNAILONLY: fail rather than return the file type's icon
+KEEP_STATE, SYSTEM_BUSY = 0x80000000, 0x1  # ES_CONTINUOUS, ES_SYSTEM_REQUIRED
+
+
+@contextmanager
+def keep_awake() -> Iterator[None]:
+    """Keep the PC from falling asleep by itself while this thread works. The screen may still turn off."""
+    if os.name != "nt":
+        yield
+        return
+    set_state = ctypes.windll.kernel32.SetThreadExecutionState
+    set_state(ctypes.c_uint(KEEP_STATE | SYSTEM_BUSY))
+    try:
+        yield
+    finally:
+        set_state(ctypes.c_uint(KEEP_STATE))
 
 
 class Guid(ctypes.Structure):

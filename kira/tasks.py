@@ -6,11 +6,13 @@ import concurrent.futures
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import nullcontext
 from http import HTTPStatus
 
 from .errors import KiraError
 from .logs import log
 from .media import utc_now
+from .winshell import keep_awake
 
 MAX_FINISHED = 50
 DOWNLOAD_WORKERS = 6
@@ -104,6 +106,7 @@ class TaskRunner:
         *,
         exclusive: bool = True,
         conflicts: tuple[str, ...] = (),
+        awake: bool = True,
     ) -> dict:
         with self.lock:
             for existing in self.tasks.values():
@@ -118,13 +121,14 @@ class TaskRunner:
             finished = [item for item in self.tasks.values() if item.state != "running"]
             for item in sorted(finished, key=lambda item: item.started_at)[:-MAX_FINISHED]:
                 self.tasks.pop(item.id, None)
-        threading.Thread(target=self._run, args=(task, work), name=f"kira-{kind}", daemon=True).start()
+        threading.Thread(target=self._run, args=(task, work, awake), name=f"kira-{kind}", daemon=True).start()
         return task.view()
 
     @staticmethod
-    def _run(task: Task, work: Callable[[Task], object]) -> None:
+    def _run(task: Task, work: Callable[[Task], object], awake: bool) -> None:
         try:
-            task.result = work(task)
+            with keep_awake() if awake else nullcontext():
+                task.result = work(task)
             task.state = "cancelled" if task.cancelled.is_set() else "done"
         except KiraError as exc:
             task.state, task.error = "failed", exc.message
