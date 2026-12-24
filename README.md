@@ -214,7 +214,7 @@ Both cloud workflows live on the **Cloud** page and run independently.
 
 ### Google Setup
 
-1. Create a **Desktop app** OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the **Google Drive API**, **Photos Library API**, and **Google Photos Picker API** enabled.
+1. Create a **Desktop app** OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the **Google Drive API** and **Photos Library API** enabled.
 2. Save the downloaded credentials JSON as `google-oauth-client.json` in Kira's data folder (`kira-data`) or next to `server.py`.
 3. Click **Connect Google** on the **Cloud** page. For Google Photos scanning, grid imports, album organization, exact-copy checks, and clean-up, also click **Sign in to Photos web** (uses an isolated temporary Chrome or Edge profile). *Note: Photos web uses Google Photos' unofficial web interface; if Google changes it, OAuth uploads and Drive ZIP backups keep working.*
 

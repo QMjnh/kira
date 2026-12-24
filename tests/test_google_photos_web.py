@@ -787,59 +787,6 @@ class NameAndTimeMatchTests(unittest.TestCase):
         self.assertCountEqual(details, list("abcdef"))
         self.assertEqual(progress, [(2, 6), (4, 6), (6, 6)])
 
-    def test_matches_by_filename_near_capture_time_and_skips_ambiguous_or_missing(self) -> None:
-        base = 1_783_159_260_000
-        library = [
-            ("k-exact", "IMG_0101.JPG", base + 300),
-            ("k-dupe-far", "IMG_0101.JPG", base + 3 * 60 * 60 * 1000),
-            ("k-other", "IMG_0200.JPG", base),
-            ("k-twin-a", "IMG_0300.JPG", base + 500),
-            ("k-twin-b", "IMG_0300.JPG", base + 600),
-            ("k-shifted", "IMG_0400.HEIC", base - 7 * 60 * 60 * 1000),
-        ]
-        pages = [library[:3], library[3:]]
-
-        class Client:
-            def send_api_request(self, payload):
-                if payload.kind == "page":
-                    index = 0 if payload.page_id is None else 1
-                    items = [
-                        SimpleNamespace(media_key=key, dedup_key=f"d-{key}", timestamp=ms)
-                        for key, _, ms in pages[index]
-                    ]
-                    return SimpleNamespace(
-                        data=SimpleNamespace(
-                            items=items,
-                            next_page_id="p2" if index == 0 else None,
-                            last_item_timestamp=items[-1].timestamp,
-                        )
-                    )
-                names = {key: name for key, name, _ in library}
-                return SimpleNamespace(
-                    data=[SimpleNamespace(media_key=key, file_name=names[key]) for key in payload.media_keys]
-                )
-
-        payloads = SimpleNamespace(
-            GetLibraryPageByTakenDate=lambda **values: SimpleNamespace(kind="page", **values),
-            GetBatchMediaInfo=lambda keys: SimpleNamespace(kind="info", media_keys=keys),
-        )
-
-        @contextmanager
-        def client():
-            yield Client(), payloads
-
-        service = GooglePhotosWebService(Path(tempfile.gettempdir()))
-        with patch.object(service, "_client", client):
-            found = service.find_by_name_and_time(
-                [
-                    {"name": "img_0101.jpg", "time_ms": base},
-                    {"name": "IMG_0300.JPG", "time_ms": base},
-                    {"name": "IMG_0400.HEIC", "time_ms": base},
-                    {"name": "IMG_0999.JPG", "time_ms": base},
-                ]
-            )
-        self.assertEqual(found, {0: {"media_key": "k-exact", "dedup_key": "d-k-exact"}})
-
 
 if __name__ == "__main__":
     unittest.main()

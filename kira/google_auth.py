@@ -27,8 +27,7 @@ from .paths import CLIENT_FILE
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 PHOTOS_APPEND_SCOPE = "https://www.googleapis.com/auth/photoslibrary.appendonly"
 PHOTOS_APP_READ_SCOPE = "https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata"
-PICKER_SCOPE = "https://www.googleapis.com/auth/photospicker.mediaitems.readonly"
-SCOPES = (DRIVE_SCOPE, PHOTOS_APPEND_SCOPE, PHOTOS_APP_READ_SCOPE, PICKER_SCOPE)
+SCOPES = (DRIVE_SCOPE, PHOTOS_APPEND_SCOPE, PHOTOS_APP_READ_SCOPE)
 AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
@@ -159,7 +158,6 @@ class GoogleAuth:
             "connected": bool(granted),
             "drive": DRIVE_SCOPE in granted,
             "photos_upload": PHOTOS_APPEND_SCOPE in granted,
-            "photos_picker": PICKER_SCOPE in granted,
             "needs_consent": bool(granted) and not set(SCOPES) <= granted,
         }
 

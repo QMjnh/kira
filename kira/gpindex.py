@@ -7,7 +7,7 @@ dedup key, capture time, size and file name. Each item is then matched to the li
   or a library file of the same byte size hashes to it (Google confirms hashes it can't be
   told from the dedup key alone).
 * ``similar``: the library has the same capture under the same name within two seconds, but
-  other bytes: a picker download Google stripped of location, a JPEG made from a HEIC, an edit.
+  other bytes: a download Google stripped of location, a JPEG made from a HEIC, an edit.
 * ``missing``: nothing in the library corresponds.
 
 Items the user skips (screenshots, receipts, anything that will never belong in a shoot) show
@@ -28,7 +28,6 @@ import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
 
@@ -36,7 +35,7 @@ from .errors import KiraError
 from .google_photos_web import GooglePhotosWebError, GooglePhotosWebService
 from .gphotos import PhotosSync
 from .library import Library, _capture_seconds
-from .media import MEDIA_EXTENSIONS, PHOTO_EXTENSIONS, VIDEO_EXTENSIONS, match_key, safe_filename, utc_now
+from .media import PHOTO_EXTENSIONS, VIDEO_EXTENSIONS, match_key, safe_filename, utc_now
 from .metadata import read_metadata
 from .tasks import Task, ordered_parallel
 
@@ -436,90 +435,40 @@ class GooglePhotosIndex:
             raise KiraError(HTTPStatus.CONFLICT, "Sign in to Photos web before downloading")
         return items
 
-    def _download_sources(self, grid, picked, cancelled, report):
-        """Fetch links a page ahead, interleaving picker downloads while links are in flight."""
-        picker = iter(picked)
-        if grid:
-            pages = iter(self.web.original_batches(grid, cancelled))
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kira-links") as links:
+    def _download_sources(self, items, cancelled, report):
+        """Each item with its download link, fetching links a page ahead."""
+        pages = iter(self.web.original_batches(items, cancelled))
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kira-links") as links:
+            page = links.submit(next, pages, None)
+            while not cancelled.is_set():
+                try:
+                    batch = page.result()
+                except GooglePhotosWebError as exc:
+                    # Files already on their way are still filed.
+                    report["error"] = str(exc)
+                    break
+                if batch is None:
+                    break
                 page = links.submit(next, pages, None)
-                while not cancelled.is_set():
-                    while not page.done() and (pick := next(picker, None)) is not None:
-                        yield pick, None
-                    try:
-                        batch = page.result()
-                    except GooglePhotosWebError as exc:
-                        # Drain already scheduled files and finish any remaining picker items.
-                        report["error"] = str(exc)
-                        break
-                    if batch is None:
-                        break
-                    page = links.submit(next, pages, None)
-                    for item, url in batch:
-                        if not item.get("motion") and (pick := next(picker, None)) is not None:
-                            yield pick, None
-                        yield item, url
-        for pick in picker:
-            yield pick, None
+                yield from batch
 
     def import_selected(
-        self,
-        items: list[dict],
-        shoot_id: str,
-        name: str,
-        year: str,
-        task: Task,
-        *,
-        picked: list[dict] | None = None,
-        session_id: str = "",
-        organize: bool = False,
+        self, items: list[dict], shoot_id: str, name: str, year: str, task: Task, *, organize: bool = False
     ) -> dict:
-        """One ordered import for both sources. Only server-resolved URLs enter the download pool."""
-        picked = picked or []
-        total = len(items) + len(picked)
-        report = {
-            "total": total,
-            "counts": {},
-            "failed": [],
-            "completed": [],
-            "picked_completed": [],
-            "shoot_id": shoot_id,
-            "shoots": {},
-        }
+        """Download and file the selected items. Only server-resolved URLs enter the download pool."""
+        total = len(items)
+        report = {"total": total, "counts": {}, "failed": [], "completed": [], "shoot_id": shoot_id, "shoots": {}}
         cancelled = task.cancelled
         task.progress(0, total, "Getting original files")
-        grid_keys, picker_files = [], []
-        picker_names = {item["file_name"].casefold() for item in picked}
-        independent, overlaps = [], []
-        for item in items:
-            (overlaps if item["file_name"].casefold() in picker_names else independent).append(item)
+        filed_keys = []
 
         def fetch(source):
             item, url = source
             staged = self.library.staging_path("motion.MOV" if item.get("motion") else safe_filename(item["file_name"]))
             try:
-                if "picker_id" in item:
-                    if staged.suffix.casefold() not in MEDIA_EXTENSIONS:
-                        raise GooglePhotosWebError("Unsupported picker file format")
-                    digest, google_hash = self.photos.download_picked(item, staged, cancelled)
-                    # Picker IDs and grid keys are unrelated. Only bridge a unique byte match.
-                    matches = self.state.execute(
-                        "SELECT media_key, dedup_key, archived, local_time FROM gp_items WHERE dedup_key=? AND size=? LIMIT 2",
-                        (dedup_key_of(google_hash), staged.stat().st_size),
-                    )
-                    exact = len(matches) == 1
-                    if exact:
-                        item.update(matches[0])
-                    if not item.get("local_time") and item.get("time_ms") is not None:
-                        # Picker supplies an instant, without the camera's timezone. EXIF still takes priority.
-                        item["local_time"] = datetime.fromtimestamp(item["time_ms"] / 1000).strftime(
-                            "%Y:%m:%d %H:%M:%S"
-                        )
-                    item["hash"] = google_hash
-                else:
-                    digest, exact = self.web.download_original(
-                        item, url, staged, cancelled, write_lock=self.library._stage_write_lock
-                    )
+                digest, exact = self.web.download_original(
+                    item, url, staged, cancelled, write_lock=self.library._stage_write_lock
+                )
                 metadata = read_metadata(staged)
                 if item.get("video") and item.get("local_time") and not metadata.get("offset"):
                     # A QuickTime UTC timestamp alone cannot recover the camera's local date.
@@ -534,7 +483,6 @@ class GooglePhotosIndex:
 
         receipts, matches = [], []
         linked = set()
-        selected_keys = {item["media_key"] for item in items}
 
         def save_batch():
             # Only publish links after the corresponding shoot manifests are on disk.
@@ -558,37 +506,27 @@ class GooglePhotosIndex:
             except (OSError, KiraError) as exc:
                 report["failed"].append({"name": item["file_name"], "error": str(exc)})
                 return
-            key = item.get("media_key")
-            if key:
-                receipts.append((key, item["dedup_key"], digest))
-                if key in selected_keys and key not in linked:
-                    report["completed"].append(key)
-                    linked.add(key)
-                if where:
-                    matches.append((json.dumps(where), key, item["dedup_key"]))
-            if "picker_id" in item:
-                report["picked_completed"].append(item["picker_id"])
+            key = item["media_key"]
+            receipts.append((key, item["dedup_key"], digest))
+            if key not in linked:
+                report["completed"].append(key)
+                linked.add(key)
             if where:
+                matches.append((json.dumps(where), key, item["dedup_key"]))
                 report["shoots"][where["shoot_id"]] = where["shoot_name"]
-                if organize:
-                    if not key:
-                        picker_files.append(
-                            {"name": item["file_name"], "time_ms": item["time_ms"], "hash": item["hash"]}
-                        )
-                    else:
-                        grid_keys.append(key)
+                filed_keys.append(key)
             counts = report["counts"]
             counts[result] = counts.get(result, 0) + 1
 
         def advance(name: str) -> None:
-            done = len(report["completed"]) + len(report["picked_completed"]) + len(report["failed"])
+            done = len(report["completed"]) + len(report["failed"])
             task.progress(done, total, name)
             if done % 25 == 0:
                 save_batch()
 
-        def consume(grid, picks):
+        def consume(wanted):
             with (
-                closing(self._download_sources(grid, picks, cancelled, report)) as stream,
+                closing(self._download_sources(wanted, cancelled, report)) as stream,
                 closing(
                     ordered_parallel(
                         stream, fetch, workers=PHOTO_DOWNLOAD_WORKERS, cancelled=cancelled, discard=discard
@@ -613,7 +551,7 @@ class GooglePhotosIndex:
                                 error = GooglePhotosWebError("Incomplete Live Photo. Retry this photo.")
                         if cancelled.is_set():
                             return
-                        if "picker_id" not in item and item["media_key"] in linked:
+                        if item["media_key"] in linked:
                             continue
                         if error:
                             report["failed"].append({"name": item["file_name"], "error": str(error)})
@@ -646,10 +584,10 @@ class GooglePhotosIndex:
 
         try:
             # Original-quality photos go through Google's bulk ZIP export on its own thread while
-            # videos, other grid items and Picker downloads stream concurrently.
+            # videos and other items stream concurrently.
             zipped = [
                 item
-                for item in independent
+                for item in items
                 if not item.get("video") and item.get("original_quality") and (item.get("size") or 0) > 0
             ]
             if len(zipped) < GooglePhotosWebService.ZIP_MIN_ITEMS:
@@ -657,7 +595,7 @@ class GooglePhotosIndex:
             zipped_keys = {item["media_key"] for item in zipped}
             # Photos before videos, so one large video never holds up the ordered download window.
             direct = sorted(
-                (item for item in independent if item["media_key"] not in zipped_keys),
+                (item for item in items if item["media_key"] not in zipped_keys),
                 key=lambda item: bool(item.get("video")),
             )
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kira-gp-zip") as zip_pool:
@@ -673,8 +611,8 @@ class GooglePhotosIndex:
                     else None
                 )
                 try:
-                    if direct or picked:
-                        consume(direct, picked)
+                    if direct:
+                        consume(direct)
                     matched, fallback = zip_job.result() if zip_job else ({}, [])
                     if not cancelled.is_set():
                         file_zipped(zipped, matched)
@@ -684,28 +622,14 @@ class GooglePhotosIndex:
                         for staged, _ in zip_job.result()[0].values():
                             staged.unlink(missing_ok=True)
             if fallback and not cancelled.is_set():
-                consume(fallback, [])
-
-            # Only potential duplicates depend on the picker's computed hashes.
-            pending = [item for item in overlaps if item["media_key"] not in linked]
-            if pending and not cancelled.is_set():
-                consume(pending, [])
+                consume(fallback)
         except GooglePhotosWebError as exc:
             report["error"] = str(exc)
         finally:
             save_batch()
-        # Closing the picker session is independent of filing verified photos via the web account.
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            finish = None
-            if session_id and len(report["picked_completed"]) == len(picked):
-                finish = pool.submit(self.photos.finish_picker, session_id)
-            if organize and not cancelled.is_set() and (grid_keys or picker_files):
-                task.progress(total, total, "Adding filed items to the Google Photos album and Archive")
-                report["google"] = self.photos.organize_import(
-                    grid_keys, picker_files, self.library.shoot(shoot_id)["name"], cancelled
-                )
-            if finish:
-                finish.result()
+        if organize and filed_keys and not cancelled.is_set():
+            task.progress(total, total, "Adding filed items to the Google Photos album and Archive")
+            report["google"] = self.photos.organize_import(filed_keys, self.library.shoot(shoot_id)["name"], cancelled)
         return report
 
     def _file_download(

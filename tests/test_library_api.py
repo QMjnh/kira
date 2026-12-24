@@ -70,7 +70,6 @@ class FakeWeb:
     def __init__(self) -> None:
         self.held: dict[str, dict] = {}
         self.archived: list[str] = []
-        self.by_name: dict[tuple[str, int], dict] = {}
         self.albums: dict[str, list[str]] = {}
 
     def hold(self, path: Path) -> None:
@@ -83,13 +82,6 @@ class FakeWeb:
     def archive(self, items: list[dict]) -> list[str]:
         self.archived += [item["media_key"] for item in items]
         return [item["media_key"] for item in items]
-
-    def find_by_name_and_time(self, wanted: list[dict]) -> dict[int, dict]:
-        return {
-            index: self.by_name[(entry["name"], entry["time_ms"])]
-            for index, entry in enumerate(wanted)
-            if (entry["name"], entry["time_ms"]) in self.by_name
-        }
 
     def organize(self, media_keys: list[str], album_title: str, archive: bool = False) -> dict:
         self.albums.setdefault(album_title, []).extend(media_keys)
@@ -1229,89 +1221,68 @@ class LibraryWorkflowTest(unittest.TestCase):
             self.assertFalse(index.listing("all", kind="video")["items"][0]["selectable"])
             self.assertFalse(index.state.execute("SELECT * FROM gphotos WHERE media_key='clip'"))
 
-    def test_mixed_google_selection_downloads_in_parallel_and_skips_exact_overlap(self) -> None:
+    def google_items(self, *paths: Path) -> list[dict]:
+        """Scanned Google Photos items for ``paths``, as the index stores them."""
+        return [
+            {
+                "media_key": path.stem,
+                "file_name": path.name,
+                "dedup_key": dedup_key_of(google_hash_of(path)),
+                "size": path.stat().st_size,
+                "original_quality": True,
+                "taken_ms": 0,
+                "local_time": "2025:12:05 07:02:12",
+                "video": False,
+                "thumbnail_url": "",
+                "width": 640,
+                "height": 480,
+                "owned": True,
+                "archived": False,
+                "status": "missing",
+                "match": None,
+            }
+            for path in paths
+        ]
+
+    def test_google_import_downloads_in_parallel_and_files_albums_only_on_request(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         index, photos = self.app.gphotos_index, self.app.photos
         index.web = photos.web = fake = FakeWeb()
-        photos.auth.access_token = lambda scope: "token"
-        grid = make_photo(self.temp / "grid.jpg", taken="2025:12:05 07:02:12")
-        shared = make_photo(self.temp / "shared.jpg", taken="2025:12:07 07:02:12", seed=3)
-        index._store(
-            [
-                {
-                    "media_key": path.stem,
-                    "file_name": path.name,
-                    "dedup_key": dedup_key_of(google_hash_of(path)),
-                    "size": path.stat().st_size,
-                    "original_quality": True,
-                    "taken_ms": 0,
-                    "local_time": "2025:12:05 07:02:12",
-                    "video": False,
-                    "thumbnail_url": "",
-                    "width": 640,
-                    "height": 480,
-                    "owned": True,
-                    "archived": False,
-                    "status": "missing",
-                    "match": None,
-                }
-                for path in [grid, shared]
-            ]
-        )
+        source = self.temp / "google"
+        paths = [
+            make_photo(source / f"IMG_010{n}.JPG", taken=f"2025:12:0{n + 1} 07:02:12", seed=n, make="Apple")
+            for n in range(4)
+        ]
+        index._store(self.google_items(*paths))
         gate = threading.Barrier(2)
-        seen = []
-        closed = []
 
-        def request_google(url, method="GET", **kwargs):
-            if method == "DELETE":
-                closed.append(url)
-                return {}
-            if url.endswith("/sessions/session"):
-                return {"mediaItemsSet": True}
-            return {
-                "mediaItems": [
-                    {"id": "p", "type": "VIDEO", "mediaFile": {"filename": "clip.mp4", "baseUrl": "video"}},
-                    {"id": "q", "type": "PHOTO", "mediaFile": {"filename": "shared.jpg", "baseUrl": "same"}},
-                    {"id": "r", "type": "PHOTO", "mediaFile": {"filename": "unselected.jpg", "baseUrl": "ignore"}},
-                ]
-            }
-
-        def fetch_grid(item, url, path, cancelled, **_):
-            seen.append(item["media_key"])
+        def fetch(item, url, staged, cancelled, **_):
             gate.wait(timeout=4)
-            shutil.copyfile(grid, path)
-            return hashlib.sha256(path.read_bytes()).hexdigest(), True
-
-        def fetch_picker(url, token, destination, cancelled):
-            seen.append(url)
-            if url == "video=dv":
-                gate.wait(timeout=4)
-                destination.write_bytes(b"fixture video")
-            else:
-                shutil.copyfile(shared, destination)
-            return hashlib.sha256(destination.read_bytes()).hexdigest(), google_hash_of(destination)
+            shutil.copyfile(source / item["file_name"], staged)
+            return hashlib.sha256(staged.read_bytes()).hexdigest(), True
 
         fake.original_batches = lambda items, cancelled: [[(item, "test") for item in items]]
-        fake.download_original = fetch_grid
-        body = {"shoot_name": "Combined", "year": "2025", "media_keys": ["grid", "shared"], "picker_session": "session"}
-        with patch("kira.gphotos.request_json", request_google), patch("kira.gphotos._download", fetch_picker):
-            preview = self.request("GET", "/api/photos/picker/session")
-            self.assertTrue(preview["items"][0]["video"])
-            self.assertNotIn("base_url", preview["items"][0])
-            with self.assertRaises(urllib.error.HTTPError):
-                self.request("POST", "/api/gphotos/import", {**body, "picker_ids": ["unknown"]})
-            done = self.wait(self.request("POST", "/api/gphotos/import", {**body, "picker_ids": ["p", "q"]}))
-        self.assertEqual(done["state"], "done", done.get("error"))
-        result = done["result"]
-        self.assertEqual(result["failed"], [])
-        self.assertCountEqual(seen, ["grid", "video=dv", "same=d"])
-        self.assertEqual(result["counts"], {"new": 3})
-        self.assertCountEqual(result["completed"], ["grid", "shared"])
-        self.assertCountEqual(result["picked_completed"], ["p", "q"])
-        self.assertEqual(len(result["shoots"]), 1)
-        self.assertEqual(len(closed), 1)
-        self.assertEqual(fake.archived, [])
-        self.assertEqual(fake.albums, {})
+        fake.download_original = fetch
+
+        def download(*chosen: Path, **options) -> dict:
+            body = {"media_keys": [path.stem for path in chosen], **options}
+            done = self.wait(self.request("POST", "/api/gphotos/import", body))
+            self.assertEqual(done["state"], "done", done.get("error"))
+            self.assertEqual((done["result"]["failed"], done["result"]["counts"]), ([], {"new": 2}))
+            self.assertCountEqual(done["result"]["completed"], body["media_keys"])
+            return done["result"]
+
+        report = download(*paths[:2], shoot_name="Phone", year="2025")
+        self.assertNotIn("google", report)
+        self.assertEqual((fake.archived, fake.albums), ([], {}))
+
+        report = download(*paths[2:], shoot_id=report["shoot_id"], organize=True)
+        self.assertEqual(report["google"], {"album": "Phone", "archived": 2, "error": None})
+        self.assertEqual(sorted(fake.albums["Phone"]), ["IMG_0102", "IMG_0103"])
+        self.assertEqual(sorted(fake.archived), ["IMG_0102", "IMG_0103"])
+        for body in ({"media_keys": []}, {"media_keys": ["IMG_0100"]}, {"media_keys": ["unknown"]}):
+            with self.assertRaises(urllib.error.HTTPError):  # nothing chosen, already here, not scanned
+                self.request("POST", "/api/gphotos/import", {**body, "shoot_id": report["shoot_id"]})
 
     def test_google_live_photo_keeps_its_clip_and_checks_combined_size_before_filing(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
@@ -1374,43 +1345,33 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertFalse(waiting.exists())
         self.assertEqual((owner["path"] / "IMG_2121.MOV").read_bytes(), b"motion")
 
-    def test_grid_link_failure_keeps_successful_picker_downloads_and_allows_retry(self) -> None:
+    def test_a_failed_page_of_links_keeps_the_finished_downloads_and_allows_retry(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
-        index, photos = self.app.gphotos_index, self.app.photos
-        index.web = photos.web = fake = FakeWeb()
-        source = make_photo(self.temp / "picked.jpg", taken="2025:12:05 07:02:12")
+        index = self.app.gphotos_index
+        index.web = fake = FakeWeb()
+        source = make_photo(self.temp / "first.jpg", taken="2025:12:05 07:02:12")
+        items = [
+            {"media_key": name, "dedup_key": name, "file_name": f"{name}.jpg", "archived": False}
+            for name in ("first", "broken", "later")
+        ]
 
         def links(items, cancelled):
+            yield [(item, "test") for item in items[:2]]
             raise GooglePhotosWebError("Sign in again")
-            yield  # This is a failed page in a lazy stream.
 
-        def fetch(item, staged, cancelled):
-            if item["picker_id"] == "failed":
+        def fetch(item, url, staged, cancelled, **_):
+            if item["media_key"] == "broken":
                 raise GooglePhotosWebError("Interrupted")
             shutil.copyfile(source, staged)
-            return hashlib.sha256(staged.read_bytes()).hexdigest(), google_hash_of(staged)
+            return hashlib.sha256(staged.read_bytes()).hexdigest(), True
 
         fake.original_batches = links
-        photos.download_picked = fetch
-        with patch.object(photos, "finish_picker") as finish:
-            report = index.import_selected(
-                [{"file_name": "grid.jpg", "media_key": "grid"}],
-                "",
-                "Mixed",
-                "2025",
-                Task("download", "Test"),
-                picked=[
-                    {"picker_id": "picked", "file_name": "picked.jpg"},
-                    {"picker_id": "failed", "file_name": "retry.jpg"},
-                ],
-                session_id="session",
-            )
-            finish.assert_not_called()
+        fake.download_original = fetch
+        report = index.import_selected(items, "", "Mixed", "2025", Task("download", "Test"))
         self.assertEqual(report["error"], "Sign in again")
-        self.assertEqual(report["completed"], [])
-        self.assertEqual(report["picked_completed"], ["picked"])
-        self.assertEqual(report["failed"], [{"name": "retry.jpg", "error": "Interrupted"}])
-        self.assertEqual((self.library_root / "2025" / "Mixed" / "picked.jpg").read_bytes(), source.read_bytes())
+        self.assertEqual(report["completed"], ["first"])
+        self.assertEqual(report["failed"], [{"name": "broken.jpg", "error": "Interrupted"}])
+        self.assertEqual((self.library_root / "2025" / "Mixed" / "first.jpg").read_bytes(), source.read_bytes())
         self.assertEqual(list(self.app.library.staging_path("x.jpg").parent.iterdir()), [])
 
     def test_cancelled_grid_download_cleans_staging_and_does_not_create_shoot(self) -> None:
@@ -1531,71 +1492,6 @@ class LibraryWorkflowTest(unittest.TestCase):
                 self.assertEqual(z.namelist(), ["Unedited/DSC00010.JPG"])
             self.assertEqual(archives.export_card(self.app.library, destination, True)["unchanged"], 1)
             self.assertEqual(self.app.library.state.execute("SELECT * FROM drive_sources"), [])
-
-    def test_picker_import_files_photos_into_the_shoot_album_and_archives_them(self) -> None:
-        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
-        source = self.temp / "google"
-        exact = make_photo(source / "IMG_0100.JPG", taken="2026:07:04 10:00:00", make="Apple", model="iPhone", seed=1)
-        stripped = make_photo(
-            source / "IMG_0101.JPG", taken="2026:07:04 10:01:00", make="Apple", model="iPhone", seed=2
-        )
-        lost = make_photo(source / "IMG_0102.JPG", taken="2026:07:04 10:02:00", make="Apple", model="iPhone", seed=5)
-        picked = [
-            {
-                "id": "p0",
-                "createTime": "2026-07-04T10:00:00Z",
-                "mediaFile": {"filename": exact.name, "baseUrl": str(exact)},
-            },
-            {
-                "id": "p1",
-                "createTime": "2026-07-04T10:01:00.250Z",
-                "mediaFile": {"filename": stripped.name, "baseUrl": str(stripped)},
-            },
-            {
-                "id": "p2",
-                "createTime": "2026-07-04T10:02:00Z",
-                "mediaFile": {"filename": lost.name, "baseUrl": str(lost)},
-            },
-        ]
-        shoot_id = self.request("POST", "/api/shoots", {"name": "Picked"})["id"]
-        fake = FakeWeb()
-        fake.hold(exact)
-        fake.by_name[(stripped.name, 1783159260250)] = {"media_key": "m-name", "dedup_key": "d-name"}
-        photos = self.app.photos
-        photos.web = fake
-        photos.auth.access_token = lambda scope: "token"
-
-        def fake_request(url, method="GET", **_kwargs):
-            return {} if method == "DELETE" else {"mediaItems": picked}
-
-        self.app.gphotos_index.web = fake
-
-        def fake_download(url, token, destination, cancelled):
-            shutil.copyfile(url.rsplit("=", 1)[0], destination)
-            return hashlib.sha256(destination.read_bytes()).hexdigest(), google_hash_of(destination)
-
-        with patch("kira.gphotos.request_json", fake_request), patch("kira.gphotos._download", fake_download):
-            done = self.wait(
-                self.request(
-                    "POST",
-                    "/api/gphotos/import",
-                    {
-                        "shoot_id": shoot_id,
-                        "picker_session": "session",
-                        "picker_ids": ["p0", "p1", "p2"],
-                        "organize": True,
-                    },
-                )
-            )
-            self.assertEqual(done["state"], "done", done.get("error"))
-            report = done["result"]
-
-        self.assertEqual(report["counts"], {"new": 3})
-        self.assertEqual(report["google"]["album"], "Picked")
-        self.assertEqual(report["google"]["archived"], 2)
-        self.assertEqual(report["google"]["not_found"], [lost.name])
-        self.assertEqual(sorted(fake.albums["Picked"]), ["m-0", "m-name"])
-        self.assertEqual(sorted(fake.archived), ["m-0", "m-name"])
 
     def test_deleting_a_shoot_moves_its_folder_to_the_trash(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})

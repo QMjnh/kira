@@ -3,7 +3,7 @@
 Spins up a local HTTPS server (supporting both HTTP/1.1 keep-alive and HTTP/2 via ALPN)
 that implements the real wire protocols used by Kira:
   - Google Drive v3 API (folders, resumable uploads, multipart uploads, media PATCH, Range downloads)
-  - Google Photos Library API v1 (albums, /v1/uploads, mediaItems:batchCreate, Picker media)
+  - Google Photos Library API v1 (albums, /v1/uploads, mediaItems:batchCreate)
   - Google Photos Web RPCs (WIZ_global_data page, batchexecute VrseUb/yCLA7/dnv2s, CDN Range, bulk ZIP)
 
 Simulates realistic WAN physics at the socket layer so every optimization is measured honestly:
@@ -58,7 +58,7 @@ import kira.drive as drive_mod  # noqa: E402
 import kira.google_photos_web as gpw_mod  # noqa: E402
 import kira.gphotos as gphotos_mod  # noqa: E402
 from kira.drive import DriveBackup  # noqa: E402
-from kira.google_auth import DRIVE_SCOPE, PHOTOS_APPEND_SCOPE, PICKER_SCOPE, GoogleAuth, protect_json  # noqa: E402
+from kira.google_auth import DRIVE_SCOPE, PHOTOS_APPEND_SCOPE, GoogleAuth, protect_json  # noqa: E402
 from kira.google_photos_web import GooglePhotosWebService  # noqa: E402
 from kira.gphotos import PhotosSync  # noqa: E402
 from kira.gpindex import GooglePhotosIndex, dedup_key_of  # noqa: E402
@@ -192,7 +192,6 @@ class MockGoogleBackend:
         self.photos_albums: dict[str, dict] = {}
         self.photos_uploads: dict[str, bytes] = {}
         self.photos_items: dict[str, dict] = {}
-        self.picker_media: dict[str, tuple[bytes, str]] = {}
         # Photos web state
         self.gp_web_items: dict[str, dict] = {}  # media_key -> {bytes, file_name, mime, dedup_key, video, ...}
         self.gp_zips: dict[str, bytes] = {}
@@ -206,10 +205,6 @@ class MockGoogleBackend:
                 "sha256": hashlib.sha256(data).hexdigest(),
                 "size": len(data),
             }
-
-    def seed_picker_item(self, picker_id: str, data: bytes, mime: str) -> None:
-        with self.lock:
-            self.picker_media[picker_id] = (data, mime)
 
     def seed_web_item(
         self,
@@ -481,34 +476,6 @@ class MockGoogleBackend:
             raw = json.dumps({"newMediaItemResults": results}).encode()
             self.stats.count_request("photos.batch_create", len(body), len(raw))
             return 200, {"Content-Type": "application/json"}, raw
-
-        # ---- Photos Picker Media ----
-        if path.startswith("/picker-media/") and method == "GET":
-            raw_id = path.rsplit("/", 1)[-1]
-            pid = raw_id.split("=", 1)[0]
-            with self.lock:
-                entry = self.picker_media.get(pid)
-            if not entry:
-                return 404, {"Content-Type": "text/plain"}, b"not found"
-            data, mime = entry
-            rng = _parse_range(h.get("range"), len(data))
-            if rng is not None:
-                start, end = rng
-                chunk = data[start : end + 1]
-                self._pace(len(chunk), PER_STREAM_DL_MBPS, cold_conn, is_h2)
-                self.stats.count_request("picker.download_range", 0, len(chunk))
-                return (
-                    206,
-                    {
-                        "Content-Type": mime,
-                        "Accept-Ranges": "bytes",
-                        "Content-Range": f"bytes {start}-{end}/{len(data)}",
-                    },
-                    chunk,
-                )
-            self._pace(len(data), PER_STREAM_DL_MBPS, cold_conn, is_h2)
-            self.stats.count_request("picker.download", 0, len(data))
-            return 200, {"Content-Type": mime, "Accept-Ranges": "bytes"}, data
 
         # ---- Photos Web Media CDN ----
         if path.startswith("/gp-media/") and method == "GET":
@@ -920,7 +887,7 @@ def _make_auth(data_root: Path, app_root: Path) -> GoogleAuth:
         {
             "access_token": "bench-access-token",
             "refresh_token": "bench-refresh-token",
-            "scope": f"{DRIVE_SCOPE} {PHOTOS_APPEND_SCOPE} {PICKER_SCOPE}",
+            "scope": f"{DRIVE_SCOPE} {PHOTOS_APPEND_SCOPE}",
             "expires_at": time.time() + 3600,
         },
     )
@@ -1126,7 +1093,7 @@ def bench_photos_download(server: LocalHTTPSServer, tmp: Path) -> dict:
         photos = PhotosSync(lib, auth, web)
         gp_index = GooglePhotosIndex(lib, photos)
 
-        # Seed 1 big 14 MB video FIRST (exposes HoL + video pacing) + 32 grid JPEGs + 12 picker JPEGs
+        # Seed 1 big 14 MB video FIRST (exposes HoL + video pacing) + 32 grid JPEGs
         grid_items = []
         total_bytes = 0
 
@@ -1142,23 +1109,6 @@ def bench_photos_download(server: LocalHTTPSServer, tmp: Path) -> dict:
                 f"gp{i:03d}", f"GP_{i:04d}.JPG", b, "image/jpeg", taken_ms=1783159200000 + i * 5000
             )
             grid_items.append({k: v for k, v in it.items() if k != "bytes"})
-
-        picked_items = []
-        for i in range(12):
-            b = _make_jpeg_bytes(900 + i, 350 * 1024)
-            total_bytes += len(b)
-            pid = f"pick{i:03d}"
-            server.backend.seed_picker_item(pid, b, "image/jpeg")
-            picked_items.append(
-                {
-                    "picker_id": pid,
-                    "file_name": f"PICK_{i:04d}.JPG",
-                    "video": False,
-                    "time_ms": 1783160000000 + i * 5000,
-                    "base_url": f"{server.base_url}/picker-media/{pid}",
-                    "video_status": None,
-                }
-            )
 
         # Patch gpwc Client to point at our local HTTPS benchmark server instead of photos.google.com
         import gpwc.client as gpwc_client_mod
@@ -1200,19 +1150,18 @@ def bench_photos_download(server: LocalHTTPSServer, tmp: Path) -> dict:
         server.backend.stats.reset()
         task = Task("gphotos-import", "Benchmark Google Photos Download")
         t0 = time.perf_counter()
-        report = gp_index.import_selected(grid_items, shoot["id"], shoot["name"], "2026", task, picked=picked_items)
+        report = gp_index.import_selected(grid_items, shoot["id"], shoot["name"], "2026", task)
         elapsed = time.perf_counter() - t0
         stats = server.backend.stats.snapshot()
     finally:
         lib.state.close()
 
     assert len(report["completed"]) == 33, f"Expected 33 grid completed, got {report}"
-    assert len(report["picked_completed"]) == 12, f"Expected 12 picker completed, got {report}"
     assert not report["failed"], f"Photos download failures: {report['failed']}"
     mb = total_bytes / (1024 * 1024)
     return {
         "name": "photos_download",
-        "files": len(report["completed"]) + len(report["picked_completed"]),
+        "files": len(report["completed"]),
         "mb": round(mb, 2),
         "seconds": round(elapsed, 3),
         "mb_per_s": round(mb / elapsed, 2),
@@ -1247,7 +1196,6 @@ def run_all(label: str) -> dict:
                 patch.object(drive_mod, "DRIVE_API", f"{server.base_url}/drive/v3"),
                 patch.object(drive_mod, "DRIVE_UPLOAD", f"{server.base_url}/upload/drive/v3/files"),
                 patch.object(gphotos_mod, "LIBRARY_API", f"{server.base_url}/v1"),
-                patch.object(gphotos_mod, "PICKER_API", f"{server.base_url}/v1"),
                 patch.object(GooglePhotosWebService, "_check_media_url", staticmethod(allow_local_url)),
                 patch("ssl._create_default_https_context", lambda: bench_ssl_ctx),
             ):

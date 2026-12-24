@@ -17,7 +17,6 @@ import socket
 import sys
 import threading
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime
 from http import HTTPStatus
@@ -136,9 +135,6 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "photos", "cleanup", "plan"), ("POST",), "_h_cleanup_plan", True),
     (("api", "photos", "cleanup"), ("GET",), "_h_cleanup_get", True),
     (("api", "photos", "cleanup", "apply"), ("POST",), "_h_cleanup_apply", True),
-    (("api", "photos", "picker"), ("POST",), "_h_picker_start", True),
-    (("api", "photos", "picker", "{session_id}"), ("GET",), "_h_picker_status", True),
-    (("api", "photos", "picker", "{session_id}", "import"), ("POST",), "_h_gphotos_import", True),
 ]
 
 STATIC_PATHS = {
@@ -1138,39 +1134,17 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             self.app.library.shoot(shoot_id)
         elif not name or (year and not re.fullmatch(r"[0-9]{4}", year)):
             raise KiraError(HTTPStatus.BAD_REQUEST, "Choose a shoot or enter a new name and four-digit year")
-        session_id = params.get("session_id") or body.get("picker_session", "")
-        picker_ids = body.get("picker_ids")
-        if not isinstance(session_id, str) or (
-            picker_ids is not None
-            and (
-                not session_id
-                or not isinstance(picker_ids, list)
-                or not picker_ids
-                or not all(isinstance(key, str) and key for key in picker_ids)
-            )
-        ):
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid picker selection")
-        if session_id and not picker_ids and not params.get("session_id"):
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose items from the picker")
         organize = body.get("organize", False)
         if not isinstance(organize, bool):
             raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid album option")
         if organize and not index.web.status()["connected"]:
             raise KiraError(HTTPStatus.CONFLICT, "Sign in to Photos web to add items to an album and archive them")
         self.app.library._require_online()
-        keys = body.get("media_keys", [])
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            picker = pool.submit(self.app.photos.picker_items, session_id, picker_ids) if session_id else None
-            items = [] if picker and keys == [] else index.selection(keys)
-            picked = picker.result() if picker else []
-        if not items and not picked:
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Select photos or videos to download")
+        items = index.selection(body.get("media_keys", []))
         task = self.app.tasks.start(
             "gphotos-import",
             "Download Google Photos",
-            lambda task: index.import_selected(
-                items, shoot_id, name, year, task, picked=picked, session_id=session_id, organize=organize
-            ),
+            lambda task: index.import_selected(items, shoot_id, name, year, task, organize=organize),
             conflicts=("gphotos-scan", "gphotos-import"),
         )
         self._send_json(task, status=HTTPStatus.ACCEPTED)
@@ -1215,13 +1189,6 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             ),
             status=HTTPStatus.ACCEPTED,
         )
-
-    def _h_picker_start(self, params: dict, query: dict) -> None:
-        self._discard_optional_body()
-        self._send_json(self.app.photos.picker_start())
-
-    def _h_picker_status(self, params: dict, query: dict) -> None:
-        self._send_json(self.app.photos.picker_status(params["session_id"]))
 
     # -- Request helpers -----------------------------------------------------------------
 

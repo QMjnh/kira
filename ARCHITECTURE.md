@@ -91,10 +91,10 @@ ruff format .
 | `kira/ipad.py` | iPad `Outbox`: queueing with repeat-send guard, Lightroom & chunked Apple Photos delivery, receiving edits, and single-pass `Kira Cleanup` batch replacement (`exact` and `fast` transfer modes). |
 | `kira/archives.py` | Portable per-shoot ZIP planner, verified ZIP writer/verifier shared by Google Drive backup and optional SD card export. |
 | `kira/drive.py` | Google Drive v3 backup & restore: verified in-place ZIP updates, `drive_sources` unified view over ZIP members and legacy individual backups, parallel restore. |
-| `kira/gphotos.py` | Google Photos sync: presence checks (base64 SHA-1), Final uploads via official API, managed private album reconciliation (**★ All Finals** & **Finals · Shoot**), Clean up plan/apply (Archive), optional automatic smaller-iPad-edit archiving, and legacy picker compatibility. |
+| `kira/gphotos.py` | Google Photos sync: presence checks (base64 SHA-1), Final uploads via official API, managed private album reconciliation (**★ All Finals** & **Finals · Shoot**), Clean up plan/apply (Archive), and optional automatic smaller-iPad-edit archiving. |
 | `kira/gpindex.py` | Google Photos metadata index: scans without downloading originals, multi-stage library matching (links → exact hashes → name + capture time), **Skip** state, bounded parallel grid downloader (photos, standalone videos, Live Photos), and desktop-only streaming video proxy. |
 | `kira/sources.py` | Local drives browser: parallel hashing of external folders/cards, cross-drive duplicate detection, `_trash` duplicate shortcuts on cards, moving library-duplicate files on the library drive into library trash. |
-| `kira/google_auth.py` | Single OAuth flow (Drive `drive.file`, Photos append-only, app-created read, picker), DPAPI-encrypted token storage on Windows, retry helpers. |
+| `kira/google_auth.py` | Single OAuth flow (Drive `drive.file`, Photos append-only, app-created read), DPAPI-encrypted token storage on Windows, retry helpers. |
 | `kira/google_photos_web.py` | Unofficial Google Photos web client wrapper (`gpwc`): library listing, item details, hash lookups, album reconciliation, and Archive. |
 | `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
 | `kira/http_pool.py` | Shared thread-safe HTTP transport (`curl_cffi` HTTP/2–3 with automatic vendored `requests` HTTP/1.1 fallback) and bounded-RAM multi-stream `Range` downloader. |
@@ -129,7 +129,7 @@ Card imports and Local Drives scans reuse full SHA-256 hashes when a file's path
 
 ### `Library.ingest_file` pipeline
 
-Every ingest path (card/folder import, browser drag-and-drop, iPad upload, Google Photos grid/picker, rescan) funnels through `Library.ingest_file`:
+Every ingest path (card/folder import, browser drag-and-drop, iPad upload, Google Photos, rescan) funnels through `Library.ingest_file`:
 
 1. **Exact bytes (SHA-256):** Already in the library → recorded as duplicate, no second copy written.
 2. **Same capture (time, camera model, sub-seconds / XMP when present):**

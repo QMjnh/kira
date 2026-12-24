@@ -3048,7 +3048,6 @@
     if (!google) return '';
     const parts = [];
     if (google.archived) parts.push(`<p class="notice ok">${plural(google.archived, 'item')} filed in “${escapeHtml(google.album)}” and archived in Google Photos.</p>`);
-    if (google.not_found.length) parts.push(`<p class="muted">${plural(google.not_found.length, 'item')} left unchanged in Google Photos because no unique match was found.</p>`);
     if (google.error) parts.push(`<p class="error-text">Google Photos filing: ${escapeHtml(google.error)}</p>`);
     return parts.join('');
   }
