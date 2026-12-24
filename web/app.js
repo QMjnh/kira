@@ -2601,8 +2601,9 @@
     ]);
     if (request !== cloudRequest) return;
     const account = status.account;
-    el('google-account-state').textContent = !account.configured
-      ? `To enable backup and uploads, save your Google OAuth credentials as google-oauth-client.json in ${state.bootstrap?.data_dir || 'Kira’s data folder'}.`
+    el('google-account-state').textContent = !account.configured && state.bootstrap?.installed
+      ? 'This copy of Kira was built without Google sign-in.'
+      : !account.configured ? `To enable backup and uploads, save your Google OAuth credentials as google-oauth-client.json in ${state.bootstrap?.data_dir || 'Kira’s data folder'}.`
       : account.connected ? (account.needs_consent ? 'Connected, but Kira needs extra permissions. Click Reconnect.' : 'Connected for Drive backup and Photos uploads.') : 'Not connected.';
     el('google-connect').textContent = account.connected ? 'Reconnect' : 'Connect Google';
     el('google-connect').disabled = !account.configured;
