@@ -29,6 +29,7 @@
     gpMonth: '',
     gpFilter: '',
     gpLimit: 0,
+    update: null,
     compare: {
       source: 'shoot',
       shootId: null,
@@ -2258,7 +2259,11 @@
 
   // Only the Windows app has this; it shows the Windows folder picker. A browser gets Kira's own.
   const windowsApp = window.chrome?.webview;
-  windowsApp?.addEventListener('message', ({data}) => { if (data.type === 'folder') useFolder(data.path); });
+  windowsApp?.addEventListener('message', ({data}) => {
+    if (data.type === 'folder') useFolder(data.path);
+    if (data.type === 'update') offerUpdate(data);
+    if (data.type === 'update-failed') { toast(data.message, true); offerUpdate(state.update); }
+  });
 
   document.querySelectorAll('[data-browse]').forEach((button) => button.addEventListener('click', () => {
     state.browseTarget = button.dataset.browse;
@@ -2295,6 +2300,28 @@
   el('browse-choose').addEventListener('click', () => {
     useFolder(state.browsePath);
     el('browse-dialog').close();
+  });
+
+  // -- Updates (Windows app) ------------------------------------------------------------------
+
+  const UPDATE_CHECK_MS = 12 * 60 * 60 * 1000;
+  if (windowsApp) {
+    const findUpdate = () => windowsApp.postMessage({type: 'find-update'});
+    findUpdate();
+    setInterval(findUpdate, UPDATE_CHECK_MS);
+  }
+
+  function offerUpdate(update) {
+    state.update = update;
+    el('update').classList.remove('hidden');
+    el('update-text').textContent = `Kira ${update.version} is ready to install.`;
+    el('update-notes').href = update.notes;
+    el('update-install').disabled = false;
+  }
+  el('update-install').addEventListener('click', () => {
+    el('update-install').disabled = true;
+    el('update-text').textContent = `Downloading Kira ${state.update.version}. Kira closes for a moment and opens again.`;
+    windowsApp.postMessage({type: 'install-update'});
   });
 
   // -- Import ---------------------------------------------------------------------------------
