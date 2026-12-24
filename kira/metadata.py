@@ -398,6 +398,30 @@ def _atoms(handle: BinaryIO, start: int, end: int):
         position += length
 
 
+def is_complete_video(path: Path) -> bool:
+    """Whether an MP4 or MOV has a video track and all of its data, judged by structure without decoding.
+
+    Each atom declares its length and ``_atoms`` leaves out one that runs past the end, so a file that was
+    cut short is missing its media data or its index.
+    """
+
+    def children(parents: list[tuple[int, int]], wanted: bytes) -> list[tuple[int, int]]:
+        return [
+            (body, end) for start, stop in parents for name, body, end in _atoms(handle, start, stop) if name == wanted
+        ]
+
+    with path.open("rb") as handle:
+        whole = [(0, path.stat().st_size)]
+        if not children(whole, b"mdat"):
+            return False
+        tracks = children(children(whole, b"moov"), b"trak")
+        for body, _end in children(children(tracks, b"mdia"), b"hdlr"):
+            handle.seek(body + 8)
+            if handle.read(4) == b"vide":
+                return True
+    return False
+
+
 def _read_quicktime(handle: BinaryIO, size: int, metadata: dict) -> None:
     for name, body, end in _atoms(handle, 0, size):
         if name != b"moov":

@@ -24,6 +24,7 @@ from . import http_pool
 from .google_auth import GoogleError, _windows_protect, _windows_unprotect
 from .google_signin import GoogleSignInBrowser, GoogleSignInError, find_browser
 from .media import CHUNK_COPY_SIZE, atomic_json_write
+from .metadata import is_complete_video
 
 
 class GooglePhotosWebError(GoogleError):
@@ -930,9 +931,8 @@ class GooglePhotosWebService:
             import av
         except ImportError:
             # The desktop app also supports installations without the optional decoder.
-            with path.open("rb") as source:
-                if source.read(12)[4:8] != b"ftyp":
-                    raise GooglePhotosWebError("Cannot verify this video without PyAV.") from None
+            if not is_complete_video(path):
+                raise GooglePhotosWebError("Google returned an unreadable video. Retry this item.") from None
             return
         try:
             with av.open(str(path)) as container:

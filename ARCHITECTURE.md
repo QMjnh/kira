@@ -13,7 +13,8 @@ This document is for contributors and anyone working on the code. For usage and 
 - **Python 3.11+** and **Pillow** (`pip install pillow`) — required for thumbnails, previews, Quick Edit rendering, and visual/pixel-identity matching.
 - **Vendored dependencies** live in `vendor/`, including `requests`, `urllib3`, `certifi`, `qrcode`, pinned `gpwc`, and pinned `websocket-client` (see `vendor/*-PINNED.txt`).
 - **Optional runtime packages:**
-  - `av` (PyAV) — extracts video frames for thumbnails.
+  - `pi_heif` (or `pillow_heif`) — opens HEIC photos. Prefer `pi_heif` for anything distributed: it is decode-only, while `pillow_heif` ships the GPL x265 encoder.
+  - `av` (PyAV) — extracts video frames for thumbnails and verifies recompressed Google Photos videos. Its wheels bundle GPL encoders and about 80 MB of FFmpeg, so the desktop app goes without: Windows supplies the frame (`kira/winshell.py`) and `is_complete_video` checks the file's structure.
   - `curl_cffi` — native C HTTP/2 (and optional HTTP/3) transport for faster Google API & media transfers; falls back cleanly to vendored `requests` HTTP/1.1 keep-alive pools.
 - **Browser sign-in** uses installed Chrome or Edge with a temporary profile (no Playwright or bundled browser).
 
@@ -74,6 +75,7 @@ ruff format .
 | `kira/google_photos_web.py` | Unofficial Google Photos web client wrapper (`gpwc`): library listing, item details, hash lookups, album reconciliation, and Archive. |
 | `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
 | `kira/http_pool.py` | Shared thread-safe HTTP transport (`curl_cffi` HTTP/2–3 with automatic vendored `requests` HTTP/1.1 fallback) and bounded-RAM multi-stream `Range` downloader. |
+| `kira/winshell.py` | Windows shell calls through `ctypes`: COM helpers for shortcuts and File Explorer's video frames. |
 | `kira/tasks.py` | Background task runner with progress, cancellation, and `ordered_parallel` worker helper. |
 
 ### Frontend (`web/`) & Scripts (`scripts/`)

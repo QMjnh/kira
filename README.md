@@ -54,8 +54,9 @@ You never have to tell Kira what a file is. It matches exact bytes, capture meta
 pip install pillow
 ```
 
-*Optional accelerators:*
-- `pip install av` — video thumbnails (PyAV)
+*Optional extras:*
+- `pip install pi-heif` — previews and matching for iPhone HEIC photos
+- `pip install av` — thumbnails for videos Windows cannot show itself, such as iPhone HEVC clips on a PC without the HEVC extension (PyAV)
 - `pip install curl_cffi` — faster HTTP/2 & HTTP/3 transfers for Google Drive and Google Photos
 
 ### 2. Run Kira
