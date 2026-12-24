@@ -147,7 +147,7 @@
       return show('setup');
     }
     // Keep existing Google Photos bookmarks on the unified Import page.
-    if (location.hash === '#gphotos') history.replaceState(null, '', '#import');
+    if (location.hash === '#gphotos') history.replaceState(null, '', '#import/google');
     const [view, arg] = (location.hash.slice(1) || 'library').split('/');
     if (view === 'shoot' && arg) { show('shoot'); return openShoot(arg); }
     if (!views.includes(view) || view === 'pair' || view === 'setup') return show('library');
@@ -163,12 +163,18 @@
 
   // -- Start-up and pairing --------------------------------------------------------------
 
+  function useBootstrap(bootstrap) {
+    state.bootstrap = bootstrap;
+    document.body.classList.toggle('photos-web', bootstrap.photos_web);
+    el('photos-web-toggle').textContent = bootstrap.photos_web ? 'Turn off' : 'Turn on';
+  }
+
   async function start() {
     const pairingSecret = new URLSearchParams(location.search).get('pair');
     try {
       const response = await fetch('/api/bootstrap');
       if (response.ok) {
-        state.bootstrap = await response.json();
+        useBootstrap(await response.json());
         state.desktop = true;
         state.token = state.bootstrap.token;
         localStorage.setItem('kira-token', state.token);
@@ -2258,11 +2264,12 @@
   // -- Import ---------------------------------------------------------------------------------
 
   el('import-from').addEventListener('change', (event) => {
-    location.hash = event.target.value === 'folder' ? 'import/folder' : 'import';
+    localStorage.setItem('kira-import', event.target.value);
+    location.hash = `import/${event.target.value}`;
   });
 
-  function showImport(source) {
-    const folder = source === 'folder';
+  function showImport(source = localStorage.getItem('kira-import')) {
+    const folder = source !== 'google' || !state.bootstrap?.photos_web;
     el('import-from').value = folder ? 'folder' : 'google';
     el('import-folder').classList.toggle('hidden', !folder);
     el('import-google').classList.toggle('hidden', folder);
@@ -2541,7 +2548,7 @@
   }
 
   const setNetwork = (enabled) => async () => {
-    state.bootstrap = await post('/api/network', {enabled});
+    useBootstrap(await post('/api/network', {enabled}));
     renderPairing();
   };
   el('network-on').addEventListener('click', () => guarded(el('network-on'), setNetwork(true)));
@@ -2628,18 +2635,22 @@
     }
     el('drive-restore').classList.toggle('hidden', !status.restorable || !drive.connected);
     const photos = status.photos;
+    const web = state.bootstrap.photos_web;
     el('photos-connect').classList.toggle('hidden', photos.upload_connected);
     el('photos-upload').classList.toggle('hidden', !photos.upload_connected);
     el('photos-facts').innerHTML = `
       <dt>New uploads</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` · ${photos.skipped_finals} unsupported` : ''}</dd>
       ${photos.ipad_auto_backup ? `<dt>iPad edits awaiting confirmation</dt><dd>${photos.waiting_for_ipad}</dd>` : ''}
-      <dt>Album sync</dt><dd>${photos.web_signed_in ? 'Ready' : 'Sign in to Photos web'}</dd>
+      ${web ? `<dt>Album sync</dt><dd>${photos.web_signed_in ? 'Ready' : 'Sign in to Photos web'}</dd>
       <dt>Web session</dt><dd>${photos.web_signed_in ? `signed in${photos.web.account ? ` as ${escapeHtml(photos.web.account)}` : ''}` : 'not signed in'}</dd>
-      <dt>Last check</dt><dd>${escapeHtml(when(photos.last_check))}</dd>
-      ${photos.phone_not_in_photos ? `<dt>Phone originals without an exact match</dt><dd>${photos.phone_not_in_photos}</dd>` : ''}`;
+      <dt>Last check</dt><dd>${escapeHtml(when(photos.last_check))}</dd>` : ''}
+      ${web && photos.phone_not_in_photos ? `<dt>Phone originals without an exact match</dt><dd>${photos.phone_not_in_photos}</dd>` : ''}`;
     el('photos-upload').disabled = !photos.web_signed_in && !photos.pending_finals;
-    el('photos-upload').textContent = photos.web_signed_in ? 'Sync Finals' : 'Upload only';
+    el('photos-upload').textContent = photos.web_signed_in ? 'Sync Finals' : 'Upload Finals';
+    el('photos-facts').classList.toggle('hidden', !web && !photos.upload_connected);
     el('photos-check').disabled = !photos.web_signed_in;
+    // It keeps iPad edits from uploading even without Photos web, so it stays in reach while it is on.
+    el('photos-ipad-backup-option').classList.toggle('web-on', !photos.ipad_auto_backup);
     el('photos-ipad-backup').checked = !!photos.ipad_auto_backup;
     el('photos-ipad-backup').disabled = typeof photos.ipad_auto_backup !== 'boolean';
     el('photos-ipad-archive').checked = !!photos.ipad_archive;
@@ -2704,6 +2715,15 @@
     if (await webSignIn('photos-result')) loadCloud();
   }));
 
+  el('photos-web-toggle').addEventListener('click', () => guarded(el('photos-web-toggle'), async () => {
+    const enabled = !state.bootstrap.photos_web;
+    if (!enabled && !confirm('Turn this off? Kira signs out of Photos web. Your library and Google Photos stay as they are.')) return;
+    useBootstrap(await post('/api/photos/web', {enabled}));
+    if (enabled) toast('Turned on. Next, sign in to Photos web.');
+    else setBadge('gphotos-badge', 0);
+    await loadCloud();
+  }));
+
   // Opens the Google Photos web sign-in window and reports progress in `output`; true once signed in.
   async function webSignIn(output) {
     await post('/api/google/web-signin');
@@ -2741,10 +2761,11 @@
     (r) => `<p class="notice ${r.failed.length ? 'warn' : 'ok'}">${plural(r.written, 'ZIP')} saved, ${r.unchanged} unchanged. ${escapeHtml(r.folder)}</p>${failures(r)}`,
     () => ({folder: el('card-destination').value, all_jpegs: el('card-all').checked}));
   cloudTask(el('drive-restore'), '/api/backup/restore', 'drive-result', (r) => `<p class="notice ok">${r.restored} files restored from Drive.</p>${failures(r)}`);
+  const withAlbums = () => state.bootstrap.photos_web;
   cloudTask(el('photos-upload'), '/api/photos/upload-finals', 'photos-result', (r) => `
-    <p class="notice ${r.failed.length || r.album_warning ? 'warn' : 'ok'}">${plural(r.uploaded, 'new upload')} · ${plural(r.albums, 'album')} synced</p>
+    <p class="notice ${r.failed.length || (withAlbums() && r.album_warning) ? 'warn' : 'ok'}">${plural(r.uploaded, 'new upload')}${withAlbums() ? ` · ${plural(r.albums, 'album')} synced` : ''}</p>
     ${r.added || r.removed ? `<p>Album entries added: ${r.added} · removed: ${r.removed}. Nothing archived or deleted.</p>` : ''}
-    ${r.album_warning ? `<p class="notice warn">${escapeHtml(r.album_warning)}</p>` : ''}
+    ${withAlbums() && r.album_warning ? `<p class="notice warn">${escapeHtml(r.album_warning)}</p>` : ''}
     ${r.waiting_for_ipad?.length ? `<details class="notice warn"><summary>${plural(r.waiting_for_ipad.length, 'iPad edit')} awaiting an exact match in Google Photos</summary>
       <p>Save the final export to Apple Photos once. After Google Photos finishes backing up, sync again to update the albums.</p>
       <ul>${r.waiting_for_ipad.map(item => `<li>${escapeHtml(item.shoot)} · ${escapeHtml(item.file)}</li>`).join('')}</ul></details>` : ''}
@@ -3123,7 +3144,7 @@
     const months = state.gpMonth ? [] : gp.months.filter((item) => state.gpFilter ? item[state.gpFilter] : item.items > item.skipped);
     el('gp-months').innerHTML = months.map((item) => {
       const cover = item.cover ? `<img loading="lazy" src="${escapeHtml(gpThumb(item.cover))}" alt="" onerror="${noCover()}">` : '<div class="no-cover"></div>';
-      return `<a class="shoot-card" href="#import" data-gp-month="${escapeHtml(item.month)}">${cover}<div class="shoot-card-body"><b>${escapeHtml(monthName(item.month))}</b><span class="muted">${escapeHtml(plural(item.items, 'item'))}</span><span class="muted">${escapeHtml(gpCounts(item))}</span></div></a>`;
+      return `<a class="shoot-card" href="#import/google" data-gp-month="${escapeHtml(item.month)}">${cover}<div class="shoot-card-body"><b>${escapeHtml(monthName(item.month))}</b><span class="muted">${escapeHtml(plural(item.items, 'item'))}</span><span class="muted">${escapeHtml(gpCounts(item))}</span></div></a>`;
     }).join('');
 
     const items = state.gpMonth ? gp.items : [];

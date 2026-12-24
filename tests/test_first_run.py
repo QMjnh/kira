@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -95,6 +96,26 @@ class GoogleConsentTest(FirstRunTest):
         self.answer(self.consent("drive"), *older.split())
         self.assertEqual(self.app.auth.status()["photos"], True)
         self.assertEqual(self.consent("drive")["scope"].split(), [DRIVE_SCOPE, PHOTOS_APPEND_SCOPE])
+
+
+class PhotosWebSwitchTest(FirstRunTest):
+    def test_photos_web_stays_off_until_asked_for_and_signs_out_when_turned_off(self) -> None:
+        self.assertFalse(self.ask("GET", "/api/bootstrap")[1]["photos_web"])
+        self.assertTrue(self.ask("POST", "/api/photos/web", {"enabled": True})[1]["photos_web"])
+        self.app.web.session_path.write_text("{}", encoding="utf-8")
+        self.assertEqual(self.ask("POST", "/api/photos/web", {"enabled": "no"})[0], 400)
+        self.assertTrue(self.app.web.session_path.exists())
+        self.assertFalse(self.ask("POST", "/api/photos/web", {"enabled": False})[1]["photos_web"])
+        self.assertFalse(self.app.web.session_path.exists())
+        self.assertFalse(json.loads(self.app.config_path.read_text(encoding="utf-8"))["photos_web"])
+
+    def test_settings_from_before_the_switch_keep_photos_web(self) -> None:
+        older = self.temp / "older"
+        older.mkdir()
+        (older / "config.json").write_text(json.dumps({"token": "t" * 32}), encoding="utf-8")
+        app = KiraApp(older, APP_ROOT)
+        self.addCleanup(app.close)
+        self.assertTrue(app.photos_web_enabled)
 
 
 if __name__ == "__main__":

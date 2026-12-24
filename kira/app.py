@@ -67,8 +67,13 @@ class KiraApp:
         """Whether the iPad may connect. Settings from before this was a choice keep it on."""
         return bool(self.config.get("network", True))
 
-    def save_network(self, enabled: bool) -> None:
-        self.config["network"] = enabled
+    @property
+    def photos_web_enabled(self) -> bool:
+        """Whether the experimental Photos web features show. Settings from before this was a choice keep them."""
+        return bool(self.config.get("photos_web", True))
+
+    def save_setting(self, name: str, value: object) -> None:
+        self.config[name] = value
         atomic_json_write(self.config_path, self.config)
 
     def _load_config(self) -> dict:
@@ -79,7 +84,7 @@ class KiraApp:
                     return payload
             except (OSError, json.JSONDecodeError):
                 pass
-        payload = {"token": secrets.token_urlsafe(32), "created_at": utc_now(), "network": False}
+        payload = {"token": secrets.token_urlsafe(32), "created_at": utc_now(), "network": False, "photos_web": False}
         atomic_json_write(self.config_path, payload)
         return payload
 
@@ -96,8 +101,7 @@ class KiraApp:
         if self.library.online:
             self.library.flush()
         self.library.open(path)
-        self.config["library_root"] = str(path)
-        atomic_json_write(self.config_path, self.config)
+        self.save_setting("library_root", str(path))
         return self.library.overview()
 
     def close(self) -> None:

@@ -129,6 +129,7 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "gphotos", "thumbnail"), ("GET", "HEAD"), "_h_gphotos_thumbnail", True),
     (("api", "gphotos", "video"), ("GET", "HEAD"), "_h_gphotos_video", True),
     (("api", "photos", "check"), ("POST",), "_h_photos_check", True),
+    (("api", "photos", "web"), ("POST",), "_h_photos_web", True),
     (("api", "photos", "ipad-archive"), ("POST",), "_h_ipad_archive", True),
     (("api", "photos", "ipad-auto-backup"), ("POST",), "_h_ipad_auto_backup", True),
     (("api", "photos", "upload-finals"), ("POST",), "_h_photos_upload", True),
@@ -469,7 +470,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         except OSError as exc:
             port = self.server.server_address[1]
             raise KiraError(HTTPStatus.CONFLICT, f"Another program is using port {port} on this network") from exc
-        self.app.save_network(enabled)
+        self.app.save_setting("network", enabled)
         self._bootstrap()
 
     def _h_data_folder(self, params: dict, query: dict) -> None:
@@ -1154,6 +1155,15 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_photos_check(self, params: dict, query: dict) -> None:
         self._start("photos-check", "Check what Google Photos holds", self.app.photos.check)
 
+    def _h_photos_web(self, params: dict, query: dict) -> None:
+        enabled = self._read_json().get("enabled")
+        if not isinstance(enabled, bool):
+            raise KiraError(HTTPStatus.BAD_REQUEST, "enabled must be true or false")
+        if not enabled:
+            self.app.web.disconnect()
+        self.app.save_setting("photos_web", enabled)
+        self._bootstrap()
+
     def _h_ipad_archive(self, params: dict, query: dict) -> None:
         enabled = self._read_json().get("enabled")
         if not isinstance(enabled, bool):
@@ -1272,6 +1282,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "launch": os.environ.get("KIRA_LAUNCH", ""),  # tells the desktop app this is the Kira it started
                 "network": self.server.on_network,
                 "network_fixed": self.server.network_fixed,
+                "photos_web": self.app.photos_web_enabled,
                 "version": APP_VERSION,
             }
         )

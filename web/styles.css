@@ -27,6 +27,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .hidden { display: none !important; }
 body.is-remote .desktop-only { display: none !important; }
 body.is-desktop .ipad-only { display: none !important; }
+body:not(.photos-web) .web-on, body.photos-web .web-off { display: none !important; }
 h1, h2, h3, p { margin-top: 0; }
 h1 { font-size: clamp(26px, 3.4vw, 36px); line-height: 1.08; letter-spacing: -.03em; margin-bottom: 6px; }
 h2 { font-size: 18px; line-height: 1.2; letter-spacing: -.015em; margin-bottom: 4px; }
