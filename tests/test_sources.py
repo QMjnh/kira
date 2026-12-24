@@ -23,7 +23,7 @@ from kira.main import STATIC_ROOT
 
 class SourceBrowserTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = Path(tempfile.mkdtemp(prefix="kira-test-"))
+        self.temp = Path(tempfile.mkdtemp(prefix="kira-test-")).resolve()  # Windows may shorten it
         self.library_root = self.temp / "Library"
         self.card = self.temp / "card"
         self.app = KiraApp(self.temp / "data", APP_ROOT)
