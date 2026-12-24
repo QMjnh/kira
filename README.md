@@ -155,7 +155,7 @@ G:\Kira Library\2026\2026-07 NYC\
 
 ## iPad Editing & Shortcuts
 
-On the **iPad** page, click **Turn on iPad access** (until then only your PC can open Kira), then pair your iPad once by scanning the QR code or entering the 6-digit pairing code. If Windows asks, allow Kira on private networks. Kira remembers which photos have already been sent so clicking **Send to iPad** again won't duplicate them unless you confirm a resend.
+On the **iPad** page, click **Turn on iPad access** (until then only your PC can open Kira), then pair your iPad once by scanning the QR code or entering the 6-digit pairing code. If Windows asks about Python, that is Kira: choose **Allow**, for both kinds of network if it lists two. Kira remembers which photos have already been sent so clicking **Send to iPad** again won't duplicate them unless you confirm a resend.
 
 ### Ready-made Shortcuts
 
