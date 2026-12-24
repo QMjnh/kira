@@ -290,7 +290,10 @@ class KeepAwakeTest(unittest.TestCase):
             self.assertEqual((view["state"], view["result"]), ("done", expected))
 
 
-@unittest.skipUnless(os.name == "nt" and library.av, "needs Windows, and PyAV to make a clip")
+WINDOWS_PLAYS_VIDEO = Path(os.environ.get("SystemRoot", ""), "System32", "mfplat.dll").exists()  # not every edition
+
+
+@unittest.skipUnless(WINDOWS_PLAYS_VIDEO and library.av, "needs Windows with video support, and PyAV to make a clip")
 class WindowsVideoFrameTest(TempFolderTest):
     def test_windows_supplies_an_upright_frame_without_pyav(self) -> None:
         av = library.av

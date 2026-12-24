@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -21,6 +23,7 @@ sealed class MainWindow : Form
     static readonly string PlacementFile = Path.Combine(Backend.Profile, "window.json");
 
     readonly Backend backend = new();
+    readonly Updater updater = new();
     readonly StatusView status = new() { Dock = DockStyle.Fill, BackColor = Paper };
     readonly NotifyIcon tray;
     WebView2 page;
@@ -48,6 +51,7 @@ sealed class MainWindow : Form
 
         backend.Crashed += problem => BeginInvoke(new Action(async () => await RecoverAsync(problem)));
         Shown += async (_, _) => await StartAsync("Starting Kira…");
+        Updater.CleanUp();
     }
 
     public void BringForward()
@@ -165,16 +169,51 @@ sealed class MainWindow : Form
         };
     }
 
-    void Answer(string json)
+    async void Answer(string json)
     {
-        var serializer = new JavaScriptSerializer();
-        if (serializer.DeserializeObject(json) is not Dictionary<string, object> message) return;
-        if (message.TryGetValue("type", out var type) && type as string == "pick-folder")
+        if (new JavaScriptSerializer().DeserializeObject(json) is not Dictionary<string, object> message) return;
+        message.TryGetValue("type", out var type);
+        switch (type as string)
         {
-            message.TryGetValue("start", out var start);
-            var path = FolderPicker.Show(Handle, start as string);
-            if (path != null) page?.CoreWebView2.PostWebMessageAsJson(serializer.Serialize(new { type = "folder", path }));
+            case "pick-folder":
+                message.TryGetValue("start", out var start);
+                var path = FolderPicker.Show(Handle, start as string);
+                if (path != null) Tell(new { type = "folder", path });
+                break;
+            case "find-update":
+                if (await updater.FindAsync()) Tell(new { type = "update", version = updater.Version, notes = updater.Notes });
+                break;
+            case "install-update":
+                var problem = await UpdateAsync();
+                if (problem != null) Tell(new { type = "update-failed", message = problem });
+                break;
         }
+    }
+
+    void Tell(object message) => page?.CoreWebView2?.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(message));
+
+    /// <summary>Installs the update that was found and quits. Returns what went wrong otherwise.</summary>
+    async Task<string> UpdateAsync()
+    {
+        if (updater.Version == null) return null;
+        try
+        {
+            var installer = await updater.DownloadAsync();
+            var task = await backend.RunningTaskAsync();
+            if (task != null) return $"Kira is still working on: {task}. Update when it is done.";
+            Updater.Install(installer);
+        }
+        catch (InvalidDataException)
+        {
+            return "The update arrived damaged. Try again.";
+        }
+        catch (Exception problem) when (problem is HttpRequestException or OperationCanceledException or IOException
+            or UnauthorizedAccessException or Win32Exception)
+        {
+            return $"Could not update Kira: {problem.GetBaseException().Message}";
+        }
+        Quit();
+        return null;
     }
 
     static bool IsKira(string address) => address.StartsWith(Backend.Address, StringComparison.OrdinalIgnoreCase);
@@ -219,11 +258,15 @@ sealed class MainWindow : Form
             ToolTipIcon.None);
     }
 
+    /// <summary>What the installer asks for before it replaces or removes Kira.</summary>
+    public async void AskToQuit() => await QuitAsync();
+
     async Task QuitAsync()
     {
         var task = await backend.RunningTaskAsync();
         if (task != null)
         {
+            BringForward();
             var answer = MessageBox.Show(
                 $"Kira is still working on: {task}.\n\nFiles it has finished are safe, and you can run it again later. Quit now?",
                 "Kira", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
@@ -245,6 +288,7 @@ sealed class MainWindow : Form
             quitting = true;
             tray.Dispose();
             backend.Dispose();
+            updater.Dispose();
         }
         base.Dispose(disposing);
     }

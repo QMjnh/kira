@@ -45,7 +45,19 @@ You never have to tell Kira what a file is. It matches exact bytes, capture meta
 
 ## Quick Start
 
-### 1. Install prerequisites
+### Windows app
+
+1. Download **[Kira-Setup.exe](https://github.com/QMjnh/kira/releases/latest/download/Kira-Setup.exe)** (14 MB) and open it. It needs neither Python nor administrator rights.
+2. If Windows says it protected your PC, choose **More info → Run anyway**. Kira is not signed yet, so Windows does not know it.
+3. Choose where your photos should live. Kira suggests a folder on the drive with the most free space. It's an ordinary folder you can browse even without Kira.
+4. Import from a memory card or folder. The iPad and Google are optional and can wait.
+
+Kira looks for a newer version on GitHub when it starts and offers to install it. That request says nothing about you or your photos. To remove Kira, use **Settings → Apps** in Windows. It asks whether to keep your settings, and never touches your photo library.
+
+<details>
+<summary>Run it from the source code instead</summary>
+
+#### 1. Install prerequisites
 
 - **[Python 3.11+](https://www.python.org/downloads/windows/)** (check **Add Python to PATH** on Windows)
 - **Pillow** (required for thumbnails, previews, Quick Edit, and visual/pixel matching):
@@ -59,7 +71,7 @@ pip install pillow
 - `pip install av` — thumbnails for videos Windows cannot show itself, such as iPhone HEVC clips on a PC without the HEVC extension (PyAV)
 - `pip install curl_cffi` — faster HTTP/2 & HTTP/3 transfers for Google Drive and Google Photos
 
-### 2. Run Kira
+#### 2. Run Kira
 
 Clone or download this repository, open a terminal in the folder, and run:
 
@@ -67,10 +79,7 @@ Clone or download this repository, open a terminal in the folder, and run:
 .\start-kira.ps1
 ```
 
-Kira opens the desktop dashboard at `http://127.0.0.1:8787` and asks where your photos should live, suggesting a folder on the drive with the most free space. It's an ordinary folder you can browse even without Kira. Then import from a memory card or folder. The iPad and Google are optional and can wait.
-
-<details>
-<summary>Options &amp; PowerShell script note</summary>
+Kira opens at `http://127.0.0.1:8787` in your browser.
 
 To store Kira's working data (catalog cache, thumbnails, SQLite state, settings) in a custom folder:
 
@@ -155,7 +164,7 @@ G:\Kira Library\2026\2026-07 NYC\
 
 ## iPad Editing & Shortcuts
 
-On the **iPad** page, click **Turn on iPad access** (until then only your PC can open Kira), then pair your iPad once by scanning the QR code or entering the 6-digit pairing code. If Windows asks, allow Kira on private networks. Kira remembers which photos have already been sent so clicking **Send to iPad** again won't duplicate them unless you confirm a resend.
+On the **iPad** page, click **Turn on iPad access** (until then only your PC can open Kira), then pair your iPad once by scanning the QR code or entering the 6-digit pairing code. If Windows asks about Python, that is Kira: choose **Allow**, for both kinds of network if it lists two. Kira remembers which photos have already been sent so clicking **Send to iPad** again won't duplicate them unless you confirm a resend.
 
 ### Ready-made Shortcuts
 
@@ -216,8 +225,10 @@ Without **More with Google Photos**, Kira only uploads your Finals to your timel
 
 ### Google Setup
 
+Kira comes without a Google client, so Google features need one of your own. Everything else works without it.
+
 1. Create a **Desktop app** OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the **Google Drive API** and **Photos Library API** enabled.
-2. Save the downloaded credentials JSON as `google-oauth-client.json` in Kira's data folder (`kira-data`) or next to `server.py`.
+2. Save the downloaded credentials JSON as `google-oauth-client.json` in Kira's data folder: `%LOCALAPPDATA%\Kira\data` for the Windows app, or `kira-data` when you run it from the source code. Keep that file to yourself.
 3. On the **Cloud** page, click **Connect Google Drive**, **Connect Google Photos**, or both. Each asks Google only for its own permission. For Google Photos imports, albums, exact-copy checks, and clean-up, also turn on **More with Google Photos** and click **Sign in to Photos web** (uses an isolated temporary Chrome or Edge profile). *Note: Photos web uses Google Photos' unofficial web interface; if Google changes it, OAuth uploads and Drive ZIP backups keep working.*
 
 ---

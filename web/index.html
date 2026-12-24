@@ -30,6 +30,14 @@
     </header>
 
     <main>
+      <div id="update" class="notice ok row spread wrap hidden" role="status">
+        <span id="update-text"></span>
+        <div class="row">
+          <a id="update-notes" class="quiet-button small link-button" target="_blank" rel="noopener">What's new</a>
+          <button id="update-install" class="primary-button small" type="button">Update now</button>
+        </div>
+      </div>
+
       <!-- Pairing (iPad) -->
       <section id="view-pair" class="view pair-view hidden" aria-labelledby="pair-title">
         <div class="card pair-card">
@@ -301,7 +309,7 @@
           </div>
           <div id="network-closed" class="stack hidden">
             <p>iPad access is off, so only this PC can open Kira. Turn it on to let your iPad connect over your Wi-Fi.</p>
-            <p class="muted small-text">If Windows asks, allow Kira on private networks. Use this at home or on your own hotspot, not on public Wi-Fi.</p>
+            <p class="muted small-text">If Windows asks about Python, that is Kira: choose Allow. If it lists two kinds of network, tick both, because Windows often takes home Wi-Fi for a public one. Use this at home or on your own hotspot, not on public Wi-Fi.</p>
             <div class="row"><button id="network-on" class="primary-button" type="button">Turn on iPad access</button></div>
           </div>
           <div id="network-open" class="pairing">

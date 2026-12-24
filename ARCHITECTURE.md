@@ -48,6 +48,26 @@ Run from a checkout, it uses that checkout's code and `kira-data` with the `pyth
 - **Closing the window** quits Kira, unless a task is running or iPad access is on. Then it stays in the notification area.
 - **A crashed backend** is started again. One that fails within a minute of starting is explained instead, with a way to the log.
 - **Only Kira's own page** loads in the window. Everything else, including Google sign-in, opens in the user's browser.
+- **Updates** (`Updater.cs`): the page asks the app at start and every 12 hours to compare its version with the latest GitHub release. **Update now** downloads that release's `Kira-Setup.exe`, checks it against the SHA-256 GitHub lists, and runs it with `/SILENT /RELAUNCH`. Only an installed copy looks for updates.
+- **`Kira.exe --quit`** closes the running Kira and waits for it. The installer and uninstaller call it before they touch files.
+
+### The installer
+
+```powershell
+python desktop/build.py       # writes desktop/build/Kira-Setup.exe
+python desktop/smoke_test.py  # installs, uses, updates and removes it; needs a PC without Kira
+```
+
+- `build.py` takes nothing that ships from the PC it runs on. Python's embeddable package, Pillow, pi-heif and Inno Setup are downloaded and pinned by SHA-256. To move to newer versions, change them there and in `.github/workflows/build.yml`. Use a Python version that still gets Windows builds, since that is where OpenSSL fixes come from.
+- It leaves out the parts of Python and Pillow that Kira does not use, imports every Kira module to prove it, and compiles all code ahead for a quick first start.
+- `setup.iss` installs for the current user, then has Windows compress the files (LZX): 14 MB to download, about 20 MB on disk.
+- The installer never contains a Google client, since anyone could read it out of there. It belongs in the working folder of the person who uses it, which updates leave alone.
+
+### Releasing
+
+1. Set `APP_VERSION` in `kira/__init__.py` and merge that.
+2. Push the tag, for example `git tag v1.2.3` and `git push origin v1.2.3`. GitHub Actions tests it, builds the installer and drafts a release.
+3. Read the draft and publish it. Installed copies offer it from then on.
 
 ### Tests & linting
 
@@ -114,6 +134,9 @@ ruff format .
 | `web/shortcuts/*.shortcut` | Signed Apple Shortcuts served directly to paired iPads (`Kira Import`, `Kira Photos`, `Send to Kira`, `Kira + Photos`, `Kira Cleanup`). |
 | `desktop/Program.cs`, `desktop/MainWindow.cs` | Windows app: single instance, WebView2 window, notification area, closing rules, crash recovery. |
 | `desktop/Backend.cs` | Starts and stops the backend, waits until it answers, and turns its errors into messages. |
+| `desktop/Updater.cs` | Finds, checks and starts updates. |
+| `desktop/build.py`, `desktop/setup.iss`, `desktop/smoke_test.py` | Building the Windows installer and trying it out. |
+| `.github/workflows/build.yml` | Tests and builds every change; drafts a release for a version tag. |
 | `desktop/StatusView.cs`, `desktop/FolderPicker.cs` | Starting and problem screens; the Windows folder picker behind the page's **Browse…** buttons. |
 | `scripts/build_ipad_shortcuts.py` | Generates the five unsigned `.shortcut` binary plists (sign for "anyone" before committing to `web/shortcuts/`). |
 | `scripts/migrate_old_folders.py` | One-off migration CLI converting pre-Kira photo folders into `<year>/<shoot>/` shoots with manifests. |

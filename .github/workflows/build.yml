@@ -1,0 +1,66 @@
+# Tests every change and builds the Windows installer from it.
+# Pushing a version tag such as v1.2.3 also drafts a release with that installer, to be published by hand.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      # The versions that ship, see desktop/build.py. PyAV only makes video clips for the tests.
+      - run: pip install pillow==13.0.0 pi-heif==1.4.0 av==19.1.0 ruff==0.13.3
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: python -m unittest discover -s tests
+      - run: node --test "tests/*.cjs"
+
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python desktop/build.py --release="$env:TAG"
+      - run: python desktop/smoke_test.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Kira-Setup
+          path: desktop/build/Kira-Setup.exe
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [test, installer]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Kira-Setup
+      - run: gh release create "$TAG" Kira-Setup.exe --draft --verify-tag --generate-notes --title "Kira ${TAG#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

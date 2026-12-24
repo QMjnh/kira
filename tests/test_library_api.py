@@ -106,7 +106,7 @@ class FakeWeb:
 
 class LibraryWorkflowTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = Path(tempfile.mkdtemp(prefix="kira-test-"))
+        self.temp = Path(tempfile.mkdtemp(prefix="kira-test-")).resolve()  # Windows may shorten it
         self.data = self.temp / "data"
         self.library_root = self.temp / "Library"
         self.card = self.temp / "card" / "DCIM"
