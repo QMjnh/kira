@@ -8,3 +8,5 @@ test_data_delete/
 .venv
 .test-deps/
 local-audit/
+desktop/bin/
+desktop/obj/

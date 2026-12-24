@@ -2214,11 +2214,22 @@
 
   // -- Folder browser -------------------------------------------------------------------------
 
+  // Only the Windows app has this; it shows the Windows folder picker. A browser gets Kira's own.
+  const windowsApp = window.chrome?.webview;
+  windowsApp?.addEventListener('message', ({data}) => { if (data.type === 'folder') useFolder(data.path); });
+
   document.querySelectorAll('[data-browse]').forEach((button) => button.addEventListener('click', () => {
     state.browseTarget = button.dataset.browse;
-    browse(el(state.browseTarget).value || '');
+    const start = el(state.browseTarget).value || '';
+    if (windowsApp) return windowsApp.postMessage({type: 'pick-folder', start});
+    browse(start);
     el('browse-dialog').showModal();
   }));
+
+  function useFolder(path) {
+    el(state.browseTarget).value = path;
+    el(state.browseTarget).dispatchEvent(new Event('change'));
+  }
 
   async function browse(path) {
     try {
@@ -2240,8 +2251,7 @@
     if (target) browse(target.dataset.path);
   });
   el('browse-choose').addEventListener('click', () => {
-    el(state.browseTarget).value = state.browsePath;
-    el(state.browseTarget).dispatchEvent(new Event('change'));
+    useFolder(state.browsePath);
     el('browse-dialog').close();
   });
 

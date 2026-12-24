@@ -35,6 +35,20 @@ cd kira
 | `--host` | Listen on exactly this address. Without it, Kira listens on loopback and the iPad page switches network access on and off (outside Windows it always listens on every address). |
 | `--port`, `--data-dir`, `--no-open` | Port, working folder, and whether to open the browser. |
 
+### The Windows app
+
+`desktop/` is a small .NET Framework 4.8 app (already part of Windows, so nothing extra ships) that runs the backend without a console and shows its page in a WebView2 window. Build it with the .NET SDK:
+
+```powershell
+dotnet build desktop -c Release
+```
+
+Run from a checkout, it uses that checkout's code and `kira-data` with the `pythonw` on `PATH`. Installed, it expects `python\`, `site-packages\` and `app\` next to `Kira.exe`.
+
+- **Closing the window** quits Kira, unless a task is running or iPad access is on. Then it stays in the notification area.
+- **A crashed backend** is started again. One that fails within a minute of starting is explained instead, with a way to the log.
+- **Only Kira's own page** loads in the window. Everything else, including Google sign-in, opens in the user's browser.
+
 ### Tests & linting
 
 ```powershell
@@ -98,6 +112,9 @@ ruff format .
 | `web/quick_edit.js` | Pure Quick Edit canvas geometry, aspect-ratio crop, and tone math mirrored from `kira/quick_edit.py`. |
 | `web/sha256.js` | Browser-side SHA-256 helper for uploads. |
 | `web/shortcuts/*.shortcut` | Signed Apple Shortcuts served directly to paired iPads (`Kira Import`, `Kira Photos`, `Send to Kira`, `Kira + Photos`, `Kira Cleanup`). |
+| `desktop/Program.cs`, `desktop/MainWindow.cs` | Windows app: single instance, WebView2 window, notification area, closing rules, crash recovery. |
+| `desktop/Backend.cs` | Starts and stops the backend, waits until it answers, and turns its errors into messages. |
+| `desktop/StatusView.cs`, `desktop/FolderPicker.cs` | Starting and problem screens; the Windows folder picker behind the page's **Browse…** buttons. |
 | `scripts/build_ipad_shortcuts.py` | Generates the five unsigned `.shortcut` binary plists (sign for "anyone" before committing to `web/shortcuts/`). |
 | `scripts/migrate_old_folders.py` | One-off migration CLI converting pre-Kira photo folders into `<year>/<shoot>/` shoots with manifests. |
 | `scripts/bench_google_transfers.py` | Local HTTPS WAN-physics benchmark simulating Drive v3, Photos Library API, and Photos Web RPCs. |
