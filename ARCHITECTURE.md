@@ -26,7 +26,7 @@ cd kira
 .\start-kira.ps1
 ```
 
-`start-kira.ps1` runs `python server.py --port 8787 --data-dir kira-data`. Working data (SQLite state, manifest cache, thumbnails, encrypted tokens, settings) lives in `kira-data/` (override with `-DataDir`); the photo library folder itself is chosen in the UI. A `WriterLease` (`.writer.lock`) prevents two Kira processes from sharing one data directory simultaneously.
+`start-kira.ps1` runs `python server.py --port 8787 --data-dir kira-data`. Working data (SQLite state, manifest cache, thumbnails, encrypted tokens, settings) lives in `kira-data/` (override with `-DataDir`); the photo library folder itself is chosen in the UI. A `WriterLease` (`.writer.lock`) prevents two Kira processes from sharing one data directory simultaneously, and Kira refuses to start while another one answers on its port.
 
 ### Tests & linting
 
@@ -54,7 +54,7 @@ ruff format .
 | --- | --- |
 | `server.py` | Entry-point shim running `kira.main.main()`. |
 | `kira/__init__.py` | Prepends `vendor/` to `sys.path`; defines `APP_NAME` and `APP_VERSION`. |
-| `kira/main.py` | CLI flags (`--host`, `--port`, `--data-dir`, `--no-open`), `WriterLease` acquisition, server lifecycle. |
+| `kira/main.py` | CLI flags, already-running check, `WriterLease` acquisition, server lifecycle. |
 | `kira/logs.py` | `log`, written to the console and a rotating `kira.log` (problems and milestones only). |
 | `kira/app.py` | `KiraApp`: settings, pairing secrets, and wiring for all services below. |
 | `kira/api.py` | HTTP layer: declarative `AUTHED_ROUTES` table, loopback & token auth, scoped Shortcut HMAC tokens, raw-body streaming uploads, range-capable file serving, QR pairing. |

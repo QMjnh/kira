@@ -233,7 +233,8 @@ def _sniff_extension(path: Path) -> str:
 
 class KiraHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows this option lets two programs listen on the same port, each getting some of the requests.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(self, address: tuple[str, int], app: KiraApp, static_root: Path) -> None:
         self.app = app

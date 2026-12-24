@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import http.client
+import json
 import threading
 import webbrowser
+from http import HTTPStatus
 from pathlib import Path
 
-from . import APP_VERSION, logs
+from . import APP_NAME, APP_VERSION, logs
 from .api import APP_ROOT, KiraHTTPServer, discover_local_ip
 from .app import KiraApp
 from .errors import KiraError
@@ -20,12 +23,38 @@ STATIC_ROOT = Path(__file__).resolve().parent.parent / "web"
 def build_server(host: str, port: int, data_dir: Path) -> KiraHTTPServer:
     lease = WriterLease(data_dir.resolve())
     try:
-        server = KiraHTTPServer((host, port), KiraApp(data_dir, APP_ROOT), STATIC_ROOT)
+        app = KiraApp(data_dir, APP_ROOT)
+        try:
+            server = KiraHTTPServer((host, port), app, STATIC_ROOT)
+        except OSError as exc:
+            raise KiraError(
+                HTTPStatus.CONFLICT,
+                f"Another program is using port {port}. Close it, or start Kira with --port and another number.",
+            ) from exc
         server.writer_lease = lease
         return server
     except BaseException:
         lease.close()
         raise
+
+
+def running_version(port: int) -> str | None:
+    """The version of a Kira already answering on this PC, or None.
+
+    Binding the port is not enough to tell: Windows allows it while an older Kira listens on every address.
+    """
+    # Windows takes two seconds to report a closed local port, while an open one answers at once.
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.3)
+    try:
+        connection.connect()
+        connection.sock.settimeout(3)
+        connection.request("GET", "/api/system")
+        payload = json.loads(connection.getresponse().read(4096))
+        return str(payload["version"]) if payload["name"] == APP_NAME else None
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        return None
+    finally:
+        connection.close()
 
 
 def parse_args() -> argparse.Namespace:
@@ -44,11 +73,20 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def start_server(args: argparse.Namespace) -> KiraHTTPServer:
+    version = running_version(args.port)
+    if version:
+        raise KiraError(
+            HTTPStatus.CONFLICT, f"Kira {version} is already running at http://127.0.0.1:{args.port}. Stop it first."
+        )
+    return build_server(args.host, args.port, args.data_dir)
+
+
 def main() -> None:
     args = parse_args()
     logs.start(args.data_dir / "logs")
     try:
-        server = build_server(args.host, args.port, args.data_dir)
+        server = start_server(args)
     except KiraError as exc:
         log.error("Kira could not start: %s", exc)
         raise SystemExit(1) from exc

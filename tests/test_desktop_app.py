@@ -4,18 +4,34 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from kira import library
+from kira.errors import KiraError
+from kira.main import build_server, running_version
+from kira.writer import WriterLease
 
 
 class TempFolderTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = Path(tempfile.mkdtemp(prefix="kira-app-")).resolve()
         self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
+
+
+class StartupTest(TempFolderTest):
+    def test_a_port_used_by_another_program_is_explained_and_frees_the_folder(self) -> None:
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            port = other.getsockname()[1]
+            with self.assertRaisesRegex(KiraError, f"using port {port}"):
+                build_server("127.0.0.1", port, self.temp / "data")
+        WriterLease(self.temp / "data").close()
+        self.assertIsNone(running_version(port))
 
 
 @unittest.skipUnless(os.name == "nt" and library.av, "needs Windows, and PyAV to make a clip")
