@@ -1,6 +1,6 @@
 # Kira Architecture
 
-Kira is the connector between the tools a photographer already uses: camera cards, Lightroom and Apple Photos on the iPad, desktop editors, Google Photos, and Google Drive. It is written in Python (stdlib HTTP server + Pillow + SQLite) with a zero-build static browser UI (`web/`). It runs on the desktop, files everything into one folder-per-shoot library on disk, serves a web UI to both the desktop and a paired iPad over LAN, and syncs to Google Drive and Google Photos.
+Kira is the connector between the tools a photographer already uses: camera cards, Lightroom and Apple Photos on a phone or tablet, desktop editors, Google Photos, and Google Drive. It is written in Python (stdlib HTTP server + Pillow + SQLite) with a zero-build static browser UI (`web/`). It runs on the desktop, files everything into one folder-per-shoot library on disk, serves a web UI to both the desktop and a paired device over LAN, and syncs to Google Drive and Google Photos.
 
 This document is for contributors and anyone working on the code. For usage and setup, see [`README.md`](README.md).
 
@@ -32,12 +32,12 @@ cd kira
 | --- | --- |
 | `--installed` | For the desktop app: working data in `%LOCALAPPDATA%\Kira\data` and logs in `%LOCALAPPDATA%\Kira\logs`, since updates replace the program folder. First run can adopt an older copy's `kira-data` in place (`data-folder.json` remembers it); if that folder is later missing, Kira stops with an error rather than starting empty. |
 | `--stop-with-stdin` | Stop cleanly when standard input closes, so the backend never outlives the app that started it. |
-| `--host` | Listen on exactly this address. Without it, Kira listens on loopback and the iPad page switches network access on and off (outside Windows it always listens on every address). |
+| `--host` | Listen on exactly this address. Without it, Kira listens on loopback and the Mobile page switches network access on and off (outside Windows it always listens on every address). |
 | `--port`, `--data-dir`, `--no-open` | Port, working folder, and whether to open the browser. |
 
 ### The Windows app
 
-`desktop/` is a small .NET Framework 4.8 app (already part of Windows, so nothing extra ships) that runs the backend without a console and shows its page in a WebView2 window. Build it with the .NET SDK:
+`desktop/` is a small .NET Framework 4.8 app that runs the backend without a console and shows its page in a WebView2 window. Build it with the .NET SDK:
 
 ```powershell
 dotnet build desktop -c Release
@@ -45,7 +45,7 @@ dotnet build desktop -c Release
 
 Run from a checkout, it uses that checkout's code and `kira-data` with the `pythonw` on `PATH`. Installed, it expects `python\`, `site-packages\` and `app\` next to `Kira.exe`.
 
-- **Closing the window** quits Kira, unless a task is running or iPad access is on. Then it stays in the notification area.
+- **Closing the window** quits Kira, unless a task is running or mobile access is on. Then it stays in the notification area.
 - **A crashed backend** is started again. One that fails within a minute of starting is explained instead, with a way to the log.
 - **Only Kira's own page** loads in the window. Everything else, including Google sign-in, opens in the user's browser.
 - **Updates** (`Updater.cs`): the page asks the app at start and every 12 hours to compare its version with the latest GitHub release. **Update now** downloads that release's `Kira-Setup.exe`, checks it against the SHA-256 GitHub lists, and runs it with `/SILENT /RELAUNCH`. Only an installed copy looks for updates.
@@ -59,9 +59,9 @@ python desktop/smoke_test.py  # installs, uses, updates and removes it; needs a 
 ```
 
 - `build.py` takes nothing that ships from the PC it runs on. Python's embeddable package, Pillow, pi-heif and Inno Setup are downloaded and pinned by SHA-256. To move to newer versions, change them there and in `.github/workflows/build.yml`. Use a Python version that still gets Windows builds, since that is where OpenSSL fixes come from.
-- It leaves out the parts of Python and Pillow that Kira does not use, imports every Kira module to prove it, and compiles all code ahead for a quick first start.
-- `setup.iss` installs for the current user, then has Windows compress the files (LZX): 14 MB to download, about 20 MB on disk.
-- The installer never contains a Google client, since anyone could read it out of there. It belongs in the working folder of the person who uses it, which updates leave alone.
+- It leaves out the parts of Python and Pillow that Kira does not use, imports every Kira module, and compiles all code ahead of time.
+- `setup.iss` installs for the current user, then has Windows compress the files (LZX).
+- The installer never contains a Google client. Put `google-oauth-client.json` in the working folder, which updates leave alone.
 
 ### Releasing
 
@@ -114,6 +114,7 @@ ruff format .
 | `kira/gphotos.py` | Google Photos sync: presence checks (base64 SHA-1), Final uploads via official API, managed private album reconciliation (**★ All Finals** & **Finals · Shoot**), Clean up plan/apply (Archive), and optional automatic smaller-iPad-edit archiving. |
 | `kira/gpindex.py` | Google Photos metadata index: scans without downloading originals, multi-stage library matching (links → exact hashes → name + capture time), **Skip** state, bounded parallel grid downloader (photos, standalone videos, Live Photos), and desktop-only streaming video proxy. |
 | `kira/sources.py` | Finding memory cards; Local drives browser: parallel hashing of external folders/cards, cross-drive duplicate detection, `_trash` duplicate shortcuts on cards, moving library-duplicate files on the library drive into library trash. |
+| `kira/sync.py` | `SyncCenter`: **Check everything** (every place in parallel, read-only) and **Sync now** (the chosen steps in order, through the same tasks as the other pages). |
 | `kira/google_auth.py` | OAuth for Drive (`drive.file`) and Photos (append-only), consented to one at a time and kept in one DPAPI-encrypted token; retry helpers. |
 | `kira/google_photos_web.py` | Unofficial Google Photos web client wrapper (`gpwc`): library listing, item details, hash lookups, album reconciliation, and Archive. |
 | `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
@@ -125,13 +126,14 @@ ruff format .
 
 | Path | Responsibility |
 | --- | --- |
-| `web/index.html`, `web/styles.css` | Single-page desktop + iPad UI layout and styling. |
-| `web/app.js` | Application state, routing, views (Library, Shoot, Import, Local drives, Review, Recently received, iPad, Cloud), viewers, and keyboard handling. |
-| `web/shoot.js` | Pure shoot filtering, sorting, and navigation helpers. |
+| `web/index.html`, `web/styles.css` | Single-page desktop + mobile UI layout and styling. |
+| `web/app.js` | Application state, routing, views (Library, Sync, Shoot, Import, Local drives, Review, Recently received, Mobile, Cloud), viewers, and keyboard handling. |
+| `web/shoot.js` | Pure shoot filtering, sorting, and navigation helpers; formatting of counts and sizes. |
+| `web/sync.js` | Pure wording of the Sync page: turns the facts of a check into rows, steps, and a headline. |
 | `web/compare.js` | Pure side-by-side comparison layout, zoom/pan clamping, and 2-up slot helpers. |
 | `web/quick_edit.js` | Pure Quick Edit canvas geometry, aspect-ratio crop, and tone math mirrored from `kira/quick_edit.py`. |
 | `web/sha256.js` | Browser-side SHA-256 helper for uploads. |
-| `web/shortcuts/*.shortcut` | Signed Apple Shortcuts served directly to paired iPads (`Kira Import`, `Kira Photos`, `Send to Kira`, `Kira + Photos`, `Kira Cleanup`). |
+| `web/shortcuts/*.shortcut` | Signed Apple Shortcuts served directly to paired devices (`Kira Import`, `Kira Photos`, `Send to Kira`, `Kira + Photos`, `Kira Cleanup`). |
 | `desktop/Program.cs`, `desktop/MainWindow.cs` | Windows app: single instance, WebView2 window, notification area, closing rules, crash recovery. |
 | `desktop/Backend.cs` | Starts and stops the backend, waits until it answers, and turns its errors into messages. |
 | `desktop/Updater.cs` | Finds, checks and starts updates. |
@@ -170,7 +172,7 @@ Every ingest path (card/folder import, browser drag-and-drop, iPad upload, Googl
 
 ---
 
-## iPad Round Trip
+## Mobile Round Trip
 
 All Shortcut endpoints use path-scoped HMAC tokens derived from the paired device token (`_shortcut_token`), so a saved Share Sheet shortcut can only call its own endpoint.
 
@@ -201,6 +203,17 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 - **iPad auto-backup (`ipad_auto_backup`)** is a per-library setting enforced even when Photos web is disconnected. It excludes iPad edits from PC uploads while keeping them eligible for exact-hash matching and private album sync, preserves earlier album entries while an edit is pending, forces `exact` mode for `Kira Cleanup`, and holds unpinned ≤ 2048 px exports of > 2048 px originals.
 - **Automatic smaller-iPad-edit archiving** is a separate opt-in per library and web account. Triggered during the 10-minute session check, it archives an earlier ≤ 2048 px Kira upload only after re-verifying the account, timestamps, visibility, non-favorite status, upload description, local preview match, and presence of both exact Google matches. It never uploads, deletes, or edits albums.
 
+### Check everything & Sync now (`kira/sync.py`)
+
+- `POST /api/sync/check` starts a `sync-check` task that looks at the library folder, plugged-in drives, Drive, and Google Photos on separate threads. Each area stores plain facts, or an `error` that leaves the others alone. `GET /api/sync` returns the facts so far, what each area is busy with, and the outcome of the last run. Nothing is kept across restarts.
+- A check changes no photo, album, or queue. It does update Kira's own index: `DriveBackup.check` forgets ZIPs that Drive no longer holds, and the lookup of Finals and the scan refresh the Google Photos tables.
+- A check must stay quick on a large library, so it never reads photos to find something out. Phone photos without a copy in Google Photos come from the scan's matches (`GooglePhotosIndex.phone_without_copy`). Proving it byte for byte is left to **Check for exact copies**, which has to read every phone photo once.
+- `Library.folder_changes` compares directory listings with the manifests, and `rescan` does the filing. Both share `_shoot_files` and `_untracked`, so they agree on what a change is.
+- `PhotosSync.check_finals` and `upload_finals` share `_upload_plan` and `_album_plan`, for the same reason.
+- `POST /api/sync/run` takes the chosen steps and runs them in the order of `STEPS`: arrivals (`card`, `folders`, `restore`), then `ipad`, then backups and uploads. Steps start the ordinary tasks (`KiraApp.start_*`) and wait with `TaskRunner.follow`, so their conflicts still apply. `drive-check` and `drive-backup` exclude each other because a check would take a ZIP that is being replaced for one changed outside Kira.
+- After a run Kira looks again, except at what the run just verified (Drive's checksums) and at the slow timeline scan. A stopped check or run discards its facts rather than showing half a result.
+- The iPad's facts come from the outbox and are recomputed for every request. `ipad_seen_at` records, to the minute, when a paired device last made a request.
+
 ### HTTP transport (`kira/http_pool.py`)
 
 - Prefers native `curl_cffi` (HTTP/2 by default; set `KIRA_HTTP3=1` for HTTP/3 QUIC) to run TLS and framing outside Python's GIL.
@@ -211,9 +224,9 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 
 ## Security & Authentication
 
-### Desktop & iPad pairing
+### Desktop & mobile pairing
 
-- On Windows, `KiraHTTPServer` listens on `127.0.0.1` and, while iPad access is on, a second listener on `0.0.0.0` shares its app and port (`POST /api/network`, saved as `network` in `config.json`). Switching never interrupts the desktop UI, and requests on connections left open by the iPad are refused once it is off. New installs start off; a `config.json` without the key keeps it on.
+- On Windows, `KiraHTTPServer` listens on `127.0.0.1` and, while mobile access is on, a second listener on `0.0.0.0` shares its app and port (`POST /api/network`, saved as `network` in `config.json`). Switching never interrupts the desktop UI, and requests on connections left open by the device are refused once it is off. New installs start off; a `config.json` without the key keeps it on.
 - Desktop-only routes (`requires_local=True` in `AUTHED_ROUTES`) reject non-loopback clients.
 - Pairing presents a one-time QR secret or 6-digit code and returns a persistent device token supplied via `X-Kira-Token` (or `token` query parameter).
 - Shortcuts receive path-scoped HMAC tokens (`_shortcut_token`) rather than the master device token.

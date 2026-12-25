@@ -22,12 +22,13 @@ from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
 
+from .archives import CARD_FOLDERS
 from .errors import KiraError
 from .library import SKIPPED_SOURCE_DIRS, TRASH_DIR, Library
 from .media import RAW_EXTENSIONS, natural_key, resolve_directory, sha256_file, utc_now
 from .metadata import file_kind
 from .tasks import ordered_parallel
-from .winshell import REMOVABLE_DRIVE, Guid, com_call, drives, guid
+from .winshell import FIXED_DRIVE, REMOVABLE_DRIVE, Guid, com_call, drives, guid
 
 SCAN_WORKERS = 6
 LINKS_DIR = "_trash"
@@ -45,6 +46,16 @@ def camera_cards() -> list[dict]:
         {"path": root, "name": f"{label or 'Memory card'} ({root[:2]})"}
         for root, label in drives(REMOVABLE_DRIVE).items()
         if os.path.isdir(os.path.join(root, "DCIM"))
+    ]
+
+
+def backup_drives() -> list[dict]:
+    """Connected drives with shoot ZIPs from Kira at their root. An external disk counts as a fixed drive."""
+    return [
+        {"path": root, "name": f"{label or 'Drive'} ({root[:2]})", "all_jpegs": all_jpegs}
+        for root, label in {**drives(REMOVABLE_DRIVE), **drives(FIXED_DRIVE)}.items()
+        for all_jpegs, folder in CARD_FOLDERS.items()
+        if os.path.isdir(os.path.join(root, folder))
     ]
 
 

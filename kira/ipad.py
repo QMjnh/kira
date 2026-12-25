@@ -1,10 +1,10 @@
-"""The iPad round trip over local Wi-Fi, driven by two iOS Shortcuts.
+"""The mobile round trip over local Wi-Fi, driven by two iOS Shortcuts.
 
-* **Send to iPad** queues originals. Kira Photos saves to Apple Photos and
+* **Send to mobile** queues originals. Kira Photos saves to Apple Photos and
   Kira Import imports directly into Lightroom. Each confirms one file at a time.
 * **Send to Kira** (Lightroom > Share > Share to...) uploads finished exports.
   Kira files each one as an edit of its original. Matching only has to consider
-  the photos that were sent to the iPad, so it is close to certain.
+  the photos that were sent to the device, so it is close to certain.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from pathlib import Path
 from PIL import Image
 
 from .errors import KiraError
-from .library import Library, format_group
+from .library import Library, format_group, is_to_edit
 from .media import safe_filename, sha256_file, utc_now
 
 HINT_DAYS = 60
@@ -178,7 +178,7 @@ class Outbox:
         if mode not in {"exact", "fast"}:
             raise KiraError(HTTPStatus.BAD_REQUEST, "Mode must be 'exact' or 'fast'")
         if mode == "fast" and self.library.ipad_auto_backup:
-            raise KiraError(HTTPStatus.CONFLICT, "iPad auto-backup uses exact files for Google Photos matching.")
+            raise KiraError(HTTPStatus.CONFLICT, "Mobile auto-backup uses exact files for Google Photos matching.")
         self.state.set("ipad_replace_mode", mode)
         return mode
 
@@ -230,6 +230,26 @@ class Outbox:
                 )
                 queued += 1
         return {"queued": queued, "skipped": skipped, "on_ipad": on_ipad, "waiting": len(self.items("waiting"))}
+
+    def to_send(self) -> dict[str, list[str]]:
+        """Photos marked To edit that have no edit yet and were never queued for the iPad, by shoot."""
+        with self.library.lock:
+            queued = {row["photo_id"] for row in self.state.execute("SELECT photo_id FROM outbox")}
+            found = {}
+            for shoot in self.library.shoots.values():
+                photos = [
+                    photo["id"]
+                    for photo in shoot["photos"].values()
+                    if is_to_edit(photo)
+                    and photo["id"] not in queued
+                    and not photo.get("rejected")
+                    and photo.get("kind") != "video"
+                    and not any(record["role"] == "edit" for record in photo["files"])
+                    and self._pick(photo, "raw")
+                ]
+                if photos:
+                    found[shoot["id"]] = photos
+            return found
 
     def items(self, state: str | None = None) -> list[dict]:
         sql = "SELECT * FROM outbox WHERE state!='cleared'"
@@ -708,7 +728,7 @@ class Outbox:
     def replacement(self, item_id: str, target: str, status: str = "") -> dict:
         item = self.replacement_candidates().get(item_id)
         if not item or item["target"] != target:
-            raise KiraError(HTTPStatus.CONFLICT, "This edit changed. Refresh the iPad page.")
+            raise KiraError(HTTPStatus.CONFLICT, "This edit changed. Refresh the Mobile page.")
         if status:
             if status not in {"checking", "missing", "ambiguous", "changed", "saved", "verified", "present", "failed"}:
                 raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid replacement status")

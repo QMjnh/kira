@@ -512,7 +512,7 @@ class GooglePhotosWebService:
             return []
         with self._client() as (client, payloads):
             if client.global_data.get("oPEP7c") != account:
-                raise GooglePhotosWebError("Google Photos account changed. Check the iPad archive setting.")
+                raise GooglePhotosWebError("Google Photos account changed. Check the mobile archive setting.")
             requests = {
                 item["media_key"]: payloads.GetItemInfo(item["media_key"])
                 for pair in pairs

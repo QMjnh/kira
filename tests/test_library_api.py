@@ -1409,7 +1409,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertEqual(status["pending_bytes"], original.stat().st_size + edit.stat().st_size)
         saved = self.temp / "saved.zip"
 
-        def upload(path, name, parent, digest):
+        def upload(path, name, parent, digest, task=None):
             self.assertEqual((name, parent), ("Drive.zip", "folder:2026"))
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
             shutil.copyfile(path, saved)
@@ -1436,7 +1436,7 @@ class LibraryWorkflowTest(unittest.TestCase):
             self.assertEqual(len(drive.backup()["failed"]), 1)
         self.assertEqual(drive.status()["pending"], 1)
 
-        def update(path, size, name, parent, digest, previous):
+        def update(path, size, name, parent, digest, previous, task=None):
             self.assertEqual(previous["file_id"], "zip-id")
             return upload(path, name, parent, digest)
 

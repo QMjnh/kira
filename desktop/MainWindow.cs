@@ -254,7 +254,7 @@ sealed class MainWindow : Form
             "Kira is still running",
             task != null
                 ? $"Still working on: {task}. Click here to open Kira."
-                : "Your iPad can still send and receive photos. To stop, right-click the Kira icon and choose Quit.",
+                : "Your phone or tablet can still send and receive photos. To stop, right-click the Kira icon and choose Quit.",
             ToolTipIcon.None);
     }
 

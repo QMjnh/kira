@@ -22,6 +22,7 @@ import threading
 import time
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from io import BytesIO
 from pathlib import Path
@@ -40,6 +41,7 @@ from .tasks import ordered_parallel
 LIBRARY_API = "https://photoslibrary.googleapis.com/v1"
 PHOTOS_UPLOAD_WORKERS = 10
 BATCH_CREATE_SIZE = 50
+INDEXING_HOURS = 1  # how long a new upload may take to show up in the web client
 UPLOADABLE = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".webp", ".tif", ".tiff", ".gif", ".avif"}
 CLEANUP_REASONS = {
     "edit": "Edit that is not the Final",
@@ -211,6 +213,34 @@ class PhotosSync:
             )
         return matches
 
+    def check_finals(self, task=None) -> dict:
+        """What ``upload_finals`` would do, found without uploading or touching an album."""
+        entries, skipped = self._eligible_finals()
+        connected = self.web.status().get("connected")
+        matches = self._match_finals(entries, task) if connected else None
+        todo, waiting = self._upload_plan(entries, matches)
+        report = {
+            "finals": len(entries),
+            "pending": len(todo),
+            "waiting_for_ipad": len(waiting),
+            "unsupported": len(skipped),
+            "indexing": 0,
+            "unconfirmed": 0,
+            "albums": 0,
+        }
+        if connected:
+            expected = {r["sha256"] for _, _, r in [*todo, *waiting]}.union(matches)
+            absent = {r["sha256"] for _, _, r in entries} - expected
+            # Kira uploaded or saw these before. Google takes a while to show the newest.
+            since = (datetime.now(UTC) - timedelta(hours=INDEXING_HOURS)).replace(microsecond=0).isoformat()
+            recent = self.state.execute("SELECT sha256 FROM gphotos_uploads WHERE uploaded_at>=?", (since,))
+            report["indexing"] = len(absent.intersection(row["sha256"] for row in recent))
+            report["unconfirmed"] = len(absent) - report["indexing"]
+            for album in self._album_plan(entries, matches, prune=not absent):
+                desired, managed = set(album["desired"]), set(album["previous"].get("keys", []))
+                report["albums"] += bool(desired - managed or (album["prune"] and managed - desired))
+        return report
+
     def upload_finals(self, task=None, shoot_id: str | None = None) -> dict:
         root = self.library._require_online()
         entries, skipped = self._eligible_finals(shoot_id)
@@ -252,7 +282,8 @@ class PhotosSync:
         self._sync_albums(current, matches, report, task, shoot_id, prune=not unresolved and not report["failed"])
         return report
 
-    def _sync_albums(self, entries, matches, report, task, shoot_id, *, prune: bool) -> None:
+    def _album_plan(self, entries, matches, shoot_id=None, *, prune: bool) -> list[dict]:
+        """Every album Kira manages, with the Finals it should hold and those Kira last put there."""
         with self.library.lock:
             shoots = list(self.library.shoots.values())
             names = Counter(s["name"].casefold() for s in shoots)
@@ -274,7 +305,7 @@ class PhotosSync:
                 ):
                     incomplete.update(("all", shoot["id"]))
             if not shoots:
-                return
+                return []
         # A delayed iPad backup must not remove the last version from its albums.
         # Keep only that photo's previous managed memberships, so other Finals can still change.
         keep = set()
@@ -294,9 +325,8 @@ class PhotosSync:
             if keep
             else set()
         )
-        for i, (key, (title, desired)) in enumerate(targets.items()):
-            if task and task.cancelled.is_set():
-                break
+        plan = []
+        for key, (title, desired) in targets.items():
             state_key = f"final_album:{self.library.root}:{key}"
             previous = json.loads(self.state.get(state_key) or "{}")
             remove = prune and key not in incomplete and not (shoot_id and key == "all")
@@ -305,21 +335,39 @@ class PhotosSync:
                 previous["keys"] = sorted(set(previous["keys"]) - held)
             if not desired and (not previous.get("keys") or not remove):
                 continue
-            if task:
-                task.progress(i, len(targets), title)
-            try:
-                result = self.web.sync_final_album(title, desired, previous, prune=remove)
-            except GoogleError as exc:
-                report["failed"].append({"file": title, "error": str(exc)})
-                continue
-            self.state.set(
-                state_key, json.dumps({"album": result["album"], "keys": sorted(held.union(result["keys"]))})
+            plan.append(
+                {
+                    "title": title,
+                    "desired": desired,
+                    "previous": previous,
+                    "held": held,
+                    "prune": remove,
+                    "state_key": state_key,
+                }
             )
+        return plan
+
+    def _sync_albums(self, entries, matches, report, task, shoot_id, *, prune: bool) -> None:
+        plan = self._album_plan(entries, matches, shoot_id, prune=prune)
+        for i, album in enumerate(plan):
+            if task and task.cancelled.is_set():
+                break
+            if task:
+                task.progress(i, len(plan), album["title"])
+            try:
+                result = self.web.sync_final_album(
+                    album["title"], album["desired"], album["previous"], prune=album["prune"]
+                )
+            except GoogleError as exc:
+                report["failed"].append({"file": album["title"], "error": str(exc)})
+                continue
+            keys = sorted(album["held"].union(result["keys"]))
+            self.state.set(album["state_key"], json.dumps({"album": result["album"], "keys": keys}))
             report["albums"] += 1
             report["added"] += result["added"]
             report["removed"] += result["removed"]
         if task:
-            task.progress(len(targets), len(targets), "")
+            task.progress(len(plan), len(plan), "")
 
     def _upload_new(self, todo, report, task) -> None:
         fatal = threading.Event()

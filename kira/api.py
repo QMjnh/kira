@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import qrcode
 import qrcode.image.svg
 
-from . import APP_NAME, APP_VERSION, archives
+from . import APP_NAME, APP_VERSION
 from .app import KiraApp, suggested_library
 from .errors import KiraError
 from .google_auth import SERVICES, GoogleError
@@ -88,6 +88,9 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "source", "trash-copies"), ("POST",), "_h_source_trash_copies", True),
     (("api", "trash"), ("GET",), "_h_trash", True),
     (("api", "trash", "empty"), ("POST",), "_h_trash_empty", True),
+    (("api", "sync"), ("GET",), "_h_sync", True),
+    (("api", "sync", "check"), ("POST",), "_h_sync_check", True),
+    (("api", "sync", "run"), ("POST",), "_h_sync_run", True),
     (("api", "tasks"), ("GET",), "_h_tasks", False),
     (("api", "tasks", "{task_id}"), ("GET",), "_h_task", False),
     (("api", "tasks", "{task_id}", "cancel"), ("POST",), "_h_task_cancel", True),
@@ -146,6 +149,7 @@ STATIC_PATHS = {
     "/index.html",
     "/app.js",
     "/shoot.js",
+    "/sync.js",
     "/compare.js",
     "/quick_edit.js",
     "/sha256.js",
@@ -383,7 +387,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         try:
             if not self.server.accepting:  # a connection the iPad kept open after access was switched off
                 self.close_connection = True
-                raise KiraError(HTTPStatus.SERVICE_UNAVAILABLE, "iPad access is turned off on the desktop")
+                raise KiraError(HTTPStatus.SERVICE_UNAVAILABLE, "Mobile access is turned off on the desktop")
             if path == "/" and method == "GET" and "state" in query and ("code" in query or "error" in query):
                 self._google_oauth_callback(query)
                 return
@@ -404,6 +408,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._require_auth(query)
+            if not self._is_loopback():
+                self.app.note_ipad()
             segments = [unquote(segment) for segment in path.strip("/").split("/")]
 
             seen_methods: set[str] = set()
@@ -732,6 +738,17 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             raise KiraError(HTTPStatus.BAD_REQUEST, "Emptying the trash needs confirm: true")
         self._send_json(self.app.library.empty_trash())
 
+    # -- Sync -----------------------------------------------------------------------
+
+    def _h_sync(self, params: dict, query: dict) -> None:
+        self._send_json(self.app.sync.view())
+
+    def _h_sync_check(self, params: dict, query: dict) -> None:
+        self._started(self.app.sync.start_check)
+
+    def _h_sync_run(self, params: dict, query: dict) -> None:
+        self._send_json(self.app.sync.start_run(self._read_json().get("steps")), status=HTTPStatus.ACCEPTED)
+
     # -- Tasks ----------------------------------------------------------------------
 
     def _h_tasks(self, params: dict, query: dict) -> None:
@@ -1055,37 +1072,22 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_web_session_delete(self, params: dict, query: dict) -> None:
         self._send_json(self.app.web.disconnect())
 
-    def _start(self, kind: str, title: str, work) -> None:
+    def _started(self, start) -> None:
         self._discard_optional_body()
-        self._send_json(self.app.tasks.start(kind, title, work), status=HTTPStatus.ACCEPTED)
+        self._send_json(start(), status=HTTPStatus.ACCEPTED)
 
     def _h_backup_run(self, params: dict, query: dict) -> None:
-        self._discard_optional_body()
-        task = self.app.tasks.start(
-            "drive-backup", "Back up shoot ZIPs to Google Drive", self.app.drive.backup, conflicts=("drive-restore",)
-        )
-        self._send_json(task, status=HTTPStatus.ACCEPTED)
+        self._started(self.app.start_drive_backup)
 
     def _h_backup_card(self, params: dict, query: dict) -> None:
         body = self._read_json()
         folder = Path(str(body.get("folder", "")).strip())
         if not folder.is_absolute() or not folder.is_dir():
             raise KiraError(HTTPStatus.BAD_REQUEST, "Choose a connected card or folder.")
-        all_jpegs = body.get("all_jpegs") is True
-        task = self.app.tasks.start(
-            "card-backup",
-            "Save shoot ZIPs to card",
-            lambda task: archives.export_card(self.app.library, folder, all_jpegs, task),
-            conflicts=("card-backup",),
-        )
-        self._send_json(task, status=HTTPStatus.ACCEPTED)
+        self._send_json(self.app.start_card_backup(folder, body.get("all_jpegs") is True), status=HTTPStatus.ACCEPTED)
 
     def _h_backup_restore(self, params: dict, query: dict) -> None:
-        self._discard_optional_body()
-        task = self.app.tasks.start(
-            "drive-restore", "Restore missing files from Drive", self.app.drive.restore, conflicts=("drive-backup",)
-        )
-        self._send_json(task, status=HTTPStatus.ACCEPTED)
+        self._started(self.app.start_drive_restore)
 
     def _h_gphotos_index(self, params: dict, query: dict) -> None:
         self._send_json(
@@ -1121,14 +1123,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
 
     def _h_gphotos_scan(self, params: dict, query: dict) -> None:
-        self._discard_optional_body()
-        task = self.app.tasks.start(
-            "gphotos-scan",
-            "Compare Google Photos with the library",
-            self.app.gphotos_index.scan,
-            conflicts=("gphotos-import",),
-        )
-        self._send_json(task, status=HTTPStatus.ACCEPTED)
+        self._started(self.app.start_gphotos_scan)
 
     def _h_gphotos_skip(self, params: dict, query: dict) -> None:
         body = self._read_json()
@@ -1163,7 +1158,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._send_json(task, status=HTTPStatus.ACCEPTED)
 
     def _h_photos_check(self, params: dict, query: dict) -> None:
-        self._start("photos-check", "Check what Google Photos holds", self.app.photos.check)
+        check = self.app.photos.check
+        self._started(lambda: self.app.tasks.start("photos-check", "Check what Google Photos holds", check))
 
     def _h_photos_web(self, params: dict, query: dict) -> None:
         enabled = self._read_json().get("enabled")
@@ -1177,7 +1173,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_ipad_archive(self, params: dict, query: dict) -> None:
         enabled = self._read_json().get("enabled")
         if not isinstance(enabled, bool):
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose whether to archive smaller iPad edits.")
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose whether to archive smaller mobile edits.")
         self.app.photos.set_ipad_archive(enabled)
         if enabled:
             self.app.check_ipad_backups()
@@ -1186,7 +1182,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_ipad_auto_backup(self, params: dict, query: dict) -> None:
         enabled = self._read_json().get("enabled")
         if not isinstance(enabled, bool):
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose who backs up iPad edits.")
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose who backs up mobile edits.")
         with self.app.tasks.lock:
             if any(t.kind == "photos-upload" and t.state == "running" for t in self.app.tasks.tasks.values()):
                 raise KiraError(HTTPStatus.CONFLICT, "Wait for the current Google Photos upload to finish.")
@@ -1194,10 +1190,11 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"enabled": enabled})
 
     def _h_photos_upload(self, params: dict, query: dict) -> None:
-        self._start("photos-upload", "Sync Finals with Google Photos", self.app.photos.upload_finals)
+        self._started(self.app.start_finals_sync)
 
     def _h_cleanup_plan(self, params: dict, query: dict) -> None:
-        self._start("photos-cleanup-plan", "Find copies to hide in Google Photos", self.app.photos.cleanup_plan)
+        plan = self.app.photos.cleanup_plan
+        self._started(lambda: self.app.tasks.start("photos-cleanup-plan", "Find copies to hide in Google Photos", plan))
 
     def _h_cleanup_get(self, params: dict, query: dict) -> None:
         self._send_json(json.loads(self.app.library.state.get("gphotos_cleanup_plan") or '{"items": []}'))

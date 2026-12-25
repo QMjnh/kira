@@ -19,10 +19,11 @@
         </a>
         <nav id="nav" class="nav hidden" aria-label="Sections">
           <a href="#library" data-view="library">Library</a>
+          <a href="#sync" data-view="sync" class="desktop-only">Sync <span id="sync-badge" class="badge warn hidden" title="Found by the last check"></span></a>
           <a href="#import" data-view="import" class="desktop-only">Import <span id="gphotos-badge" class="badge warn hidden" title="Google Photos items missing from the library"></span></a>
           <a href="#drives" data-view="drives" class="desktop-only">Local drives</a>
           <a href="#review" data-view="review">Review <span id="review-badge" class="badge hidden"></span></a>
-          <a href="#ipad" data-view="ipad">iPad <span id="ipad-badge" class="badge hidden"></span></a>
+          <a href="#ipad" data-view="ipad">Mobile <span id="ipad-badge" class="badge hidden"></span></a>
           <a href="#cloud" data-view="cloud" class="desktop-only">Cloud <span id="cloud-badge" class="badge warn hidden"></span></a>
         </nav>
         <div id="connection-state" class="connection-state"><span></span>Connecting…</div>
@@ -44,7 +45,7 @@
           <img class="pair-brand" src="/media/kira_light.png" alt="Kira" width="128" height="64">
           <div class="eyebrow">Connect this device</div>
           <h1 id="pair-title">Pair with your desktop</h1>
-          <p>Enter the six-digit code shown on the iPad page of Kira on your desktop.</p>
+          <p>Enter the six-digit code shown on the Mobile page of Kira on your desktop.</p>
           <form id="pair-form" class="stack">
             <label for="pair-code">Pairing code</label>
             <input id="pair-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required>
@@ -59,7 +60,7 @@
         <div class="card narrow">
           <div class="eyebrow">Welcome to Kira</div>
           <h1 id="setup-title">Where should your photos live?</h1>
-          <p>Kira copies every photo and every edit here, one folder per shoot. It's an ordinary folder you can open without Kira.</p>
+          <p>Kira copies every photo and every edit here, one folder per shoot.</p>
           <form id="setup-form" class="stack">
             <label for="setup-path">Library folder</label>
             <div class="row">
@@ -92,11 +93,12 @@
           <div>
             <h1>Library</h1>
             <p id="library-root" class="muted"></p>
-            <a href="#received">Recently received from iPad</a>
+            <a href="#received">Recently received</a>
           </div>
           <div class="row desktop-only">
             <button id="empty-trash" class="quiet-button hidden" type="button">Empty trash</button>
             <button id="new-shoot" class="quiet-button" type="button">New shoot</button>
+            <a class="quiet-button link-button" href="#sync/check" title="Check your shoot folders, cards, mobile, Google Drive and Google Photos">Check everything</a>
             <a class="primary-button link-button" href="#import">Import photos</a>
           </div>
         </div>
@@ -104,13 +106,33 @@
           <div class="row spread"><h2>Get started</h2><button id="next-steps-hide" class="quiet-button small" type="button">Hide</button></div>
           <ol class="steps">
             <li data-step="import"><a href="#import">Import your first photos</a><span class="muted small-text">From a memory card or any folder. Kira copies them and leaves the originals where they are.</span></li>
-            <li data-step="ipad"><a href="#ipad">Connect your iPad</a><span class="muted small-text">Optional. Edit photos there and send them back over your Wi-Fi.</span></li>
+            <li data-step="ipad"><a href="#ipad">Connect a phone or tablet</a><span class="muted small-text">Optional. Edit photos there and send them back over your Wi-Fi.</span></li>
             <li data-step="cloud"><a href="#cloud">Back up to Google</a><span class="muted small-text">Optional. Keep your finished photos in Google Drive or Google Photos too.</span></li>
           </ol>
         </div>
         <p id="library-offline" class="notice warn hidden">The library drive is not connected. You can browse previews; imports and changes wait until it's back.</p>
         <div id="shoot-grid" class="shoot-grid"></div>
         <p id="library-empty" class="empty hidden">No shoots yet. <a href="#import">Import photos</a> from a memory card or any folder to start.</p>
+      </section>
+
+      <!-- Sync: every place at once -->
+      <section id="view-sync" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>Sync</h1>
+            <p id="sync-headline" class="sync-headline" role="status"></p>
+            <p id="sync-checked" class="muted small-text"></p>
+          </div>
+          <div class="row wrap">
+            <button id="sync-stop" class="quiet-button hidden" type="button">Stop</button>
+            <button id="sync-check" class="primary-button" type="button">Check everything</button>
+            <button id="sync-run" class="primary-button hidden" type="button"></button>
+          </div>
+        </div>
+        <details id="sync-outcomes" class="card hidden"><summary></summary><div class="stack"></div></details>
+        <div id="sync-rows"></div>
+        <datalist id="sync-shoots"></datalist>
+        <p class="muted small-text">Checking changes nothing. Syncing runs the steps you leave ticked, then checks again. It does not delete or archive photos in Google Photos or on a paired device.</p>
       </section>
 
       <!-- One shoot -->
@@ -141,7 +163,7 @@
             <button id="select-all" class="quiet-button small" type="button">Select all</button>
             <button id="compare-selected" class="quiet-button small" type="button" disabled title="Select 2 or more photos to compare side by side (C)">Compare</button>
             <button id="to-edit-selected" class="quiet-button small" type="button" disabled>To edit</button>
-            <button id="send-ipad" class="primary-button small" type="button" disabled>Send to iPad</button>
+            <button id="send-ipad" class="primary-button small" type="button" disabled>Send to mobile</button>
             <select id="send-format" class="small" aria-label="File to send">
               <option value="raw">RAW when available</option>
               <option value="jpeg">JPEG</option>
@@ -284,8 +306,8 @@
       <section id="view-received" class="view hidden">
         <div class="view-head">
           <div>
-            <a class="back-link" href="#ipad">← iPad transfers</a>
-            <h1>Recently received from iPad</h1>
+            <a class="back-link" href="#ipad">← Mobile transfers</a>
+            <h1>Recently received</h1>
             <p class="muted" id="received-summary" aria-live="polite"></p>
           </div>
           <button class="quiet-button" id="received-refresh" type="button">Refresh</button>
@@ -299,29 +321,29 @@
       <!-- iPad -->
       <section id="view-ipad" class="view hidden">
         <div class="view-head">
-          <div><h1>iPad</h1><p class="muted">Edit in Apple Photos, Lightroom or both. Send the finished version from the last app you used.</p></div>
-          <a class="quiet-button" href="#received">Recently received from iPad →</a>
+          <div><h1>Mobile</h1><p class="muted">Edit in Apple Photos, Lightroom or both. Send the finished version from the last app you used.</p></div>
+          <a class="quiet-button" href="#received">Recently received →</a>
         </div>
         <div class="card stack desktop-only" id="ipad-setup">
           <div class="row spread">
-            <h2>Pair your iPad</h2>
-            <button id="network-off" class="quiet-button small hidden" type="button">Turn off iPad access</button>
+            <h2>Pair a phone or tablet</h2>
+            <button id="network-off" class="quiet-button small hidden" type="button">Turn off mobile access</button>
           </div>
           <div id="network-closed" class="stack hidden">
-            <p>iPad access is off, so only this PC can open Kira. Turn it on to let your iPad connect over your Wi-Fi.</p>
+            <p>Mobile access is off, so only this PC can open Kira. Turn it on to let a phone or tablet connect over your Wi-Fi.</p>
             <p class="muted small-text">If Windows asks about Python, that is Kira: choose Allow. If it lists two kinds of network, tick both, because Windows often takes home Wi-Fi for a public one. Use this at home or on your own hotspot, not on public Wi-Fi.</p>
-            <div class="row"><button id="network-on" class="primary-button" type="button">Turn on iPad access</button></div>
+            <div class="row"><button id="network-on" class="primary-button" type="button">Turn on mobile access</button></div>
           </div>
           <div id="network-open" class="pairing">
             <img id="pair-qr" alt="Pairing QR code" width="148" height="148">
-            <div>Scan with the iPad camera, or open <b id="ipad-url"></b> and enter <b id="pair-code-display" class="code"></b>. On the iPad, add the two ready-made shortcuts.</div>
+            <div>Scan with the camera, or open <b id="ipad-url"></b> and enter <b id="pair-code-display" class="code"></b>. On the device, add the two Shortcuts.</div>
           </div>
         </div>
         <div class="grid-2">
           <div class="card stack">
-            <h2>Import on iPad</h2>
+            <h2>Import on the device</h2>
             <p class="muted small-text" id="ipad-waiting"></p>
-            <p class="muted small-text desktop-only">Apple Photos uses the camera JPEG when a RAW is queued with a matching JPEG. Choose Lightroom on the iPad to import the RAW directly.</p>
+            <p class="muted small-text desktop-only">Apple Photos uses the camera JPEG when a RAW is queued with a matching JPEG. Choose Lightroom on the device to import the RAW directly.</p>
             <div class="row wrap ipad-only">
               <label for="ipad-destination">Start in</label>
               <select id="ipad-destination" class="small">
@@ -376,7 +398,7 @@
               <p class="ipad-only">Install the updated shortcut and choose <b>Replace</b> (delete any older duplicate copy in Shortcuts). Tap <b>Update Photos</b> here once. After that you can also run it from Shortcuts.</p>
               <p>Review the originals before confirming removal. Edits can be smaller. Deletion syncs through iCloud Photos. Both files stay in Kira.</p>
               <p id="ipad-replacement-status" aria-live="polite"></p>
-              <p id="ipad-backup-hint" class="muted small-text hidden">Google Photos backs up the exact file from this iPad. For a larger original, Update Photos waits for an export over 2048 px. To use a smaller edit, pin it as the Final in Kira.</p>
+              <p id="ipad-backup-hint" class="muted small-text hidden">Google Photos backs up the exact file from this device. For a larger original, Update Photos waits for an export over 2048 px. To use a smaller edit, pin it as the Final in Kira.</p>
               <div class="row wrap">
                 <label for="ipad-replace-mode">Edit transfer</label>
                 <select id="ipad-replace-mode" class="small">
@@ -398,9 +420,9 @@
           </div>
         </div>
         <div class="card stack">
-          <div class="row spread"><h2>iPad outbox</h2><button id="outbox-clear" class="quiet-button small" type="button">Clear outbox</button></div>
+          <div class="row spread"><h2>Outbox</h2><button id="outbox-clear" class="quiet-button small" type="button">Clear outbox</button></div>
           <div id="outbox-list" class="outbox-list"></div>
-          <p id="outbox-empty" class="empty hidden">Select photos in a shoot and click <b>Send to iPad</b>.</p>
+          <p id="outbox-empty" class="empty hidden">Select photos in a shoot and click <b>Send to mobile</b>.</p>
         </div>
       </section>
 
@@ -434,8 +456,8 @@
             </div>
             <dl class="facts" id="photos-facts"></dl>
             <div id="photos-ipad-backup-option" class="stack web-on">
-              <label class="row gp-organize"><input id="photos-ipad-backup" type="checkbox" disabled> Let the iPad handle Google Photos backup for iPad edits</label>
-              <p class="muted small-text">Save the finished edit to Apple Photos with Google Photos backup on. Kira will only add matching iPad edits to albums, even if you pinned them. Files sent only to Kira stay on the PC until you save them to Photos. Drive backup is separate.</p>
+              <label class="row gp-organize"><input id="photos-ipad-backup" type="checkbox" disabled> Let the device handle Google Photos backup for mobile edits</label>
+              <p class="muted small-text">Save the finished edit to Apple Photos with Google Photos backup on. Kira will only add matching mobile edits to albums, even if you pinned them. Files sent only to Kira stay on the PC until you save them to Photos. Drive backup is separate.</p>
             </div>
             <div class="row wrap">
               <button id="photos-upload" class="primary-button" type="button">Sync Finals</button>
@@ -444,7 +466,7 @@
             </div>
             <div class="stack web-on">
               <p class="muted small-text">Sync removes superseded and rejected entries from Finals albums only. Album updates, exact checks and cleanup require Photos web sign-in. Archiving is separate.</p>
-              <label class="row gp-organize"><input id="photos-ipad-archive" type="checkbox" disabled> Automatically archive smaller iPad edits</label>
+              <label class="row gp-organize"><input id="photos-ipad-archive" type="checkbox" disabled> Automatically archive smaller mobile edits</label>
               <p class="muted small-text">Every 10 minutes while Kira is running, check for larger edits saved by Update Photos. Hide the smaller Kira upload only after Google Photos shows the matching larger edit. Originals and favorites stay visible.</p>
             </div>
             <div id="photos-result" class="result"></div>
@@ -783,6 +805,7 @@
   </div>
   <script src="/sha256.js"></script>
   <script src="/shoot.js"></script>
+  <script src="/sync.js"></script>
   <script src="/compare.js"></script>
   <script src="/quick_edit.js"></script>
   <script src="/app.js"></script>
