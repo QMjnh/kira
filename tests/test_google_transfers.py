@@ -22,11 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "vendor"))
 
-from kira import (  # noqa: E402
-    archives,  # noqa: E402
-    google_auth,
-    http_pool,
-)
+from kira import archives, google_auth, http_pool  # noqa: E402
 from kira import drive as drive_mod  # noqa: E402
 from kira import gphotos as gphotos_mod  # noqa: E402
 from kira.drive import DriveBackup  # noqa: E402

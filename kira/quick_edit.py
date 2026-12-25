@@ -154,34 +154,6 @@ def inverse_geometry_matrix(angle: float, shear_x: float, shear_y: float) -> tup
     return (m11 / det, -m01 / det, -m10 / det, m00 / det)
 
 
-def inscribed_crop(
-    width: float, height: float, angle: float, shear_x: float, shear_y: float, aspect: float | None = None
-) -> dict[str, float]:
-    """Largest centered axis-aligned crop inside the transformed image with no blank corners."""
-    w = float(width)
-    h = float(height)
-    if w <= 0 or h <= 0:
-        return dict(DEFAULT_CROP)
-    a, b, c, d = inverse_geometry_matrix(angle, shear_x, shear_y)
-    ratio = float(aspect) if (aspect and aspect > 0) else (w / h)
-    half_w = w / 2.0
-    half_h = h / 2.0
-
-    denom_x = abs(a) * ratio + abs(b)
-    denom_y = abs(c) * ratio + abs(d)
-    candidates = [half_h, half_w / ratio]
-    if denom_x > 1e-9:
-        candidates.append(half_w / denom_x)
-    if denom_y > 1e-9:
-        candidates.append(half_h / denom_y)
-    v_max = max(0.0, min(candidates))
-    u_max = ratio * v_max
-
-    cw = _clamp((2.0 * u_max) / w, MIN_CROP_SIZE, 1.0)
-    ch = _clamp((2.0 * v_max) / h, MIN_CROP_SIZE, 1.0)
-    return {"x": round((1.0 - cw) / 2.0, 5), "y": round((1.0 - ch) / 2.0, 5), "w": round(cw, 5), "h": round(ch, 5)}
-
-
 def _tone_lut(brightness: float, contrast: float) -> list[int]:
     b_mult = brightness_factor(brightness)
     c_mult = contrast_factor(contrast)

@@ -156,7 +156,7 @@ class GoogleSignInBrowser:
         for cookie in cookies:
             domain = str(cookie.get("domain", "")).lstrip(".").casefold()
             if domain == "google.com" or domain.endswith(".google.com"):
-                google_cookies.append({**cookie, "expirationDate": cookie.get("expires")})
+                google_cookies.append(cookie)
         if any(cookie.get("name") in {"SID", "__Secure-1PSID", "__Secure-3PSID"} for cookie in google_cookies):
             # A fresh profile has exactly the accounts signed in here, and the first is /u/0.
             return google_cookies, 0

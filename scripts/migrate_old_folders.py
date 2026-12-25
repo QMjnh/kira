@@ -108,7 +108,7 @@ def migrate(library: Library, folder: Path, year: str, name: str) -> dict:
             )
             touched.add(result.get("shoot_id") or shoot["id"])
             counts[result["status"]] = counts.get(result["status"], 0) + 1
-        except Exception as exc:  # noqa: BLE001 - reported, the file stays where it was
+        except Exception as exc:  # reported, the file stays where it was
             failed.append(f"{path}: {getattr(exc, 'message', exc)}")
         print(f"\r  {index}/{len(files)}", end="", flush=True)
         if index % SAVE_EVERY == 0:

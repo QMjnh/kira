@@ -666,7 +666,7 @@ class PhotosSync:
                 if cancelled.is_set():
                     break
                 batch = keys[start : start + GooglePhotosWebService.MAX_MEDIA_ITEMS]
-                self.web.organize(batch, album_title, archive=True)
+                self.web.organize(batch, album_title)
                 outcome["archived"] += len(batch)
                 self.state.executemany("UPDATE gp_items SET archived=1 WHERE media_key=?", [(key,) for key in batch])
                 self.state.executemany("UPDATE gphotos SET archived=1 WHERE media_key=?", [(key,) for key in batch])
@@ -681,17 +681,15 @@ class PhotosSync:
         web = self.web.status()
         entries, skipped = self._eligible_finals() if self.library.root else ([], [])
         pending, waiting = self._upload_plan(entries)
-        plan = json.loads(self.state.get("gphotos_cleanup_plan") or '{"items": []}')
         return {
             "upload_connected": auth["photos"],
-            "web_signed_in": bool(web.get("connected") or web.get("signed_in")),
+            "web_signed_in": bool(web["connected"]),
             "web": web,
             "ipad_archive": self.ipad_archive_enabled(web.get("account")),
             "ipad_auto_backup": self.library.ipad_auto_backup,
             "waiting_for_ipad": len(waiting),
             "pending_finals": len(pending),
             "skipped_finals": len(skipped),
-            "cleanup_waiting": len(plan.get("items", [])),
             "last_check": self.state.get("gphotos_last_check"),
             "phone_not_in_photos": len(self.phone_not_backed_up()) if self.library.root else 0,
         }

@@ -350,15 +350,14 @@ def send_bytes(url: str, data: bytes, headers: dict[str, str], method: str = "PO
         raise GoogleError(f"Upload was interrupted: {exc}") from exc
 
 
-def send_file(url: str, path: Path, headers: dict[str, str], method: str = "POST", offset: int = 0) -> Reply:
-    """Send a file (from ``offset``) as a request body over the pooled connection."""
-    length = max(0, path.stat().st_size - offset)
+def send_file(url: str, path: Path, headers: dict[str, str]) -> Reply:
+    """Send a file as a request body over the pooled connection."""
+    length = path.stat().st_size
     try:
         with path.open("rb") as source:
-            source.seek(offset)
             # A generator would make requests add "Transfer-Encoding: chunked", and Google refuses that
             # next to Content-Length. An open file has a length.
-            body = source.read(length) if length <= CHUNK_COPY_SIZE else source
-            return _send(url, method, headers, body, length, 300)
+            body = source.read() if length <= CHUNK_COPY_SIZE else source
+            return _send(url, "POST", headers, body, length, 300)
     except Exception as exc:
         raise GoogleError(f"Upload of {path.name} was interrupted: {exc}") from exc

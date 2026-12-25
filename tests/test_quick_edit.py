@@ -101,8 +101,8 @@ class QuickEditCoreTest(unittest.TestCase):
         bright = quick_edit.apply_quick_edit(image, {"brightness": 50})
         self.assertEqual(bright.getpixel((20, 20)), (200, 40, 40))
 
-        # Combined straighten + shear + inscribed crop produces non-blank interior pixels.
-        inscribed = quick_edit.inscribed_crop(200, 100, 10, 12, -8)
+        # Combined straighten + shear + the crop inscribedCrop in quick_edit.js gives produces non-blank interior pixels.
+        inscribed = {"x": 0.02853, "y": 0.02853, "w": 0.94293, "h": 0.94293}
         warped = quick_edit.apply_quick_edit(
             Image.new("RGB", (200, 100), (220, 120, 60)), {"angle": 10, "shear_x": 12, "shear_y": -8, "crop": inscribed}
         )

@@ -61,7 +61,6 @@ CREATE TABLE IF NOT EXISTS gphotos (
 CREATE TABLE IF NOT EXISTS gphotos_uploads (
     sha256 TEXT PRIMARY KEY, media_item_id TEXT NOT NULL, album_id TEXT, uploaded_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS gphotos_albums (shoot_id TEXT PRIMARY KEY, album_id TEXT NOT NULL, title TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ghash (sha256 TEXT PRIMARY KEY, google_hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source_hashes (
     path TEXT PRIMARY KEY, folder TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
@@ -84,6 +83,21 @@ CREATE INDEX IF NOT EXISTS drive_files_sha ON drive_files(sha256);
 CREATE INDEX IF NOT EXISTS source_hashes_folder ON source_hashes(folder);
 """
 
+# Run once on a database from Kira 1.0.0 or earlier. Receipts without a prefix could come from a partial
+# byte sample, so they go, and so does every scanned hash that could have been copied from one.
+UPGRADE = """
+BEGIN;
+DELETE FROM source_hashes WHERE EXISTS (
+    SELECT 1 FROM receipts r
+    WHERE r.source_key = source_hashes.path || '|' || source_hashes.size || '|' || source_hashes.mtime_ns
+      AND r.imported_at <= source_hashes.hashed_at AND r.sha256 = source_hashes.sha256
+);
+DELETE FROM receipts WHERE source_key NOT LIKE 'sha256|%';
+DROP TABLE IF EXISTS gphotos_albums;
+PRAGMA user_version=1;
+COMMIT;
+"""
+
 
 class StateDB:
     def __init__(self, path: Path) -> None:
@@ -96,6 +110,8 @@ class StateDB:
             self.connection.execute("PRAGMA synchronous=NORMAL")
             self.connection.execute("PRAGMA temp_store=MEMORY")
             self.connection.executescript(SCHEMA)
+            if self.connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+                self.connection.executescript(UPGRADE)
             self.connection.commit()
 
     def execute(self, sql: str, parameters: tuple = ()) -> list[sqlite3.Row]:
@@ -114,7 +130,6 @@ class StateDB:
         return f"sha256|{path}|{size}|{mtime_ns}"
 
     def import_receipts(self, root: Path) -> dict[str, str]:
-        """Only full hashes. Older, unprefixed receipts could come from a partial byte sample."""
         prefix = "sha256|" + os.path.join(str(root), "")
         return {
             row["source_key"]: row["sha256"]
@@ -125,29 +140,17 @@ class StateDB:
         }
 
     def scanned_hashes(self, root: Path) -> dict[str, tuple[int, int, str]]:
-        """Skip legacy scans that could have inherited an earlier, sampled import receipt."""
         prefix = os.path.join(str(root), "")
         return {
             row["path"]: (row["size"], row["mtime_ns"], row["sha256"])
             for row in self.execute(
-                """SELECT path, size, mtime_ns, sha256 FROM source_hashes s
-                   WHERE path >= ? AND path < ? AND NOT EXISTS (
-                       SELECT 1 FROM receipts r
-                       WHERE r.source_key = s.path || '|' || s.size || '|' || s.mtime_ns
-                         AND r.imported_at <= s.hashed_at AND r.sha256 = s.sha256
-                   )""",
+                "SELECT path, size, mtime_ns, sha256 FROM source_hashes WHERE path >= ? AND path < ?",
                 (prefix, prefix + "\uffff"),
             )
         }
 
     def save_scans(self, rows: list[tuple]) -> None:
-        """A new full hash supersedes any old sampled receipt for the same file."""
-        with self.lock, self.connection:
-            self.connection.executemany("INSERT OR REPLACE INTO source_hashes VALUES (?,?,?,?,?,?)", rows)
-            self.connection.executemany(
-                "DELETE FROM receipts WHERE source_key=?",
-                [(f"{path}|{size}|{mtime}",) for path, _, size, mtime, _, _ in rows],
-            )
+        self.executemany("INSERT OR REPLACE INTO source_hashes VALUES (?,?,?,?,?,?)", rows)
 
     def get(self, key: str, default: str = "") -> str:
         rows = self.execute("SELECT value FROM kv WHERE key=?", (key,))

@@ -10,11 +10,7 @@ import importlib
 import math
 from io import BytesIO
 
-try:
-    from PIL import Image, ImageOps
-except ImportError:  # pragma: no cover - Pillow is an explicit runtime dependency
-    Image = None
-    ImageOps = None
+from PIL import Image, ImageOps
 
 # Optional: lets Pillow open iPhone HEIC photos for previews and matching; without either, they match
 # by metadata only. pi_heif is the decode-only build, small and free of pillow_heif's GPL encoder.
@@ -52,8 +48,6 @@ def version_signature(source) -> tuple[int, int]:
 
     ``source`` is a path, encoded image bytes, or an already upright Pillow image.
     """
-    if Image is None or ImageOps is None:
-        raise RuntimeError("Pillow is required for visual photo matching")
     if isinstance(source, Image.Image):
         gray = source.convert("L")
     else:
