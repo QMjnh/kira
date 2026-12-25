@@ -51,14 +51,6 @@ class FakePayloads:
         return FakePayload("add_existing", media_keys=media_keys, album_media_key=album_media_key)
 
     @staticmethod
-    def AddItemsToExistingSharedAlbum(media_keys, album_media_key):
-        return FakePayload("add_shared", media_keys=media_keys, album_media_key=album_media_key)
-
-    @staticmethod
-    def AddItemsToNewAlbum(media_keys, album_title):
-        return FakePayload("add_new", media_keys=media_keys, album_title=album_title)
-
-    @staticmethod
     def CreateAlbum(album_title):
         return FakePayload("create_album", album_title=album_title)
 
@@ -162,12 +154,10 @@ class FakeClient:
                 self.album_exists = True
                 self.album_title = payload.album_title
                 data = [["album-1"]]
-            elif payload.kind in {"add_existing", "add_shared", "add_new"}:
+            elif payload.kind == "add_existing":
                 self.added_album = True
                 for key in payload.media_keys:
                     self.members[key] = f"album-{key}"
-                if payload.kind == "add_new":
-                    self.album_title = payload.album_title
                 data = []
             elif payload.kind == "archive":
                 self.archived = True
@@ -545,15 +535,12 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
 
     def test_organize_adds_to_album_then_archives_and_verifies(self) -> None:
         self.sign_in()
-        result = self.service.organize(["media-1", "media-2", "media-1"], "Trips", archive=True)
+        self.service.organize(["media-1", "media-2", "media-1"], "Trips")
 
-        self.assertEqual(result["album"], {"title": "Trips", "media_key": "album-1"})
-        self.assertEqual([item["google_media_key"] for item in result["items"]], ["media-1", "media-2"])
-        self.assertTrue(all(item["album_added"] and item["archived"] for item in result["items"]))
         calls = FakeClient.instances[-1].calls
         add_call = next(call for call in calls if call.kind == "add_existing")
         archive_call = next(call for call in calls if call.kind == "archive")
-        self.assertEqual(add_call.media_keys, ["media-1", "media-2"])
+        self.assertEqual((add_call.media_keys, add_call.album_media_key), (["media-1", "media-2"], "album-1"))
         self.assertEqual(archive_call.dedup_keys, ["dedup:media-1", "dedup:media-2"])
         self.assertLess(
             next(index for index, call in enumerate(calls) if call.kind == "add_existing"),
@@ -564,7 +551,7 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.sign_in()
         keys = [f"media-{index}" for index in range(205)]
 
-        self.service.organize(keys, "Trips", archive=True)
+        self.service.organize(keys, "Trips")
 
         client = FakeClient.instances[-1]
         info_batches = [batch for batch in client.request_batches if batch[0] == "info"]
@@ -580,21 +567,27 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         FakeClient.membership_visibility_delay = 1
         FakeClient.archive_visibility_delay = 1
 
-        result = self.service.organize(["media-1"], "Trips", archive=True)
+        self.service.organize(["media-1"], "Trips")
 
         client = FakeClient.instances[-1]
-        self.assertEqual(result["items"][0]["status"], "complete")
         self.assertEqual(sum(call.kind == "add_existing" for call in client.calls), 1)
         self.assertEqual(sum(call.kind == "archive" for call in client.calls), 1)
         self.assertEqual(sum(call.kind == "info_ext" for call in client.calls), 2)
 
+    def test_organize_reports_what_google_did_not_confirm(self) -> None:
+        self.sign_in()
+        self.service.VERIFY_INTERVAL_SECONDS = 0
+        self.service.VERIFY_ATTEMPTS = 2
+        for delay, message in (("membership", "album membership: media-1"), ("archive", "Archive: media-1")):
+            with self.subTest(delay), patch.object(FakeClient, f"{delay}_visibility_delay", 9):
+                with self.assertRaisesRegex(GooglePhotosWebError, message):
+                    self.service.organize(["media-1"], "Trips")
+
     def test_organize_creates_missing_album_with_first_add(self) -> None:
         self.sign_in()
         FakeClient.include_existing_album = False
-        result = self.service.organize(["media-1"], "New album", archive=False)
+        self.service.organize(["media-1"], "New album")
 
-        self.assertEqual(result["album"], {"title": "New album", "media_key": "album-1"})
-        self.assertFalse(result["items"][0]["archived"])
         calls = [call.kind for call in FakeClient.instances[-1].calls]
         self.assertIn("create_album", calls)
         self.assertIn("add_existing", calls)
@@ -604,10 +597,8 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         for option in ("duplicate_existing_album", "existing_album_shared"):
             with self.subTest(option=option), patch.object(FakeClient, option, True):
                 with self.assertRaisesRegex(GooglePhotosWebError, "shared or ambiguous"):
-                    self.service.organize(["media-1"], "Trips", archive=True)
-                self.assertFalse(
-                    {"add_shared", "add_existing", "archive"} & {call.kind for call in FakeClient.instances[-1].calls}
-                )
+                    self.service.organize(["media-1"], "Trips")
+                self.assertFalse({"add_existing", "archive"} & {call.kind for call in FakeClient.instances[-1].calls})
 
     def test_final_album_verifies_before_pruning_only_managed_album_items(self) -> None:
         self.sign_in()
@@ -634,14 +625,6 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
                 self.service.sync_final_album("Trips", {"new": "new"}, {}, prune=True)
         with self.assertRaisesRegex(GooglePhotosWebError, "other photos"):
             self.service.sync_final_album("Trips", {"new": "new"}, {}, prune=True)
-
-    def test_shared_existing_album_uses_shared_add_call(self) -> None:
-        self.sign_in()
-        FakeClient.existing_album_shared = True
-
-        self.service.organize(["media-1"], "Trips", archive=False)
-
-        self.assertIn("add_shared", [call.kind for call in FakeClient.instances[-1].calls])
 
     def test_disconnect_removes_stored_session(self) -> None:
         self.sign_in()

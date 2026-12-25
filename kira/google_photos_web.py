@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
@@ -419,17 +419,12 @@ class GooglePhotosWebService:
         with self._client() as (client, payloads):
             if client.global_data.get("oPEP7c") != account:
                 raise GooglePhotosWebError("Google Photos account changed. Check the iPad archive setting.")
-            requests = {
-                item["media_key"]: payloads.GetItemInfo(item["media_key"])
-                for pair in pairs
-                for item in (pair["old"], pair["new"])
-            }
-            responses = client.send_api_request(list(requests.values()))
-            by_id = {r.response_id: r.data for r in responses}
+            keys = dict.fromkeys(item["media_key"] for pair in pairs for item in (pair["old"], pair["new"]))
+            details = dict(self._item_details(client, payloads.GetItemInfo, list(keys)))
 
             def visible(item):
                 key = item["media_key"]
-                info = by_id.get(requests[key].payload_id)
+                info = details[key]
                 if (
                     info
                     and info.media_key == key
@@ -857,7 +852,7 @@ class GooglePhotosWebService:
                     )
                 album = matches[0]
             else:
-                album = self._ensure_album(client, payloads, title, private_only=True)
+                album = self._ensure_private_album(client, payloads, title)
             managed = set(previous.get("keys", []))
             members = self._final_members(client, payloads, album)
             if not previous and members.keys() - desired.keys():
@@ -891,64 +886,32 @@ class GooglePhotosWebService:
                 "removed": len(stale),
             }
 
-    def organize(
-        self, media_keys: list[str], album_title: str, archive: bool = False, resolved_album: dict | None = None
-    ) -> dict:
-        keys = list(dict.fromkeys(str(key).strip() for key in media_keys if str(key).strip()))
+    def organize(self, media_keys: list[str], album_title: str) -> None:
+        """Add items to a private album, creating it when needed, then archive them."""
         title = self._validated_album_title(album_title)
-        if not keys:
-            raise GooglePhotosWebError("At least one Google media ID is required")
-        if len(keys) > self.MAX_MEDIA_ITEMS:
-            raise GooglePhotosWebError(f"Organize at most {self.MAX_MEDIA_ITEMS} items at once")
-
+        keys = list(dict.fromkeys(media_keys))
         with self._client() as (client, payloads):
-            album = (
-                dict(resolved_album)
-                if resolved_album
-                else self._ensure_album(client, payloads, title, private_only=archive)
-            )
-            return self._organize_with_client(client, payloads, keys, title, archive, album)
-
-    def _organize_with_client(
-        self, client: object, payloads: object, keys: list[str], title: str, archive: bool, album: dict
-    ) -> dict:
-        if not str(album.get("media_key", "")).strip():
-            raise GooglePhotosWebError("Google Photos album ID is missing")
-        if str(album.get("title", "")).strip().casefold() != title.casefold():
-            raise GooglePhotosWebError("Resolved Google Photos album does not match the requested name")
-        info = self._item_info(client, payloads, keys)
-
-        try:
-            if album.get("shared"):
-                client.send_api_request(payloads.AddItemsToExistingSharedAlbum(keys, album["media_key"]))
-            else:
-                client.send_api_request(payloads.AddItemsToExistingAlbum(keys, album["media_key"]))
-        except Exception as exc:
-            raise GooglePhotosWebError(f"Could not add media to the Google Photos album: {exc}") from exc
-
-        verified_items = self._verify_album(client, payloads, keys, album["media_key"])
-        if archive:
+            album = self._ensure_private_album(client, payloads, title)
+            items = dict(self._item_details(client, payloads.GetItemInfo, keys))
+            for key, info in items.items():
+                if not getattr(info, "dedup_key", None):
+                    raise GooglePhotosWebError(f"Google media ID is unavailable: {key}")
             try:
-                client.send_api_request(payloads.SetArchive([info[key]["dedup_key"] for key in keys]))
+                client.send_api_request(payloads.AddItemsToExistingAlbum(keys, album["media_key"]))
+            except Exception as exc:
+                raise GooglePhotosWebError(f"Could not add media to the Google Photos album: {exc}") from exc
+            self._wait_for(
+                client,
+                payloads.GetItemInfoExt,
+                keys,
+                lambda info: any(a.media_key == album["media_key"] for a in getattr(info, "albums", None) or []),
+                "Google did not confirm album membership",
+            )
+            try:
+                client.send_api_request(payloads.SetArchive([items[key].dedup_key for key in keys]))
             except Exception as exc:
                 raise GooglePhotosWebError(f"Media was added to the album, but Archive failed: {exc}") from exc
             self._verify_archive(client, payloads, keys)
-
-        return {
-            "album": {"title": title, "media_key": album["media_key"]},
-            "archived": archive,
-            "items": [
-                {
-                    "google_media_key": key,
-                    "google_dedup_key": info[key]["dedup_key"],
-                    "album_media_key": verified_items[index]["album_media_key"],
-                    "album_added": True,
-                    "archived": archive,
-                    "status": "complete",
-                }
-                for index, key in enumerate(keys)
-            ],
-        }
 
     @staticmethod
     def _validated_album_title(album_title: str) -> str:
@@ -959,12 +922,12 @@ class GooglePhotosWebService:
             raise GooglePhotosWebError("Album name must be 500 characters or fewer")
         return title
 
-    def _ensure_album(self, client: object, payloads: object, title: str, *, private_only: bool = False) -> dict:
+    def _ensure_private_album(self, client: object, payloads: object, title: str) -> dict:
         def matching_albums():
             matches = [
                 album for album in self._list_albums(client, payloads) if album["title"].casefold() == title.casefold()
             ]
-            if private_only and matches and (len(matches) != 1 or matches[0].get("shared")):
+            if matches and (len(matches) != 1 or matches[0]["shared"]):
                 raise GooglePhotosWebError("The album name is shared or ambiguous. No items were added or archived.")
             return matches
 
@@ -1124,14 +1087,7 @@ class GooglePhotosWebService:
             for album in page.items:
                 title = str(album.title or "").strip()
                 if title and album.media_key:
-                    albums.append(
-                        {
-                            "media_key": str(album.media_key),
-                            "title": title,
-                            "item_count": int(album.item_count or 0),
-                            "shared": bool(album.is_shared),
-                        }
-                    )
+                    albums.append({"media_key": str(album.media_key), "title": title, "shared": bool(album.is_shared)})
             next_page = str(page.next_page_id or "")
             if not next_page:
                 return albums
@@ -1140,62 +1096,28 @@ class GooglePhotosWebService:
             seen_pages.add(next_page)
             page_id = next_page
 
-    def _item_info(self, client: object, payloads: object, media_keys: list[str]) -> dict[str, dict]:
-        result: dict[str, dict] = {}
+    def _item_details(self, client: object, payload: Callable, media_keys: list[str]) -> Iterator[tuple[str, object]]:
+        """What Google says about each item, asked in batches. None for one it left out."""
         for start in range(0, len(media_keys), self.INFO_BATCH_SIZE):
-            batch = media_keys[start : start + self.INFO_BATCH_SIZE]
-            requests = [(key, payloads.GetItemInfo(key)) for key in batch]
-            responses = client.send_api_request([payload for _, payload in requests])
-            by_id = {response.response_id: response for response in responses}
-            for key, payload in requests:
-                data = getattr(by_id.get(payload.payload_id), "data", None)
-                dedup_key = str(getattr(data, "dedup_key", "") or "")
-                if not dedup_key:
-                    raise GooglePhotosWebError(f"Google media ID is unavailable: {key}")
-                result[key] = {"dedup_key": dedup_key}
-        return result
+            requests = {key: payload(key) for key in media_keys[start : start + self.INFO_BATCH_SIZE]}
+            answers = {r.response_id: r.data for r in client.send_api_request(list(requests.values()))}
+            yield from ((key, answers.get(request.payload_id)) for key, request in requests.items())
 
-    def _verify_album(
-        self, client: object, payloads: object, media_keys: list[str], album_media_key: str
-    ) -> list[dict]:
-        remaining = list(media_keys)
+    def _wait_for(self, client: object, payload: Callable, keys: list[str], confirmed: Callable, failure: str) -> None:
+        """Google shows a change a moment after accepting it. Ask again about items it has not confirmed."""
         for attempt in range(self.VERIFY_ATTEMPTS):
-            unconfirmed: list[str] = []
-            for start in range(0, len(remaining), self.INFO_BATCH_SIZE):
-                batch = remaining[start : start + self.INFO_BATCH_SIZE]
-                requests = [(key, payloads.GetItemInfoExt(key)) for key in batch]
-                responses = client.send_api_request([payload for _, payload in requests])
-                by_id = {response.response_id: response for response in responses}
-                for key, payload in requests:
-                    data = getattr(by_id.get(payload.payload_id), "data", None)
-                    if not any(
-                        str(getattr(album, "media_key", "")) == album_media_key
-                        for album in getattr(data, "albums", []) or []
-                    ):
-                        unconfirmed.append(key)
-            if not unconfirmed:
-                return [{"album_media_key": album_media_key} for _key in media_keys]
-            remaining = unconfirmed
-            if attempt < self.VERIFY_ATTEMPTS - 1:
+            if attempt:
                 time.sleep(self.VERIFY_INTERVAL_SECONDS)
-        raise GooglePhotosWebError(f"Google did not confirm album membership: {remaining[0]}")
+            keys = [key for key, info in self._item_details(client, payload, keys) if not confirmed(info)]
+            if not keys:
+                return
+        raise GooglePhotosWebError(f"{failure}: {keys[0]}")
 
     def _verify_archive(self, client: object, payloads: object, media_keys: list[str]) -> None:
-        remaining = list(media_keys)
-        for attempt in range(self.VERIFY_ATTEMPTS):
-            unconfirmed: list[str] = []
-            for start in range(0, len(remaining), self.INFO_BATCH_SIZE):
-                batch = remaining[start : start + self.INFO_BATCH_SIZE]
-                requests = [(key, payloads.GetItemInfo(key)) for key in batch]
-                responses = client.send_api_request([payload for _, payload in requests])
-                by_id = {response.response_id: response for response in responses}
-                for key, payload in requests:
-                    data = getattr(by_id.get(payload.payload_id), "data", None)
-                    if not bool(getattr(data, "is_archived", False)):
-                        unconfirmed.append(key)
-            if not unconfirmed:
-                return
-            remaining = unconfirmed
-            if attempt < self.VERIFY_ATTEMPTS - 1:
-                time.sleep(self.VERIFY_INTERVAL_SECONDS)
-        raise GooglePhotosWebError(f"Google did not confirm Archive: {remaining[0]}")
+        self._wait_for(
+            client,
+            payloads.GetItemInfo,
+            media_keys,
+            lambda info: getattr(info, "is_archived", False),
+            "Google did not confirm Archive",
+        )

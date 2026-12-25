@@ -83,11 +83,9 @@ class FakeWeb:
         self.archived += [item["media_key"] for item in items]
         return [item["media_key"] for item in items]
 
-    def organize(self, media_keys: list[str], album_title: str, archive: bool = False) -> dict:
+    def organize(self, media_keys: list[str], album_title: str) -> None:
         self.albums.setdefault(album_title, []).extend(media_keys)
-        if archive:
-            self.archived += media_keys
-        return {}
+        self.archived += media_keys
 
     def status(self) -> dict:
         return {"connected": True}

@@ -666,7 +666,7 @@ class PhotosSync:
                 if cancelled.is_set():
                     break
                 batch = keys[start : start + GooglePhotosWebService.MAX_MEDIA_ITEMS]
-                self.web.organize(batch, album_title, archive=True)
+                self.web.organize(batch, album_title)
                 outcome["archived"] += len(batch)
                 self.state.executemany("UPDATE gp_items SET archived=1 WHERE media_key=?", [(key,) for key in batch])
                 self.state.executemany("UPDATE gphotos SET archived=1 WHERE media_key=?", [(key,) for key in batch])
