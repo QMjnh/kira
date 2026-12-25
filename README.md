@@ -157,7 +157,7 @@ G:\Kira Library\2026\2026-07 NYC\
 - **Skip clutter permanently:** Select screenshots, receipts, or memos and click **Skip**. Skipped items leave the default view and missing count even after rescans; restore them anytime from the **Skipped** filter (**Don't skip**).
 - **Preview videos & Live Photos:** Click a video thumbnail to stream it before downloading (playback depends on browser codecs; all videos can still be downloaded). Live Photos download their still and motion clip together.
 - **Fast parallel downloads:** Click **Review import**, pick a new or existing shoot, and click **Download to Kira** (up to 10 concurrent downloads; failed or stopped items stay selected for retry).
-- **Optional album & Archive:** By default, Google Photos is left untouched. Check **Add filed items to the shoot's Google Photos album and archive them** (requires Photos web sign-in) to file imported items into a private album named after the shoot and hide them from the main timeline. Uncertain matches, Review items, and shared/ambiguous album names are skipped.
+- **Optional album & Archive:** By default, Google Photos is left untouched. Check **Also move them to an album in Google Photos and out of the timeline** (requires Photos web sign-in) to file imported items into a private album named after the shoot and hide them from the main timeline. Uncertain matches, Review items, and shared/ambiguous album names are skipped.
 
 ---
 
@@ -195,11 +195,11 @@ On the **iPad** page, click **Turn on iPad access** (until then only your PC can
 1. Get **Kira Cleanup** on the iPad page and tap **Update Photos** once to connect (`Kira-Cleanup.txt`). After that, you can also run it directly from the Shortcuts app.
 2. Each run scans up to **200 pending camera JPEGs** saved via **Kira Photos** in the last 60 days that now have a newer iPad JPEG marked **Final** in Kira.
 3. Choose an **Edit transfer** mode on the iPad page:
-   - **Exact file (lossless)** — transfers the exact bytes *(required when iPad Google Photos auto-backup is enabled)*.
-   - **Fast full-res (~4× smaller over Wi-Fi)** — keeps full resolution, EXIF, and ICC profile while re-encoding large JPEGs for faster Wi-Fi transfer.
+   - **Exact file** — transfers the exact bytes *(the only choice while **Let the iPad upload its own edits** is on)*.
+   - **Fast (~4× smaller)** — keeps full resolution, EXIF, and ICC profile while re-encoding large JPEGs for faster Wi-Fi transfer.
 4. Favorites, hidden photos, known Live Photos, and ambiguous matches are automatically skipped.
 5. Before deleting anything, the shortcut previews **only the originals** and asks for confirmation. Removal moves them to Apple Photos' **Recently Deleted** (which syncs via iCloud Photos). Both files always remain safe in Kira, and Lightroom is untouched.
-6. Use **Recheck previous batch results** on the iPad page to retry skipped or cancelled items without duplicating already-saved edits.
+6. Use **Retry skipped** on the iPad page to retry skipped or cancelled items without duplicating already-saved edits.
 
 </details>
 
@@ -216,7 +216,7 @@ Both cloud workflows live on the **Cloud** page and run independently.
   - `Unedited/` — the matching original camera JPEG, when available *(an original pinned as Final appears once; a RAW-only shot with a JPEG edit contributes just the edit)*.
 - **What stays out:** Rejects, RAW files, videos (including Live Photo clips), earlier edits, sidecars, project files, and photos without a usable Final.
 - **Smart updates & restore:** Subsequent backups update only changed ZIPs in place and verify Drive's SHA-256 checksum. If files go missing locally, run **Rescan folder** and **Restore missing files** to recover them from verified ZIPs (or legacy individual Drive backups).
-- **Optional SD card backup ZIPs:** Expand **Save backup ZIPs to an SD card** on the Cloud page to write verified shoot ZIPs to `Kira Backups` on a card (or enable **Include JPEGs without Finals too** to write to `Kira Backups - All JPEGs`). Both exclude rejects, reserve at least 25% free space for the camera, and are never counted as proof that a card is safe to wipe.
+- **Optional SD card backup ZIPs:** Expand **Save backup ZIPs to an SD card** on the Cloud page to write verified shoot ZIPs to `Kira Backups` on a card (or enable **Include photos without edits** to write to `Kira Backups - All JPEGs`). Both exclude rejects, reserve at least 25% free space for the camera, and are never counted as proof that a card is safe to wipe.
 
 ### Google Photos Finals & Clean-Up
 
@@ -225,8 +225,8 @@ Without **More with Google Photos**, Kira only uploads your Finals to your timel
 - **Sync Finals:** Adds each eligible photo's Final to **★ All Finals** and a private **Finals · Shoot** album. Skips rejects, RAWs, videos, and phone originals. Reuses exact copies already in Google Photos (zero duplicate uploads) and removes superseded or rejected entries from managed Finals albums on the next sync. Ordinary albums and your main timeline are never modified by sync.
 - **Check for exact copies:** Matches phone photos, edits, and Google Photos imports against Google Photos by hash (independent of Drive ZIP selection).
 - **Clean up:** Lists older edits, unedited originals that have a Final, recompressed copies, and rejected stills that exist in Google Photos. Review, tick what you want, and click **Hide selected in Google Photos** to **Archive** them (nothing is ever trashed).
-- **Let the iPad handle Google Photos backup for iPad edits *(optional)*:** Keeps a single uploader for iPad edits in the current library. Save finished exports to Apple Photos with Google Photos backup enabled; Kira skips uploading iPad edits itself (including pinned ones) and adds them to private Finals albums once exact matches appear in Google Photos. In this mode, **Update Photos** transfers exact JPEGs and holds unpinned exports ≤ 2048 px when the original is larger than 2048 px (pin a smaller crop if you want to use it).
-- **Automatically archive smaller iPad edits *(optional)*:** While Kira is running and signed in to Photos web, checks every 10 minutes for larger matching Finals saved via **Update Photos**. Once both versions appear in Google Photos, Kira archives the earlier ≤ 2048 px Kira upload while leaving originals, favorites, and different edits untouched.
+- **Let the iPad upload its own edits *(optional)*:** Keeps a single uploader for iPad edits in the current library. Save finished exports to Apple Photos with Google Photos backup enabled; Kira skips uploading iPad edits itself (including pinned ones) and adds them to private Finals albums once exact matches appear in Google Photos. In this mode, **Update Photos** transfers exact JPEGs and holds unpinned exports ≤ 2048 px when the original is larger than 2048 px (pin a smaller crop if you want to use it).
+- **Hide smaller copies of iPad edits *(optional)*:** While Kira is running and signed in to Photos web, checks every 10 minutes for larger matching Finals saved via **Update Photos**. Once both versions appear in Google Photos, Kira archives the earlier ≤ 2048 px Kira upload while leaving originals, favorites, and different edits untouched.
 
 ### Google Setup
 
@@ -234,7 +234,7 @@ Kira comes without a Google client, so Google features need one of your own. Eve
 
 1. Create a **Desktop app** OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the **Google Drive API** and **Photos Library API** enabled.
 2. Save the downloaded credentials JSON as `google-oauth-client.json` in Kira's data folder: `%LOCALAPPDATA%\Kira\data` for the Windows app, or `kira-data` when you run it from the source code. Keep that file to yourself.
-3. On the **Cloud** page, click **Connect Google Drive**, **Connect Google Photos**, or both. Each asks Google only for its own permission. For Google Photos imports, albums, exact-copy checks, and clean-up, also turn on **More with Google Photos** and click **Sign in to Photos web** (uses an isolated temporary Chrome or Edge profile). *Note: Photos web uses Google Photos' unofficial web interface; if Google changes it, OAuth uploads and Drive ZIP backups keep working.*
+3. On the **Cloud** page, click **Connect Google Drive**, **Connect Google Photos**, or both. Each asks Google only for its own permission: on Drive, Kira sees only the files it puts there; in Google Photos, it can add photos but not see or change the ones already there. For Google Photos imports, albums, exact-copy checks, and clean-up, also turn on **More with Google Photos** and click **Sign in to Photos web** (uses an isolated temporary Chrome or Edge profile). *Note: Photos web uses Google Photos' unofficial web interface; if Google changes it, OAuth uploads and Drive ZIP backups keep working.*
 
 ---
 
