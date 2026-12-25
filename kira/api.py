@@ -32,6 +32,7 @@ from . import APP_NAME, APP_VERSION, archives
 from .app import KiraApp, suggested_library
 from .errors import KiraError
 from .google_auth import SERVICES, GoogleError
+from .ipad import SHORTCUT_UPDATER, SHORTCUT_VERSIONS
 from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
@@ -107,6 +108,8 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "ipad", "outbox", "{item_id}"), ("GET", "HEAD"), "_h_ipad_outbox_file", False),
     (("api", "ipad", "outbox", "{item_id}"), ("DELETE",), "_h_ipad_outbox_remove", False),
     (("api", "ipad", "receive"), ("POST", "PUT"), "_h_ipad_receive", False),
+    (("api", "ipad", "receive"), ("GET",), "_h_ipad_shortcut_check", False),
+    (("api", "ipad", "shortcut", "{file}"), ("GET", "HEAD"), "_h_ipad_shortcut", False),
     (("api", "ipad", "received"), ("GET",), "_h_ipad_received", False),
     (("api", "ipad", "replace"), ("GET",), "_h_ipad_replace", False),
     (("api", "ipad", "replace", "retry"), ("POST",), "_h_ipad_retry", False),
@@ -150,6 +153,7 @@ STATIC_PATHS = {
     "/quick_edit.js",
     "/sha256.js",
     "/styles.css",
+    "/shortcuts/Kira%20Updater.shortcut",
     "/shortcuts/Kira%20Import.shortcut",
     "/shortcuts/Kira%20Photos.shortcut",
     "/shortcuts/Kira%20+%20Photos.shortcut",
@@ -784,6 +788,15 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "replacement_counts": counts,
                 "import_url": self._shortcut_url(base, "/api/ipad/import"),
                 "return_url": self._return_url(base),
+                "shortcuts": [
+                    {
+                        "name": name,
+                        "url": self._shortcut_file_url(base, name),
+                        "installed": seen > 0,
+                        "outdated": 0 < seen < SHORTCUT_VERSIONS[name],
+                    }
+                    for name, seen in self.app.outbox.shortcuts().items()
+                ],
             }
         )
 
@@ -797,6 +810,37 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _return_url(self, base: str) -> str:
         return self._shortcut_url(base, "/api/ipad/receive") + "&format=text"
 
+    def _shortcut_file_url(self, base: str, name: str) -> str:
+        return self._shortcut_url(base, f"/api/ipad/shortcut/{quote(name, safe='')}.shortcut")
+
+    def _shortcut_ran(self, name: str, query: dict) -> int:
+        """Remember which version of a shortcut the iPad has. The first ones did not say."""
+        version = int(_query(query, "version", "1"))
+        self.app.outbox.shortcut_seen(name, version)
+        return version
+
+    def _h_ipad_shortcut_check(self, params: dict, query: dict) -> None:
+        """Every shortcut knows the saved upload address, so that is where it asks for a newer version of itself."""
+        name = _query(query, "shortcut")
+        if name not in SHORTCUT_VERSIONS:
+            raise KiraError(HTTPStatus.NOT_FOUND, "Shortcut not found")
+        outdated = self._shortcut_ran(name, query) < SHORTCUT_VERSIONS[name]
+        answer = self._shortcut_file_url(self._ipad_url(), name) if outdated else "Up to date"
+        self._send_bytes(answer.encode(), "text/plain; charset=utf-8")
+
+    def _h_ipad_shortcut(self, params: dict, query: dict) -> None:
+        """A shortcut file on its way into the Shortcuts app, fetched by Kira Updater or by an older version of it."""
+        name = params["file"].removesuffix(".shortcut")
+        if name not in SHORTCUT_VERSIONS:
+            raise KiraError(HTTPStatus.NOT_FOUND, "Shortcut not found")
+        if "version" in query:
+            self._shortcut_ran(SHORTCUT_UPDATER, query)
+        path = self.server.static_root / "shortcuts" / f"{name}.shortcut"
+        self._serve_file(path, path.name, self.command == "HEAD", "application/octet-stream")
+        if self.command == "GET":
+            # If it was not added after all, the old one says so on its next run.
+            self.app.outbox.shortcut_seen(name, SHORTCUT_VERSIONS[name])
+
     def _h_ipad_import(self, params: dict, query: dict) -> None:
         if _query(query, "format") == "return":
             self._send_bytes(self._return_url(self._ipad_url()).encode(), "text/plain; charset=utf-8")
@@ -807,6 +851,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         limit = int(_query(query, "limit", "0"))
         if limit < 0:
             raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid batch size")
+        self._shortcut_ran("Kira Photos" if _query(query, "destination") == "photos" else "Kira Import", query)
         items = self.app.outbox.items("waiting")
         prefix = "/api/ipad/import"
         if _query(query, "destination") == "photos":
@@ -920,6 +965,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._send_json(self.app.outbox.clear())
 
     def _h_ipad_replace(self, params: dict, query: dict) -> None:
+        self._shortcut_ran("Kira Cleanup", query)
         window = self.app.outbox.replacement_window()
         base = self._ipad_url()
         window["match_url"] = self._shortcut_url(base, "/api/ipad/replace/match") if window["count"] else ""
@@ -996,6 +1042,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         finally:
             staged.unlink(missing_ok=True)
         if _query(query, "format") == "text":
+            self._shortcut_ran("Kira + Photos" if _query(query, "photos") == "1" else "Send to Kira", query)
             if _query(query, "photos") == "1":
                 # Kira + Photos uses the "Saved " prefix to add only new exports to the camera roll.
                 if result["status"] == "duplicate":
@@ -1344,7 +1391,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         if path in {"/api/ipad/receive", "/api/ipad/import", "/api/ipad/replace"} or (
-            path.startswith(("/api/ipad/import/", "/api/ipad/replace/"))
+            path.startswith(("/api/ipad/import/", "/api/ipad/replace/", "/api/ipad/shortcut/"))
             and path not in {"/api/ipad/replace/retry", "/api/ipad/replace/mode"}
         ):
             if supplied and secrets.compare_digest(supplied, self._shortcut_token(path)):

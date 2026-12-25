@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import re
 import uuid
@@ -28,6 +29,16 @@ from .media import safe_filename, sha256_file, utc_now
 
 HINT_DAYS = 60
 INBOX_SHOOT = "iPad inbox"
+# The version of each shortcut in web/shortcuts, see scripts/build_ipad_shortcuts.py. The first ones sent none.
+SHORTCUT_UPDATER = "Kira Updater"
+SHORTCUT_VERSIONS = {
+    SHORTCUT_UPDATER: 1,
+    "Kira Import": 2,
+    "Kira Photos": 2,
+    "Send to Kira": 2,
+    "Kira + Photos": 2,
+    "Kira Cleanup": 2,
+}
 PHOTOS_EXTENSIONS = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".tif", ".tiff"}
 REPLACE_BATCH_LIMIT = 200
 REPLACE_CHUNK_BYTES = 160 * 1024 * 1024
@@ -168,6 +179,17 @@ class Outbox:
 
     def close(self) -> None:
         self._prefetch_pool.shutdown(wait=False, cancel_futures=True)
+
+    def shortcuts(self) -> dict[str, int]:
+        """The version of each shortcut last seen on the iPad, 0 when it never ran."""
+        seen = json.loads(self.state.get("ipad_shortcuts") or "{}")
+        return {name: seen.get(name, 0) for name in SHORTCUT_VERSIONS}
+
+    def shortcut_seen(self, name: str, version: int) -> None:
+        with self.library.lock:
+            seen = self.shortcuts()
+            if seen[name] != version:
+                self.state.set("ipad_shortcuts", json.dumps({**seen, name: version}))
 
     def replace_mode(self) -> str:
         if self.library.ipad_auto_backup:

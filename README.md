@@ -168,15 +168,22 @@ On the **iPad** page, click **Turn on iPad access** (until then only your PC can
 
 ### Ready-made Shortcuts
 
-Download the shortcuts you need from Kira's **iPad** page in Safari (open each from Safari's Downloads list and tap **Add Shortcut**):
+1. On Kira's **iPad** page in Safari, tap **Get Kira Updater**, open it from Safari's Downloads list and tap **Add Shortcut**. You do this once.
+2. Tap the shortcuts you need. Kira Updater hands each one to the Shortcuts app, which asks you to add it, or to **Replace** the copy you have.
+
 
 | Shortcut | When to use it | What it does |
 | --- | --- | --- |
+| **Kira Updater** | Adding and updating the others | Fetches the shortcut you tapped on the iPad page and opens it in Shortcuts under its exact name. |
 | **Kira Import** | Starting in **Lightroom** *(default)* | Imports queued originals — including RAWs — straight into Lightroom and saves your PC's return address (`Kira-Return.txt`). |
 | **Kira Photos** | Starting in **Apple Photos** | Saves queued camera JPEGs into Apple Photos in chunked ZIPs (RAW-only items stay queued for Lightroom). |
 | **Send to Kira** | Sending finished edits back | Uploads exported edits from Lightroom or Apple Photos over Wi-Fi straight into the right shoot. Check **Recently received from iPad** to verify. |
 | **Kira + Photos** | Sending to Kira **and** Apple Photos *(optional)* | Uploads new Lightroom exports to Kira and saves a copy to Apple Photos once Kira accepts them (skips repeat exports already in Kira). |
 | **Kira Cleanup** | Replacing Photos originals with Kira edits *(optional)* | Matches pending camera JPEGs in Apple Photos in one fast pass, downloads missing Finals in batches, previews only the originals, and moves confirmed originals to Recently Deleted. |
+
+**Updates:** Each shortcut tells Kira its version when it runs. When your Kira has a newer one, the shortcut offers **Update now**, and the iPad page lists it as out of date. Copies from Kira 1.0.0 or earlier can't offer the update themselves, so they only show up on the iPad page, after their next run.
+
+**Numbered copies** such as **Kira Cleanup 2** come from downloading a shortcut again in Safari, which numbers the file. Delete them in the Shortcuts app and keep the one without a number, because Kira runs shortcuts by name.
 
 ### Recommended iPad workflows
 
@@ -187,7 +194,7 @@ Download the shortcuts you need from Kira's **iPad** page in Safari (open each f
 <details>
 <summary>How <strong>Kira Cleanup</strong> (Update Photos) works</summary>
 
-1. Install **Kira Cleanup** from the iPad page (choose **Replace** if updating) and tap **Update Photos** once to connect (`Kira-Cleanup.txt`). After that, you can also run it directly from the Shortcuts app.
+1. Get **Kira Cleanup** on the iPad page and tap **Update Photos** once to connect (`Kira-Cleanup.txt`). After that, you can also run it directly from the Shortcuts app.
 2. Each run scans up to **200 pending camera JPEGs** saved via **Kira Photos** in the last 60 days that now have a newer iPad JPEG marked **Final** in Kira.
 3. Choose an **Edit transfer** mode on the iPad page:
    - **Exact file (lossless)** — transfers the exact bytes *(required when iPad Google Photos auto-backup is enabled)*.

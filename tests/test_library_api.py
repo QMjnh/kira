@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from datetime import UTC, datetime, timedelta
@@ -29,6 +30,7 @@ from kira.errors import KiraError
 from kira.google_photos_web import GooglePhotosWebError
 from kira.gphotos import google_hash_of
 from kira.gpindex import dedup_key_of
+from kira.ipad import SHORTCUT_VERSIONS
 from kira.library import Library
 from kira.main import STATIC_ROOT
 from kira.metadata import read_metadata
@@ -344,6 +346,63 @@ class LibraryWorkflowTest(unittest.TestCase):
             self.assertEqual(fetch(upload, edit.read_bytes()).decode(), f"Saved Photo {i}_edit1.jpg")
             self.assertIn("already in the library", fetch(upload, edit.read_bytes()).decode())
         self.assertTrue(all(item["returned"] for item in self.request("GET", "/api/ipad/outbox")["items"]))
+
+    @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
+    def test_ipad_shortcuts_hear_about_newer_versions_of_themselves(self, _local_ip) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        outbox = self.request("GET", "/api/ipad/outbox")
+        upload, manifest, cleanup = outbox["return_url"], outbox["import_url"], outbox["replace_url"]
+
+        def fetch(url, body=None):
+            with urllib.request.urlopen(url, data=body, timeout=10) as response:
+                return response.read()
+
+        def shortcuts(state):
+            return {item["name"] for item in self.request("GET", "/api/ipad/outbox")["shortcuts"] if item[state]}
+
+        self.assertEqual({item["name"] for item in outbox["shortcuts"]}, set(SHORTCUT_VERSIONS))
+        self.assertEqual(shortcuts("installed") | shortcuts("outdated"), set())
+
+        # The first shortcuts did not send a version, but each makes requests of its own. The connection test does not count.
+        fetch(manifest + "&connect=1&format=return")
+        fetch(manifest + "&connect=1")
+        self.assertEqual(shortcuts("installed"), set())
+        edit = make_photo(self.temp / "export.jpg", taken="2026:07:01 10:00:00", seed=1)
+        first_run = {
+            "Kira Import": (manifest,),
+            "Kira Photos": (manifest + "&destination=photos&mode=chunks",),
+            "Kira Cleanup": (cleanup,),
+            "Send to Kira": (upload, edit.read_bytes()),
+            "Kira + Photos": (upload + "&photos=1", edit.read_bytes()),
+        }
+        for count, request in enumerate(first_run.values(), start=1):
+            fetch(*request)
+            self.assertEqual(shortcuts("outdated"), set(list(first_run)[:count]))
+
+        for name, version in SHORTCUT_VERSIONS.items():
+            check = f"{upload}&shortcut={urllib.parse.quote(name, safe='')}&version="
+            self.assertEqual(fetch(check + str(version)), b"Up to date")
+            self.assertNotIn(name, shortcuts("outdated"))
+            update = fetch(check + str(version - 1)).decode()
+            with urllib.request.urlopen(update, timeout=10) as response:
+                self.assertEqual(response.headers.get_filename(), f"{name}.shortcut")
+                self.assertEqual(response.read(), (STATIC_ROOT / "shortcuts" / f"{name}.shortcut").read_bytes())
+            self.assertIn(name, shortcuts("installed"))
+            self.assertNotIn(name, shortcuts("outdated"))
+        fetch(cleanup)  # An old "Kira Cleanup 2" that is still around.
+        self.assertEqual(shortcuts("outdated"), {"Kira Cleanup"})
+        fetch(cleanup + f"&version={SHORTCUT_VERSIONS['Kira Cleanup']}")
+        self.assertEqual(shortcuts("outdated"), set())
+
+        for address, status in (
+            (upload + "&shortcut=Other&version=1", 404),
+            (upload + "&shortcut=Kira%20Cleanup&version=x", 400),
+            (update.replace("Cleanup", "Import"), 401),
+            (self.base + "/api/ipad/shortcut/Kira%20Cleanup.shortcut", 401),
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                fetch(address)
+            self.assertEqual(refused.exception.code, status)
 
     @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
     def test_apple_photos_import_uses_one_camera_jpeg_and_leaves_raw_only_for_lightroom(self, _local_ip) -> None:
@@ -1819,7 +1878,7 @@ class LibraryWorkflowTest(unittest.TestCase):
 
     def test_ipad_setup_downloads_signed_shortcuts_with_their_launch_names(self) -> None:
         page = self.request("GET", "/").decode()
-        for name in ("Kira Photos", "Kira Import", "Send to Kira", "Kira + Photos", "Kira Cleanup"):
+        for name in SHORTCUT_VERSIONS:
             filename = f"{name}.shortcut"
             path = "/shortcuts/" + filename.replace(" ", "%20")
             self.assertIn(f'href="{path}"', page)
