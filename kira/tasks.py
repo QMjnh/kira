@@ -71,6 +71,7 @@ class Task:
         self.started_at = utc_now()
         self.finished_at = ""
         self.cancelled = threading.Event()
+        self.ended = threading.Event()
 
     def progress(self, done: int, total: int, current: str = "") -> None:
         self.done, self.total, self.current = done, total, current
@@ -138,6 +139,15 @@ class TaskRunner:
             if task.state == "running":
                 task.state, task.error = "failed", task.error or "Task stopped unexpectedly"
             task.finished_at = utc_now()
+            task.ended.set()
+
+    def follow(self, started: dict, parent: Task) -> Task:
+        """Wait inside ``parent`` for a task that ``start`` returned. Stopping ``parent`` stops it too."""
+        task = self.tasks[started["id"]]
+        while not task.ended.wait(0.2):
+            if parent.cancelled.is_set():
+                task.cancelled.set()
+        return task
 
     def get(self, task_id: str) -> dict:
         task = self.tasks.get(task_id)
@@ -151,6 +161,10 @@ class TaskRunner:
             raise KiraError(HTTPStatus.NOT_FOUND, "Task not found")
         task.cancelled.set()
         return task.view()
+
+    def cancel_all(self) -> None:
+        for task in list(self.tasks.values()):
+            task.cancelled.set()
 
     def list(self) -> list[dict]:
         with self.lock:

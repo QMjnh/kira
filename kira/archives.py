@@ -15,6 +15,9 @@ from .errors import KiraError
 from .library import Library
 from .media import CHUNK_COPY_SIZE, JPEG_EXTENSIONS, PHOTO_EXTENSIONS, RAW_EXTENSIONS
 
+# Where ZIPs go on a card, by whether they include JPEGs without a Final.
+CARD_FOLDERS = {False: "Kira Backups", True: "Kira Backups - All JPEGs"}
+
 
 @dataclass(frozen=True)
 class Member:
@@ -44,10 +47,14 @@ class Archive:
     def marker(self) -> bytes:
         return f"Kira/1/{self.shoot_id}/".encode()
 
+    @property
+    def comment(self) -> bytes:
+        return self.marker + self.fingerprint.encode()
+
     def write(self, target: Path, task=None) -> None:
         """Stream the selected bytes and check against the import hashes before publishing."""
         with zipfile.ZipFile(target, "x", compression=zipfile.ZIP_STORED) as out:
-            out.comment = self.marker + self.fingerprint.encode()
+            out.comment = self.comment
             for member in self.members:
                 digest = hashlib.sha256()
                 with (
@@ -119,6 +126,18 @@ def plan(library: Library, *, raws: bool = False, all_jpegs: bool = False) -> li
     return sorted(result, key=lambda a: a.relative)
 
 
+def behind(library: Library, folder: Path, all_jpegs: bool) -> int:
+    """How many ZIPs ``export_card`` would write there, from the comment each ZIP carries. The files stay unread."""
+    count = 0
+    for archive in plan(library, all_jpegs=all_jpegs):
+        try:
+            with zipfile.ZipFile(folder / CARD_FOLDERS[all_jpegs] / archive.relative) as old:
+                count += old.comment != archive.comment
+        except (OSError, zipfile.BadZipFile):
+            count += 1
+    return count
+
+
 def export_card(library: Library, folder: Path, all_jpegs: bool, task=None) -> dict:
     """Write verified ZIPs beside camera folders. Never remove other files to make room."""
     root = library._require_online().resolve()
@@ -127,7 +146,7 @@ def export_card(library: Library, folder: Path, all_jpegs: bool, task=None) -> d
         raise KiraError(HTTPStatus.BAD_REQUEST, "Choose an existing destination outside the library.")
     if any(part.upper() in {"DCIM", "PRIVATE", "AVF_INFO"} for part in folder.parts):
         raise KiraError(HTTPStatus.BAD_REQUEST, "Choose the card root, outside camera folders.")
-    base = folder / ("Kira Backups - All JPEGs" if all_jpegs else "Kira Backups")
+    base = folder / CARD_FOLDERS[all_jpegs]
     if base.resolve() != base or base.is_relative_to(root) or root.is_relative_to(base):
         raise KiraError(HTTPStatus.BAD_REQUEST, "Choose a different backup destination.")
     report = {"written": 0, "unchanged": 0, "failed": [], "folder": str(base)}
@@ -148,7 +167,7 @@ def export_card(library: Library, folder: Path, all_jpegs: bool, task=None) -> d
             with zipfile.ZipFile(target) as old:
                 if not old.comment.startswith(archive.marker):
                     raise KiraError(HTTPStatus.CONFLICT, f"Another ZIP already exists at {target}")
-                if old.comment == archive.marker + archive.fingerprint.encode():
+                if old.comment == archive.comment:
                     try:
                         archive.verify(target, task)
                     except InterruptedError:

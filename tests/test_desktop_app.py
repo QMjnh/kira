@@ -1,4 +1,4 @@
-"""What the Windows desktop app relies on: where data lives, one Kira at a time, a clean stop, iPad access."""
+"""What the Windows desktop app relies on: where data lives, one Kira at a time, a clean stop, mobile access."""
 
 from __future__ import annotations
 

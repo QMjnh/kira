@@ -32,6 +32,7 @@ from kira.google_photos_web import GooglePhotosWebService  # noqa: E402
 from kira.gphotos import PhotosSync  # noqa: E402
 from kira.gpindex import dedup_key_of  # noqa: E402
 from kira.library import Library  # noqa: E402
+from kira.tasks import Task  # noqa: E402
 
 
 class FakeResponse:
@@ -183,6 +184,31 @@ class GoogleTransferOptimizationTests(unittest.TestCase):
         ):
             self.assertEqual(drive.backup()["updated"], 1)
         self.assertEqual(calls, ["PATCH", "PUT"])
+
+        # Stopping ends an upload between two chunks and says meanwhile how far it is.
+        (shoot["path"] / "edit.jpg").write_bytes(b"edited")
+        big = self.root / "big.zip"
+        big.write_bytes(b"x" * 3_000_000)
+        task, sent = Task("drive-backup", "Back up"), []
+
+        def chunk(url, data, headers, method="POST", timeout=300):
+            if method == "PATCH":
+                return 200, {"location": "session"}, b""
+            sent.append(task.current)
+            if len(sent) == 2:
+                task.cancelled.set()
+            return 308, {}, b""
+
+        with (
+            patch.object(drive, "_folder", return_value="year"),
+            patch.object(drive, "_token", return_value="token"),
+            patch.object(drive_mod, "RESUMABLE_CHUNK_SIZE", 1_000_000),
+            patch.object(drive_mod, "send_bytes", side_effect=chunk),
+            self.assertRaises(InterruptedError),
+        ):
+            previous = drive._stored()[shoot["id"]]
+            drive._upload_resumable(big, 3_000_000, "big.zip", "year", "digest", previous, task)
+        self.assertEqual(sent, ["big.zip: 0 of 3 MB", "big.zip: 1 of 3 MB"])
         self.assertEqual(drive.status()["pending"], 0)
         with patch.object(drive_mod, "request_json", return_value={"trashed": True}):
             self.assertFalse(drive._check_remote(drive._stored()[shoot["id"]]))

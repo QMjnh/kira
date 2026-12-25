@@ -320,6 +320,28 @@ class GooglePhotosIndex:
     def _skipped(self) -> set[str]:
         return {row["media_key"] for row in self.state.execute("SELECT media_key FROM gp_skipped")}
 
+    def known(self) -> set[str]:
+        """Every item the last scan found."""
+        return {row["media_key"] for row in self.state.execute("SELECT media_key FROM gp_items")}
+
+    def missing(self) -> set[str]:
+        """Scanned items that nothing in the library corresponds to, apart from skipped ones."""
+        rows = self.state.execute("SELECT media_key FROM gp_items WHERE status='missing'")
+        return {row["media_key"] for row in rows} - self._skipped()
+
+    def phone_without_copy(self) -> int:
+        """Phone photos no scanned item belongs to, not even as another version. Reads no photo files."""
+        rows = self.state.execute(
+            "SELECT json_extract(match, '$.photo_id') AS id FROM gp_items WHERE match IS NOT NULL"
+        )
+        matched = {row["id"] for row in rows}
+        with self.library.lock:
+            return sum(
+                photo.get("origin") == "phone" and not photo.get("rejected") and photo["id"] not in matched
+                for shoot in self.library.shoots.values()
+                for photo in shoot["photos"].values()
+            )
+
     def skip(self, keys: list[str], skipped: bool) -> dict:
         """Set scanned items aside as never meant for the library, or bring them back."""
         if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k for k in keys):

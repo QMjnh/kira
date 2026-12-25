@@ -180,6 +180,27 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .received-detail { display: grid; height: 100%; grid-template-rows: minmax(0, 1fr) auto; }
 .received-detail > .row { padding: 12px 16px; overflow-wrap: anywhere; }
 
+/* Sync */
+.sync-headline { margin: 0 0 4px; font-weight: 650; }
+.sync-row { padding: 16px 20px; margin-bottom: 12px; }
+.sync-row h2 { margin: 0; }
+.sync-row p { margin: 0; font-size: 14px; }
+.sync-row p a { white-space: nowrap; font-weight: 650; }
+.sync-row .bar { max-width: 420px; }
+.sync-step { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 2px 10px; align-items: center; }
+.sync-step > input { width: 16px; height: 16px; margin: 0; accent-color: var(--forest); }
+.sync-step > .row { font-size: 14px; }
+.sync-step label { font-size: 14px; }
+.sync-step .small-text { grid-column: 2; }
+.sync-step input[list] { flex: 0 1 240px; width: 240px; padding: 6px 10px; }
+.pill.failed { background: #f8e5e3; color: var(--danger); }
+#sync-outcomes { padding: 12px 20px; margin-bottom: 12px; font-size: 14px; }
+#sync-outcomes summary { font-weight: 650; }
+#sync-outcomes .stack { margin-top: 12px; }
+#sync-outcomes ul { margin: 4px 0; padding-left: 20px; line-height: 1.6; }
+#sync-outcomes .notice { margin: 4px 0 0; padding: 6px 10px; }
+#sync-outcomes p:not(.notice) { margin: 4px 0 0; }
+
 /* Photo dialog */
 dialog { border: 0; border-radius: 18px; padding: 0; box-shadow: var(--shadow); }
 dialog::backdrop { background: rgba(14, 24, 19, .55); }

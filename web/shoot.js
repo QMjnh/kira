@@ -1,6 +1,14 @@
-/* Shoot filters, versions and actions shared by the grid and photo dialogs. */
+/* Shoot filters, versions and actions shared by the grid and photo dialogs, and how the page writes amounts. */
 (function (root) {
   'use strict';
+
+  const plural = (count, word, many = `${word}s`) => `${count} ${count === 1 ? word : many}`;
+  const bytes = (value) => {
+    if (!value) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const index = Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024)));
+    return `${(value / 1024 ** index).toFixed(index ? 1 : 0)} ${units[index]}`;
+  };
 
   const isVideoName = (name) => /\.(3g2|3gp|avi|m2ts|m4v|mkv|mov|mp4|mpe?g|mts|webm|wmv)$/i.test(name);
   const TO_EDIT_TAG = 'to-edit';
@@ -94,7 +102,7 @@
   const exported = {
     TO_EDIT_TAG, isMedia, driveGroups, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
     versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
-    shootNameFor,
+    shootNameFor, plural, bytes,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = exported;
   else root.KiraShoot = exported;

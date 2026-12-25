@@ -177,6 +177,10 @@ def _set_read_only(path: Path, read_only: bool) -> None:
         pass
 
 
+def is_to_edit(photo: dict) -> bool:
+    return any(tag.casefold() == TO_EDIT_TAG for tag in photo.get("tags", []))
+
+
 class Library:
     def __init__(self, data_root: Path, root: Path | None = None) -> None:
         self.data_root = data_root.resolve()
@@ -640,9 +644,7 @@ class Library:
             "photo_count": len(kept),
             "rejected_count": len(photos) - len(kept),
             "edited_count": sum(1 for photo in kept if self.effective_final(photo)),
-            "to_edit_count": sum(
-                1 for photo in kept if any(tag.casefold() == TO_EDIT_TAG for tag in photo.get("tags", []))
-            ),
+            "to_edit_count": sum(map(is_to_edit, kept)),
             "first_capture": min(times, default=""),
             "last_capture": max(times, default=""),
             "cover": self._shoot_cover(kept, has_times=bool(times)),
@@ -1628,7 +1630,11 @@ class Library:
         return sorted(map(Path, self._source_entries(source)), key=self._source_order)
 
     def _recognise(
-        self, source: Path, files: dict[str, tuple[int, int]], progress: Callable | None = None
+        self,
+        source: Path,
+        files: dict[str, tuple[int, int]],
+        progress: Callable | None = None,
+        cancelled: threading.Event | None = None,
     ) -> dict[str, tuple[str, str, str]]:
         """Match a previous scan or import by path, size and time, then look up the digest in this library."""
         receipts = self.state.import_receipts(source)
@@ -1683,7 +1689,7 @@ class Library:
         candidates = [p for p in unknown if (os.path.basename(p).casefold(), files[p][0]) in names]
         matched = []
         for index, (path, digest, error) in enumerate(
-            ordered_parallel(candidates, lambda p: sha256_file(Path(p)), HASH_WORKERS), 1
+            ordered_parallel(candidates, lambda p: sha256_file(Path(p)), HASH_WORKERS, cancelled), 1
         ):
             if error is None and match(path, digest):
                 size, mtime = files[path]
@@ -1698,7 +1704,13 @@ class Library:
         return found
 
     def import_folder(
-        self, source: Path, shoot_id: str, *, source_kind: str = "folder", progress: Callable | None = None
+        self,
+        source: Path,
+        shoot_id: str,
+        *,
+        source_kind: str = "folder",
+        progress: Callable | None = None,
+        cancelled: threading.Event | None = None,
     ) -> dict:
         """Copy everything new from a card or folder into a shoot. The source is never changed.
 
@@ -1716,7 +1728,7 @@ class Library:
         files = self._source_entries(source)
         if progress:
             progress(0, len(files), "Looking for files the library already has")
-        known = self._recognise(source, files, progress)
+        known = self._recognise(source, files, progress, cancelled)
         report = {
             "total": len(files),
             "counts": {"duplicate": len(known)} if known else {},
@@ -1750,6 +1762,7 @@ class Library:
                 todo,
                 lambda path: self._stage(path, path.name),
                 STAGE_WORKERS,
+                cancelled,
                 discard=lambda staged: staged[0].unlink(missing_ok=True),
             ),
             start=1,
@@ -1824,6 +1837,70 @@ class Library:
 
     # -- Rescanning a shoot folder ----------------------------------------------------
 
+    def _shoot_files(self, shoot: dict) -> tuple[dict[Path, tuple[dict | None, dict]], dict[Path, os.stat_result]]:
+        """The files a shoot's manifest lists, and the files that are in its folders."""
+        tracked: dict[Path, tuple[dict | None, dict]] = {}
+        for photo in shoot["photos"].values():
+            for record in photo["files"]:
+                tracked[self.file_path(shoot, photo, record)] = (photo, record)
+        for record in shoot.get("loose", []):
+            tracked[shoot["path"] / record["name"]] = (None, record)
+
+        # Windows directory listings include file size and write time. Snapshot each
+        # folder once, before an overwritten original can be renamed into a new edit.
+        listed = {}
+        for folder in (shoot["path"], shoot["path"] / REJECTS_DIR, shoot["path"] / COPIES_DIR):
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if entry.is_file():
+                            listed[Path(entry.path)] = entry.stat()
+            except FileNotFoundError:
+                if folder == shoot["path"] or folder.exists():
+                    raise
+        return tracked, listed
+
+    @staticmethod
+    def _untracked(tracked: dict, listed: dict) -> list[Path]:
+        return [
+            path
+            for path in listed
+            if path not in tracked
+            and path.parent.name != COPIES_DIR
+            and path.name != MANIFEST_NAME
+            and not path.name.startswith((".", "~"))
+            and path.suffix.casefold() not in TEMPORARY_SUFFIXES
+            and file_kind(path) != "other"
+        ]
+
+    def folder_changes(self) -> list[dict]:
+        """Shoots whose folder no longer matches the manifest, from listings alone. ``rescan`` files the changes."""
+        self._require_online()
+        found = []
+        for shoot in list(self.shoots.values()):
+            change = {"shoot_id": shoot["id"], "name": shoot["name"], "added": 0, "changed": 0, "missing": []}
+            with self.lock:
+                if shoot["id"] not in self.shoots:
+                    continue
+                try:
+                    tracked, listed = self._shoot_files(shoot)
+                except OSError:
+                    self._require_online()  # an unplugged drive is not a deleted folder
+                    found.append({**change, "gone": True})
+                    continue
+                change["added"] = len(self._untracked(tracked, listed))
+                for path, (_, record) in tracked.items():
+                    info = listed.get(path)
+                    if record.get("missing"):
+                        change["added"] += bool(info and info.st_size == record["size"])  # it came back
+                    elif info is None:
+                        change["missing"].append(record["sha256"])
+                    elif (info.st_size, info.st_mtime_ns) != (record["size"], record["mtime_ns"]):
+                        change["changed"] += 1
+            if change["added"] or change["changed"] or change["missing"]:
+                found.append({**change, "gone": False})
+        return found
+
     def rescan(self, shoot_id: str) -> dict:
         """Notice files saved into the shoot folder by an editor, and files that changed or vanished."""
         self._require_online()
@@ -1831,26 +1908,7 @@ class Library:
         with self.lock:
             shoot = self.shoot(shoot_id)
             report["regrouped"] = self._regroup_legacy(shoot)
-            tracked: dict[Path, tuple[dict | None, dict]] = {}
-            for photo in shoot["photos"].values():
-                for record in photo["files"]:
-                    tracked[self.file_path(shoot, photo, record)] = (photo, record)
-            for record in shoot.get("loose", []):
-                tracked[shoot["path"] / record["name"]] = (None, record)
-
-            # Windows directory listings include file size and write time. Snapshot each
-            # folder once, before an overwritten original can be renamed into a new edit.
-            listed = {}
-            for folder in (shoot["path"], shoot["path"] / REJECTS_DIR, shoot["path"] / COPIES_DIR):
-                try:
-                    with os.scandir(folder) as entries:
-                        for entry in entries:
-                            if entry.is_file():
-                                listed[Path(entry.path)] = entry.stat()
-                except FileNotFoundError:
-                    if folder == shoot["path"] or folder.exists():
-                        raise
-
+            tracked, listed = self._shoot_files(shoot)
             for path, (photo, record) in tracked.items():
                 info = listed.get(path)
                 if info is None:
@@ -1884,16 +1942,7 @@ class Library:
                     record.update(sha256=digest, size=info.st_size, mtime_ns=info.st_mtime_ns)
                 self._touch(shoot)
 
-            untracked = [
-                path
-                for path in listed
-                if path not in tracked
-                and path.parent.name != COPIES_DIR
-                and path.name != MANIFEST_NAME
-                and not path.name.startswith((".", "~"))
-                and path.suffix.casefold() not in TEMPORARY_SUFFIXES
-                and file_kind(path) != "other"
-            ]
+            untracked = self._untracked(tracked, listed)
             order = {"photo": 0, "video": 1, "project": 2, "sidecar": 3}
             untracked.sort(key=lambda path: (order[file_kind(path)], natural_key(path.name)))
         for path in untracked:

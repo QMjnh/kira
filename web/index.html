@@ -19,6 +19,7 @@
         </a>
         <nav id="nav" class="nav hidden" aria-label="Sections">
           <a href="#library" data-view="library">Library</a>
+          <a href="#sync" data-view="sync" class="desktop-only">Sync <span id="sync-badge" class="badge warn hidden" title="Found by the last check"></span></a>
           <a href="#import" data-view="import" class="desktop-only">Import <span id="gphotos-badge" class="badge warn hidden" title="Google Photos items missing from the library"></span></a>
           <a href="#drives" data-view="drives" class="desktop-only">Local drives</a>
           <a href="#review" data-view="review">Review <span id="review-badge" class="badge hidden"></span></a>
@@ -96,6 +97,7 @@
           <div class="row desktop-only">
             <button id="empty-trash" class="quiet-button hidden" type="button">Empty trash</button>
             <button id="new-shoot" class="quiet-button" type="button">New shoot</button>
+            <a class="quiet-button link-button" href="#sync/check" title="Check your shoot folders, cards, mobile, Google Drive and Google Photos">Check everything</a>
             <a class="primary-button link-button" href="#import">Import photos</a>
           </div>
         </div>
@@ -110,6 +112,26 @@
         <p id="library-offline" class="notice warn hidden">The library drive is not connected. You can only browse previews.</p>
         <div id="shoot-grid" class="shoot-grid"></div>
         <p id="library-empty" class="empty hidden">No shoots yet. <a href="#import">Import photos</a> from a memory card or any folder to start.</p>
+      </section>
+
+      <!-- Sync: every place at once -->
+      <section id="view-sync" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>Sync</h1>
+            <p id="sync-headline" class="sync-headline" role="status"></p>
+            <p id="sync-checked" class="muted small-text"></p>
+          </div>
+          <div class="row wrap">
+            <button id="sync-stop" class="quiet-button hidden" type="button">Stop</button>
+            <button id="sync-check" class="primary-button" type="button">Check everything</button>
+            <button id="sync-run" class="primary-button hidden" type="button"></button>
+          </div>
+        </div>
+        <details id="sync-outcomes" class="card hidden"><summary></summary><div class="stack"></div></details>
+        <div id="sync-rows"></div>
+        <datalist id="sync-shoots"></datalist>
+        <p class="muted small-text">Checking changes nothing. Syncing runs the steps you leave ticked, then checks again. It does not delete or archive photos in Google Photos or on a paired device.</p>
       </section>
 
       <!-- One shoot -->
@@ -771,6 +793,7 @@
   </div>
   <script src="/sha256.js"></script>
   <script src="/shoot.js"></script>
+  <script src="/sync.js"></script>
   <script src="/compare.js"></script>
   <script src="/quick_edit.js"></script>
   <script src="/app.js"></script>
