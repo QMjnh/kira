@@ -138,10 +138,17 @@ def main() -> None:
     check("without leaving old files behind", not stale.exists())
     check("the settings are still there", again["token"] == kira["token"] and not again["suggested_library"])
 
-    subprocess.run([program / "unins000.exe", "/VERYSILENT", "/SUPPRESSMSGBOXES"], env=environment, timeout=300)
+    in_use = (profile / "Kira" / "webview" / "in use.txt").open("w", encoding="utf-8")
+    log = temp / "uninstall.log"
+    uninstall = [program / "unins000.exe", "/VERYSILENT", "/SUPPRESSMSGBOXES", f"/LOG={log}"]
+    subprocess.run(uninstall, env=environment, timeout=300)
     wait("removing it closes Kira and deletes it", lambda: not bootstrap() and not program.exists())
+    time.sleep(1)  # the cache comes after the program, and a file in it is still open
+    in_use.close()
+    # It goes on in the background, and what happens to the settings comes last.
+    wait("the uninstaller finishes", lambda: "Log closed." in log.read_text(encoding="utf-8", errors="replace"))
     check("also from the Start menu", not SHORTCUT.exists())
-    check("with its browser cache", not (profile / "Kira" / "webview").exists())
+    check("with its browser cache, even when that is in use for a moment", not (profile / "Kira" / "webview").exists())
     check(
         "but keeps the settings and the photos",
         (profile / "Kira/data/config.json").exists() and (temp / "Library").exists(),
