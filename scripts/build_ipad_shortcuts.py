@@ -375,6 +375,8 @@ def return_edits(*, save_to_photos: bool = False) -> list[dict]:
         *(save_new_export() if save_to_photos else []),
         action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2, UUID=identifier("receipts")),
         action("showresult", Text=text(output("receipts", "Repeat Results"))),
+        # Otherwise the receipt is also the shortcut's output, which takes another permission.
+        action("nothing"),
     ]
 
 
@@ -709,6 +711,10 @@ def build(folder: Path) -> None:
         ("Kira + Photos", return_edits(save_to_photos=True)),
         ("Kira Cleanup", cleanup_photos()),
     ]:
+        # Shortcuts files "Always Allow" under the UUID of the action that asked. Since macOS 26 and its iPadOS
+        # counterpart, an action without one gets a new one on every run, and so asks every time.
+        for index, step in enumerate(actions):
+            step["WFWorkflowActionParameters"].setdefault("UUID", identifier(f"{name}/{index}"))
         share = name in {"Send to Kira", "Kira + Photos"}
         workflow = {
             "WFWorkflowName": name,

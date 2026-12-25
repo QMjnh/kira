@@ -33,11 +33,11 @@ INBOX_SHOOT = "iPad inbox"
 SHORTCUT_INSTALLER = "Kira Installer"
 SHORTCUT_VERSIONS = {
     SHORTCUT_INSTALLER: 1,
-    "Kira Import": 4,
-    "Kira Photos": 4,
-    "Send to Kira": 4,
-    "Kira + Photos": 4,
-    "Kira Cleanup": 4,
+    "Kira Import": 5,
+    "Kira Photos": 5,
+    "Send to Kira": 5,
+    "Kira + Photos": 5,
+    "Kira Cleanup": 5,
 }
 PHOTOS_EXTENSIONS = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".tif", ".tiff"}
 REPLACE_BATCH_LIMIT = 200

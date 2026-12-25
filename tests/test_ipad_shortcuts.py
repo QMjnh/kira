@@ -71,9 +71,9 @@ class ShortcutsTest(unittest.TestCase):
                         self.assertEqual(blocks[-1], group)
                         if mode == 2:
                             blocks.pop()
-                    if "UUID" in parameters:
-                        self.assertNotIn(parameters["UUID"], done)
-                        done.add(parameters["UUID"])
+                    # Shortcuts files "Always Allow" under it, so an action without one asks every time.
+                    self.assertNotIn(parameters["UUID"], done)
+                    done.add(parameters["UUID"])
                 self.assertEqual(blocks, [])
 
     def test_shortcuts_say_which_version_they_are(self) -> None:
