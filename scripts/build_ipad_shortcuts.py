@@ -5,7 +5,8 @@ Run from the repository root:
     python scripts/build_ipad_shortcuts.py <folder> --sign web/shortcuts    # signed, to ship
 
 After changing a shortcut, raise its number in ``SHORTCUT_VERSIONS`` (kira/ipad.py) before building it,
-so iPads that have the old one are offered the new one.
+so iPads that have the old one are offered the new one. A new copy has to ask for its permissions again, and
+iPadOS asks per action that sends something, so change shortcuts rarely and add requests only when needed.
 """
 
 import argparse
@@ -14,7 +15,6 @@ import plistlib
 import re
 import sys
 from pathlib import Path
-from urllib.parse import quote
 from urllib.request import Request, urlopen
 from uuid import NAMESPACE_URL, uuid5
 
@@ -59,9 +59,6 @@ RETURN_PATTERN = ORIGIN_PATTERN + r"api/ipad/receive\?token=[a-f0-9]{64}&format=
 CLEANUP_PATTERN = ORIGIN_PATTERN + r"api/ipad/replace\?token=[a-f0-9]{64}\z"
 CLEANUP_FILE = "Kira-Cleanup.txt"
 SHORTCUT_PATTERN = ORIGIN_PATTERN + r"api/ipad/shortcut/[A-Za-z0-9%]+\.shortcut\?token=[a-f0-9]{64}\z"
-UPDATE_PATTERN = (
-    ORIGIN_PATTERN + r"#ipad\z|\Ashortcuts://run-shortcut\?name=Kira%20Installer&input=text&text=[A-Za-z0-9%._-]+\z"
-)
 
 
 def as_text(source: dict) -> dict:
@@ -115,47 +112,6 @@ def stop_without(matches: str, message: str | dict) -> list[dict]:
         action("showresult", Text=message),
         action("exit"),
         action("conditional", GroupingIdentifier=group, WFControlFlowMode=2, UUID=identifier(f"{matches}-found")),
-    ]
-
-
-def offer_update(name: str, address: dict) -> list[dict]:
-    """Tell Kira which version this is, and open the link Kira answers with when there is a newer one.
-
-    The link runs Kira Installer, since a shortcut cannot count on deleting itself while it runs.
-    """
-    found, menu = identifier("update-found"), identifier("update-menu")
-    query = f"&shortcut={quote(name, safe='')}&version={SHORTCUT_VERSIONS[name]}"
-    return [
-        action("downloadurl", WFURL=text(address, query), WFHTTPMethod="GET", UUID=identifier("update-check")),
-        action(
-            "gettext", WFTextActionText=as_text(output("update-check", "Contents of URL")), UUID=identifier("update")
-        ),
-        action(
-            "text.match",
-            WFMatchTextPattern=UPDATE_PATTERN,
-            text=text(output("update", "Text")),
-            UUID=identifier("update-link"),
-        ),
-        action(
-            "conditional",
-            GroupingIdentifier=found,
-            WFControlFlowMode=0,
-            WFCondition=100,
-            WFInput={"Type": "Variable", "Variable": attachment(output("update-link", "Matches"))},
-        ),
-        action(
-            "choosefrommenu",
-            GroupingIdentifier=menu,
-            WFControlFlowMode=0,
-            WFMenuPrompt=f"Kira has a newer {name} shortcut.",
-            WFMenuItems=["Update now", "Later"],
-        ),
-        action("choosefrommenu", GroupingIdentifier=menu, WFControlFlowMode=1, WFMenuItemTitle="Update now"),
-        action("openurl", WFInput=text(output("update-link", "Matches"))),
-        action("exit"),
-        action("choosefrommenu", GroupingIdentifier=menu, WFControlFlowMode=1, WFMenuItemTitle="Later"),
-        action("choosefrommenu", GroupingIdentifier=menu, WFControlFlowMode=2, UUID=identifier("update-chosen")),
-        action("conditional", GroupingIdentifier=found, WFControlFlowMode=2, UUID=identifier("update-offered")),
     ]
 
 
@@ -347,7 +303,6 @@ def import_photos(*, apple_photos: bool = False) -> list[dict]:
             WFSaveFileOverwrite=True,
         ),
         action("conditional", GroupingIdentifier=changed, WFControlFlowMode=2, UUID=identifier("connected")),
-        *offer_update(name, address),
         action("text.match", WFMatchTextPattern="&connect=1$", text=text(SHORTCUT_INPUT), UUID=identifier("connect")),
         action(
             "conditional",
@@ -420,8 +375,6 @@ def return_edits(*, save_to_photos: bool = False) -> list[dict]:
         *(save_new_export() if save_to_photos else []),
         action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2, UUID=identifier("receipts")),
         action("showresult", Text=text(output("receipts", "Repeat Results"))),
-        # Updating ends the run, so the photos go first.
-        *offer_update(name, address),
     ]
 
 
@@ -638,7 +591,6 @@ def cleanup_photos() -> list[dict]:
 
     return [
         *connection,
-        *offer_update("Kira Cleanup", ref("saved")),
         *dict_text(plan, "match_url", "match-url"),
         *branch(
             "no-pending",

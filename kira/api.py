@@ -108,7 +108,6 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "ipad", "outbox", "{item_id}"), ("GET", "HEAD"), "_h_ipad_outbox_file", False),
     (("api", "ipad", "outbox", "{item_id}"), ("DELETE",), "_h_ipad_outbox_remove", False),
     (("api", "ipad", "receive"), ("POST", "PUT"), "_h_ipad_receive", False),
-    (("api", "ipad", "receive"), ("GET",), "_h_ipad_shortcut_check", False),
     (("api", "ipad", "shortcut", "{file}"), ("GET", "HEAD"), "_h_ipad_shortcut", False),
     (("api", "ipad", "received"), ("GET",), "_h_ipad_received", False),
     (("api", "ipad", "replace"), ("GET",), "_h_ipad_replace", False),
@@ -817,23 +816,9 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         installer = quote(SHORTCUT_INSTALLER, safe="")
         return f"shortcuts://run-shortcut?name={installer}&input=text&text={quote(address, safe='')}"
 
-    def _shortcut_ran(self, name: str, query: dict) -> int:
+    def _shortcut_ran(self, name: str, query: dict) -> None:
         """Remember which version of a shortcut the iPad has. The first ones did not say."""
-        version = int(_query(query, "version", "1"))
-        self.app.outbox.shortcut_seen(name, version)
-        return version
-
-    def _h_ipad_shortcut_check(self, params: dict, query: dict) -> None:
-        """Every shortcut knows the saved upload address, so that is where it asks for a newer version of itself."""
-        name = _query(query, "shortcut")
-        if name not in SHORTCUT_VERSIONS:
-            raise KiraError(HTTPStatus.NOT_FOUND, "Shortcut not found")
-        answer = "Up to date"
-        if self._shortcut_ran(name, query) < SHORTCUT_VERSIONS[name]:
-            base = self._ipad_url()
-            ready = self.app.outbox.shortcuts()[SHORTCUT_INSTALLER]
-            answer = self._install_link(base, name) if ready else f"{base}/#ipad"
-        self._send_bytes(answer.encode(), "text/plain; charset=utf-8")
+        self.app.outbox.shortcut_seen(name, int(_query(query, "version", "1")))
 
     def _h_ipad_shortcut(self, params: dict, query: dict) -> None:
         """Kira Installer asks for a shortcut's name, and then for the file."""
@@ -1051,7 +1036,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         finally:
             staged.unlink(missing_ok=True)
         if _query(query, "format") == "text":
-            self._shortcut_ran("Kira + Photos" if _query(query, "photos") == "1" else "Send to Kira", query)
+            shortcut = "Kira + Photos" if _query(query, "photos") == "1" else "Send to Kira"
+            self._shortcut_ran(shortcut, query)
             if _query(query, "photos") == "1":
                 # Kira + Photos uses the "Saved " prefix to add only new exports to the camera roll.
                 if result["status"] == "duplicate":
@@ -1068,6 +1054,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 message = f"Check {name} in Review"
             else:
                 message = f"{name}: {result.get('detail') or result['status']}"
+            message += self.app.outbox.update_hint(shortcut)
             self._send_bytes(message.encode("utf-8"), "text/plain; charset=utf-8")
             return
         self._send_json(result)

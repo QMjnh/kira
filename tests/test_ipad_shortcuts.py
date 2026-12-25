@@ -81,8 +81,6 @@ class ShortcutsTest(unittest.TestCase):
             with self.subTest(name):
                 addresses = json.dumps(self.actions(name, "downloadurl"))
                 self.assertEqual(set(re.findall(r"&version=(\d+)", addresses)), {str(version)})
-                if name != SHORTCUT_INSTALLER:
-                    self.assertIn(f"&shortcut={quote(name, safe='')}&version={version}", addresses)
 
     def test_the_old_copies_are_gone_before_the_new_one_is_added(self) -> None:
         kinds = [step["WFWorkflowActionIdentifier"] for step in self.workflows[SHORTCUT_INSTALLER]["WFWorkflowActions"]]
@@ -97,6 +95,12 @@ class ShortcutsTest(unittest.TestCase):
         for name in set(SHORTCUT_VERSIONS) - {SHORTCUT_INSTALLER}:
             self.assertEqual(self.actions(name, "openin"), [])
 
+    def test_sharing_a_photo_makes_no_request_besides_the_upload(self) -> None:
+        # iPadOS asks for permission for every action that sends something.
+        for name in ("Send to Kira", "Kira + Photos"):
+            (upload,) = self.actions(name, "downloadurl")
+            self.assertEqual(upload["WFHTTPMethod"], "POST")
+
     def test_numbered_copies_count_as_the_same_shortcut(self) -> None:
         find = self.actions(SHORTCUT_INSTALLER, "text.replace")[0]["WFReplaceTextFind"]
         for name in SHORTCUT_VERSIONS:
@@ -107,21 +111,9 @@ class ShortcutsTest(unittest.TestCase):
 
     def test_only_kira_can_point_a_shortcut_at_an_update(self) -> None:
         token = "?token=" + "a" * 64
-        run = "shortcuts://run-shortcut?name=Kira%20Installer&input=text&text="
         for name in SHORTCUT_VERSIONS:
             address = f"{ADDRESS}/shortcut/{quote(name, safe='')}.shortcut{token}"
             self.assertEqual(search(builder.SHORTCUT_PATTERN, address), address)
-            self.assertEqual(
-                search(builder.UPDATE_PATTERN, run + quote(address, safe="")), run + quote(address, safe="")
-            )
-        self.assertTrue(search(builder.UPDATE_PATTERN, "http://192.168.1.10:8787/#ipad"))
-        for answer in (
-            "Up to date",
-            '{"error": "Method not allowed"}',
-            "https://example.com/#ipad",
-            "shortcuts://run-shortcut?name=Other&input=text&text=x",
-        ):
-            self.assertEqual(search(builder.UPDATE_PATTERN, answer), "")
         for address in (
             f"{ADDRESS}/receive{token}",
             f"https://example.com/api/ipad/shortcut/Kira%20Cleanup.shortcut{token}",

@@ -354,8 +354,9 @@ class LibraryWorkflowTest(unittest.TestCase):
             edit = make_photo(
                 self.temp / "export.jpg", taken=f"2026:07:01 10:0{i}:00", software="Lightroom", seed=i, tint=35
             )
-            self.assertEqual(fetch(upload, edit.read_bytes()).decode(), f"Saved Photo {i}_edit1.jpg")
-            self.assertIn("already in the library", fetch(upload, edit.read_bytes()).decode())
+            send = f"{upload}&version={SHORTCUT_VERSIONS['Send to Kira']}"
+            self.assertEqual(fetch(send, edit.read_bytes()).decode(), f"Saved Photo {i}_edit1.jpg")
+            self.assertIn("already in the library", fetch(send, edit.read_bytes()).decode())
         self.assertTrue(all(item["returned"] for item in self.request("GET", "/api/ipad/outbox")["items"]))
 
     @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
@@ -390,24 +391,25 @@ class LibraryWorkflowTest(unittest.TestCase):
             fetch(*request)
             self.assertEqual(shortcuts("outdated"), set(list(first_run)[:count]))
 
-        def check(name, version):
-            return fetch(f"{upload}&shortcut={urllib.parse.quote(name, safe='')}&version={version}").decode()
+        # Sharing says so too, once a day.
+        self.assertEqual(self.app.outbox.update_hint("Send to Kira"), "")
+        self.app.outbox._update_hints.clear()
+        self.assertTrue(
+            fetch(*first_run["Send to Kira"]).decode().endswith(" · Update Send to Kira on Kira's iPad page")
+        )
+        self.assertNotIn("Update", fetch(*first_run["Send to Kira"]).decode())
+        self.assertIn(" · Update Kira + Photos on", fetch(*first_run["Kira + Photos"]).decode())
 
         def address(link):
             query = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
             self.assertEqual((link.split("?")[0], query["name"]), ("shortcuts://run-shortcut", [SHORTCUT_INSTALLER]))
             return query["text"][0]
 
-        # Nothing could run the link before Kira Installer is there, so the page explains how to get it.
-        self.assertEqual(check("Kira Cleanup", 1), f"{self.base}/#ipad")
         links = {item["name"]: item["url"] for item in outbox["shortcuts"]}
         self.assertEqual(fetch(address(links["Kira Cleanup"]) + "&name=1&version=1"), b"Kira Cleanup")
         self.assertEqual(shortcuts("installed") - set(first_run), {SHORTCUT_INSTALLER})
         self.assertIn("Kira Cleanup", shortcuts("outdated"))  # Only asked for its name so far.
-        for name, version in SHORTCUT_VERSIONS.items():
-            self.assertEqual(check(name, version), "Up to date")
-            self.assertNotIn(name, shortcuts("outdated"))
-            self.assertEqual(check(name, version - 1) if version > 1 else links[name], links[name])
+        for name in SHORTCUT_VERSIONS:
             with urllib.request.urlopen(address(links[name]), timeout=10) as response:
                 self.assertEqual(response.headers.get_filename(), f"{name}.shortcut")
                 self.assertEqual(response.read(), (STATIC_ROOT / "shortcuts" / f"{name}.shortcut").read_bytes())
@@ -419,8 +421,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertEqual(shortcuts("outdated"), set())
 
         for refused_url, status in (
-            (upload + "&shortcut=Other&version=1", 404),
-            (upload + "&shortcut=Kira%20Cleanup&version=x", 400),
+            (cleanup + "&version=x", 400),
             (address(links["Kira Cleanup"]).replace("Cleanup", "Import"), 401),
             (self.base + "/api/ipad/shortcut/Kira%20Cleanup.shortcut", 401),
         ):
@@ -1656,7 +1657,8 @@ class LibraryWorkflowTest(unittest.TestCase):
         shoot_id = self.import_card()["shoot_id"]
         photo = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]
         self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [photo["id"]]})
-        upload = self.request("GET", "/api/ipad/outbox")["return_url"] + "&photos=1"
+        version = SHORTCUT_VERSIONS["Kira + Photos"]
+        upload = self.request("GET", "/api/ipad/outbox")["return_url"] + f"&photos=1&version={version}"
 
         def send(tint):
             edit = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", tint=tint)

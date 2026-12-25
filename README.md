@@ -179,7 +179,9 @@ On the **iPad** page, click **Turn on iPad access** (until then only your PC can
 | **Kira + Photos** | Sending to Kira **and** Apple Photos *(optional)* | Uploads new Lightroom exports to Kira and saves a copy to Apple Photos once Kira accepts them (skips repeat exports already in Kira). |
 | **Kira Cleanup** | Replacing Photos originals with Kira edits *(optional)* | Matches pending camera JPEGs in Apple Photos in one fast pass, downloads missing Finals in batches, previews only the originals, and moves confirmed originals to Recently Deleted. |
 
-**Updates:** Each shortcut tells Kira its version when it runs. When your Kira has a newer one, the shortcut offers **Update now**, and the iPad page lists it as out of date. Copies from Kira 1.0.0 or earlier can't offer the update themselves, so they only show up on the iPad page, after their next run.
+**Updates:** Each shortcut tells Kira its version when it runs. The iPad page lists the ones that are out of date, and Send to Kira and Kira + Photos mention it after sending, once a day.
+
+**Permissions:** The first time you use a new or updated shortcut, iPadOS asks whether it may send your photos and Kira's address to your PC. Tap **Always Allow**, not Allow Once, and it stops asking. Sharing from another app asks once more.
 
 ### Recommended iPad workflows
 

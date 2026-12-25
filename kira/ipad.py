@@ -17,7 +17,7 @@ import re
 import uuid
 import zipfile
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from http import HTTPStatus
 from pathlib import Path
 
@@ -33,11 +33,11 @@ INBOX_SHOOT = "iPad inbox"
 SHORTCUT_INSTALLER = "Kira Installer"
 SHORTCUT_VERSIONS = {
     SHORTCUT_INSTALLER: 1,
-    "Kira Import": 3,
-    "Kira Photos": 3,
-    "Send to Kira": 3,
-    "Kira + Photos": 3,
-    "Kira Cleanup": 3,
+    "Kira Import": 4,
+    "Kira Photos": 4,
+    "Send to Kira": 4,
+    "Kira + Photos": 4,
+    "Kira Cleanup": 4,
 }
 PHOTOS_EXTENSIONS = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".tif", ".tiff"}
 REPLACE_BATCH_LIMIT = 200
@@ -175,6 +175,7 @@ class Outbox:
         self.state = library.state
         self._replace_batches: dict[str, dict] = {}
         self._photos_batches: dict[str, dict] = {}
+        self._update_hints: dict[str, date] = {}
         self._prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kira-ipad-prefetch")
 
     def close(self) -> None:
@@ -190,6 +191,15 @@ class Outbox:
             seen = self.shortcuts()
             if seen[name] != version:
                 self.state.set("ipad_shortcuts", json.dumps({**seen, name: version}))
+
+    def update_hint(self, name: str) -> str:
+        """What an outdated shortcut adds to its message, once a day since it asks for every photo it sends."""
+        with self.library.lock:
+            today = date.today()
+            if self.shortcuts()[name] >= SHORTCUT_VERSIONS[name] or self._update_hints.get(name) == today:
+                return ""
+            self._update_hints[name] = today
+            return f" · Update {name} on Kira's iPad page"
 
     def replace_mode(self) -> str:
         if self.library.ipad_auto_backup:
