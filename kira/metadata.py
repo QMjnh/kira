@@ -528,7 +528,7 @@ def _read_with_pillow(path: Path, metadata: dict, xmp: dict) -> None:
                 packet = image.info.get(key)
                 if isinstance(packet, (bytes, str)) and packet:
                     _parse_xmp(packet, metadata, xmp)
-    except Exception:  # noqa: BLE001 - any undecodable image simply has no metadata
+    except Exception:  # any undecodable image simply has no metadata
         return
 
 

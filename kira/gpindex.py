@@ -68,39 +68,6 @@ class GooglePhotosIndex:
         self.state = library.state
         self.thumbnails_root = library.data_root / "gphotos-thumbnails"
         self.thumbnail_slots = threading.Semaphore(6)
-        self._repair_cached_times()
-
-    def _repair_cached_times(self) -> None:
-        """Recover the original millisecond offset from legacy wall times, without a network scan."""
-        rows = self.state.execute(
-            """SELECT media_key, file_name, status, match, taken_ms, video,
-                      CAST(strftime('%s', replace(substr(local_time,1,10), ':', '-') || substr(local_time,11))
-                           AS INTEGER) - taken_ms / 1000 AS delta
-               FROM gp_items WHERE abs(delta) > 86400 AND abs(delta) <= 50400000 AND delta % 60000 = 0"""
-        )
-        if not rows:
-            return
-        by_name = self._by_name()
-        by_time_subsec = self._by_time_subsec()
-        updates = []
-        for row in rows:
-            # The old code added offset milliseconds as seconds and dropped sub-seconds.
-            local_time = GooglePhotosWebService._remote_capture_time(row["taken_ms"], row["delta"])
-            if not local_time:
-                continue
-            status, match = row["status"], row["match"]
-            if status in ("missing", "similar"):
-                where = self._same_shot(
-                    by_name,
-                    row["file_name"],
-                    local_time,
-                    by_time_subsec=by_time_subsec,
-                    taken_ms=row["taken_ms"],
-                    video=bool(row["video"]),
-                )
-                status, match = ("similar", json.dumps(where)) if where else ("missing", None)
-            updates.append((local_time, status, match, row["media_key"]))
-        self.state.executemany("UPDATE gp_items SET local_time=?, status=?, match=? WHERE media_key=?", updates)
 
     # -- Scan ---------------------------------------------------------------------------
 

@@ -256,4 +256,4 @@ def reveal_directory(path_value: str) -> None:
     current = resolve_directory(path_value)
     if os.name != "nt":
         raise KiraError(HTTPStatus.BAD_REQUEST, "Opening File Explorer requires Windows")
-    os.startfile(str(current))  # noqa: S606 - user-requested Explorer reveal
+    os.startfile(str(current))  # user-requested Explorer reveal

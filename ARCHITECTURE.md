@@ -15,7 +15,6 @@ This document is for contributors and anyone working on the code. For usage and 
 - **Optional runtime packages:**
   - `pi_heif` (or `pillow_heif`) — opens HEIC photos. Prefer `pi_heif` for anything distributed: it is decode-only, while `pillow_heif` ships the GPL x265 encoder.
   - `av` (PyAV) — extracts video frames for thumbnails and verifies recompressed Google Photos videos. Its wheels bundle GPL encoders and about 80 MB of FFmpeg, so the desktop app goes without: Windows supplies the frame (`kira/winshell.py`) and `is_complete_video` checks the file's structure.
-  - `curl_cffi` — native C HTTP/2 (and optional HTTP/3) transport for faster Google API & media transfers; falls back cleanly to vendored `requests` HTTP/1.1 keep-alive pools.
 - **Browser sign-in** uses installed Chrome or Edge with a temporary profile (no Playwright or bundled browser).
 
 ### Start the server
@@ -117,7 +116,7 @@ ruff format .
 | `kira/google_auth.py` | OAuth for Drive (`drive.file`) and Photos (append-only), consented to one at a time and kept in one DPAPI-encrypted token; retry helpers. |
 | `kira/google_photos_web.py` | Unofficial Google Photos web client wrapper (`gpwc`): library listing, item details, hash lookups, album reconciliation, and Archive. |
 | `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
-| `kira/http_pool.py` | Shared thread-safe HTTP transport (`curl_cffi` HTTP/2–3 with automatic vendored `requests` HTTP/1.1 fallback) and bounded-RAM multi-stream `Range` downloader. |
+| `kira/http_pool.py` | Shared HTTP sessions (vendored `requests`) and a bounded-RAM multi-stream `Range` downloader. |
 | `kira/winshell.py` | Windows calls through `ctypes`: COM helpers for shortcuts, File Explorer's video frames, listing drives, and keeping the PC awake during tasks and iPad transfers. |
 | `kira/tasks.py` | Background task runner with progress, cancellation, and `ordered_parallel` worker helper. |
 
@@ -140,7 +139,6 @@ ruff format .
 | `desktop/StatusView.cs`, `desktop/FolderPicker.cs` | Starting and problem screens; the Windows folder picker behind the page's **Browse…** buttons. |
 | `scripts/build_ipad_shortcuts.py` | Generates the six `.shortcut` binary plists. `--sign web/shortcuts` has them signed for "anyone" by sign.shortcuty.app, because Apple only signs on a Mac. The files hold no address or token. Raise a changed shortcut's number in `SHORTCUT_VERSIONS` (`kira/ipad.py`) first. |
 | `scripts/migrate_old_folders.py` | One-off migration CLI converting pre-Kira photo folders into `<year>/<shoot>/` shoots with manifests. |
-| `scripts/bench_google_transfers.py` | Local HTTPS WAN-physics benchmark simulating Drive v3, Photos Library API, and Photos Web RPCs. |
 
 ---
 
@@ -204,8 +202,7 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 
 ### HTTP transport (`kira/http_pool.py`)
 
-- Prefers native `curl_cffi` (HTTP/2 by default; set `KIRA_HTTP3=1` for HTTP/3 QUIC) to run TLS and framing outside Python's GIL.
-- Automatically falls back to vendored `requests`/`urllib3` HTTP/1.1 keep-alive pools (or force with `KIRA_HTTP2=0`).
+- Each thread keeps one vendored `requests` session, so its HTTP/1.1 connections stay open between requests.
 - Large downloads (> 6 MB) use a bounded-RAM, sequential-write 6-stream HTTP `Range` downloader.
 
 ---
@@ -224,7 +221,7 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 
 Everything that needs the web session is an experimental extra: `photos_web` in `config.json`, switched with `POST /api/photos/web`. New installs start with it off, which hides those controls (`.web-on` in the page); a `config.json` without the key keeps it on. Turning it off deletes the saved session.
 
-`POST /api/google/web-signin` starts a background sign-in (`GET` polls status, `DELETE` cancels); all three require desktop loopback auth. Kira launches installed Chrome or Edge with a fresh temporary profile and an ephemeral loopback DevTools port. The user completes Google's login/MFA directly; Kira extracts only Google-domain cookies via CDP, verifies them with `gpwc`, encrypts and saves the session, and closes/deletes the temporary browser profile. Failed or cancelled sign-ins never overwrite an existing session; sign-in expires after 10 minutes.
+`POST /api/google/web-signin` starts a background sign-in (`GET` polls status, `DELETE` cancels); all three require desktop loopback auth. Kira launches installed Chrome or Edge with a fresh temporary profile. The user completes Google's login/MFA directly and closes the window, which has no DevTools port. Kira then opens the profile headless on an ephemeral loopback DevTools port, extracts only Google-domain cookies via CDP, verifies them with `gpwc`, encrypts and saves the session, and closes/deletes the temporary browser profile. Failed or cancelled sign-ins never overwrite an existing session; sign-in expires after 15 minutes.
 
 *Why this approach:* Google's [Library API changes](https://developers.google.com/photos/support/updates) restrict official API access to app-created items, Windows Chrome [App-Bound Encryption](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html) prevents reading the default profile's cookie DB, and Chrome [requires a separate profile for remote debugging](https://developer.chrome.com/blog/remote-debugging-port). Following the browser-login pattern from [gphotohandler](https://github.com/hensenx/gphotohandler) with vendored `websocket-client` avoids bundling Playwright/Chromium while keeping the everyday profile untouched.
 

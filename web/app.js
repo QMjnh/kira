@@ -62,7 +62,7 @@
   const el = (id) => document.getElementById(id);
   const topmostDialog = () => [...document.querySelectorAll('dialog[open]')].at(-1) || null;
   const {
-    TO_EDIT_TAG, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
+    TO_EDIT_TAG, isMedia, driveGroups, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
     versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
     shootNameFor,
   } = KiraShoot;
@@ -2956,9 +2956,7 @@
 
   const sourcePreview = (path, size = 480) => withToken(`/api/source/preview?size=${size}&path=${encodeURIComponent(path)}`);
   const sourceFile = (path) => withToken(`/api/source/file?path=${encodeURIComponent(path)}`);
-  const isMedia = (file) => ['photo', 'video'].includes(file.kind);
   const extension = (name) => (name.includes('.') ? name.split('.').pop().toUpperCase() : '');
-  const isRaw = (name) => /\.(3fr|arw|cr2|cr3|crw|dng|erf|iiq|kdc|mef|mos|mrw|nef|nrw|orf|pef|raf|rw2|rwl|sr2|srf|srw|x3f)$/i.test(name);
   // A thumbnail that fails to load becomes the same placeholder a file without one gets.
   const noCover = (label = '') => `this.outerHTML='<div class=&quot;no-cover&quot;>${escapeHtml(label)}</div>'`;
 
@@ -2971,33 +2969,6 @@
       ? dir.path
       : [dir.media ? plural(dir.media, 'photo or video', 'photos and videos') : '', dir.folders ? plural(dir.folders, 'folder') : ''].filter(Boolean).join(' · ') || 'No photos';
     return `<a class="shoot-card" href="#drives" data-drive-path="${escapeHtml(dir.path)}">${cover}<div class="shoot-card-body"><b>${escapeHtml(dir.name || dir.path)}</b><span class="muted">${escapeHtml(counts)}</span></div></a>`;
-  }
-
-  // One card per capture, like a shoot: IMG_1234.HEIC, .MOV and .AAE side by side are one item.
-  function driveGroups(files) {
-    const groups = new Map();
-    for (const file of files) {
-      const stem = file.name.replace(/\.[^.]+$/, '');
-      const key = `${file.folder || ''}\${stem}`.toLowerCase();
-      if (!groups.has(key)) groups.set(key, {stem, folder: file.folder || '', files: []});
-      groups.get(key).files.push(file);
-    }
-    const rank = (file) => (file.kind === 'photo' ? (isRaw(file.name) ? 1 : 0) : file.kind === 'video' ? 2 : 3);
-    return [...groups.values()].map((group) => {
-      const media = group.files.filter(isMedia);
-      const cover = [...group.files].sort((a, b) => rank(a) - rank(b))[0];
-      return {
-        ...group,
-        cover: isMedia(cover) ? cover : null,
-        video: media.length > 0 && media.every((file) => file.kind === 'video'),
-        size: group.files.reduce((total, file) => total + file.size, 0),
-        inLibrary: media.filter((file) => file.library),
-        missing: media.filter((file) => file.checked && !file.library),
-        duplicates: group.files.filter((file) => file.duplicate_of),
-        copies: Math.max(0, ...group.files.map((file) => file.copies || 0)),
-        unchecked: group.files.some((file) => !file.checked),
-      };
-    });
   }
 
   async function loadDrive(path = state.drivePath) {

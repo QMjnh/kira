@@ -46,14 +46,14 @@ def ordered_parallel(
                 item, future = pending.pop(0)
                 try:
                     yield item, future.result(), None
-                except Exception as exc:  # noqa: BLE001 - handed to the caller to report per item
+                except Exception as exc:  # handed to the caller to report per item
                     yield item, None, exc
         finally:
             for _, future in pending:
                 if not future.cancel() and discard:
                     try:
                         discard(future.result())
-                    except Exception:  # noqa: BLE001 - the item already failed; nothing to clean up
+                    except Exception:  # the item already failed; nothing to clean up
                         pass
 
 
@@ -104,7 +104,6 @@ class TaskRunner:
         title: str,
         work: Callable[[Task], object],
         *,
-        exclusive: bool = True,
         conflicts: tuple[str, ...] = (),
         awake: bool = True,
     ) -> dict:
@@ -112,10 +111,9 @@ class TaskRunner:
             for existing in self.tasks.values():
                 if existing.kind in conflicts and existing.state == "running":
                     raise KiraError(HTTPStatus.CONFLICT, f"Already running: {existing.title}. Wait for it to finish.")
-            if exclusive:
-                for task in self.tasks.values():
-                    if task.kind == kind and task.state == "running":
-                        return task.view()
+            for task in self.tasks.values():
+                if task.kind == kind and task.state == "running":
+                    return task.view()
             task = Task(kind, title)
             self.tasks[task.id] = task
             finished = [item for item in self.tasks.values() if item.state != "running"]
@@ -132,7 +130,7 @@ class TaskRunner:
             task.state = "cancelled" if task.cancelled.is_set() else "done"
         except KiraError as exc:
             task.state, task.error = "failed", exc.message
-        except Exception as exc:  # noqa: BLE001 - surfaced to the user as the task error
+        except Exception as exc:  # surfaced to the user as the task error
             task.state, task.error = "failed", str(exc) or exc.__class__.__name__
             log.exception("%s failed", task.title)
         finally:
