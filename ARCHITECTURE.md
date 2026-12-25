@@ -110,7 +110,7 @@ ruff format .
 | `kira/ipad.py` | iPad `Outbox`: queueing with repeat-send guard, Lightroom & chunked Apple Photos delivery, receiving edits, and single-pass `Kira Cleanup` batch replacement (`exact` and `fast` transfer modes). |
 | `kira/archives.py` | Portable per-shoot ZIP planner, verified ZIP writer/verifier shared by Google Drive backup and optional SD card export. |
 | `kira/drive.py` | Google Drive v3 backup & restore: verified in-place ZIP updates, `drive_sources` unified view over ZIP members and legacy individual backups, parallel restore. |
-| `kira/gphotos.py` | Google Photos sync: presence checks (base64 SHA-1), Final uploads via official API, managed private album reconciliation (**★ All Finals** & **Finals · Shoot**), Clean up plan/apply (Archive), and optional automatic smaller-iPad-edit archiving. |
+| `kira/gphotos.py` | Google Photos sync: presence checks (base64 SHA-1), Final uploads via official API, managed private album reconciliation (**★ All Finals** & **Finals · Shoot**), Clean up plan/apply (trash, Archive or **Rejects** album), and optional automatic smaller-iPad-edit archiving. |
 | `kira/gpindex.py` | Google Photos metadata index: scans without downloading originals, multi-stage library matching (links → exact hashes → name + capture time), **Skip** state, bounded parallel grid downloader (photos, standalone videos, Live Photos), and desktop-only streaming video proxy. |
 | `kira/sources.py` | Finding memory cards; Local drives browser: parallel hashing of external folders/cards, cross-drive duplicate detection, `_trash` duplicate shortcuts on cards, moving library-duplicate files on the library drive into library trash. |
 | `kira/sync.py` | `SyncCenter`: **Check everything** (every place in parallel, read-only) and **Sync now** (the chosen steps in order, through the same tasks as the other pages). |
@@ -190,17 +190,19 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 
 ### Google Drive & SD card ZIPs
 
-- **Drive backup** writes one `ZIP_STORED` archive per shoot under `Kira Library/<year>/<shoot>.zip` containing `Finals/` and matching `Unedited/` JPEGs.
+- **Drive backup** writes one `ZIP_STORED` archive per shoot under `Kira Library/<year>/<shoot>.zip` containing `Finals/` and the matching `Unedited/` originals, RAW and JPEG.
 - Member relative paths and SHA-256 hashes form an archive fingerprint; unchanged ZIPs are verified remotely, and changed ZIPs are updated in place by Drive file ID.
 - After verifying Drive's `sha256Checksum`, Kira records the archive and its member hashes in one SQLite transaction.
 - The `drive_sources` SQL view unifies ZIP members and legacy individual Drive backups for restore, card wipe checks, and iPad backup badges. Restore downloads each needed ZIP once and verifies both archive and extracted member hashes.
-- **Card export** shares `kira/archives.py`'s planner (with optional `all_jpegs=True`), writes a verified temporary ZIP before replacing any prior Kira ZIP on the card, reserves 25% free space, and never enters the Drive index.
+- **Card export** shares `kira/archives.py`'s planner (JPEG originals only, with optional `all_jpegs=True`), writes a verified temporary ZIP before replacing any prior Kira ZIP on the card, reserves 25% free space, and never enters the Drive index.
 
 ### Google Photos sync & clean-up
 
 - **Sync Finals** uploads missing eligible Finals via the official Photos Library API, then uses the web client to match exact hashes and reconcile private **★ All Finals** and **Finals · Shoot** albums — even when zero new uploads are needed.
 - SQLite tracks managed album IDs and content keys separately from legacy upload receipts. Additions are verified before stale entries are removed by album-specific ID; shared or ambiguous albums are skipped. If Photos web is signed out, upload-only mode still works.
-- **Clean up** looks up candidate files by base64 SHA-1 via the web client and **Archives** only user-selected items (never trashes).
+- **Clean up** looks up candidate files by base64 SHA-1 via the web client. That search never returns photos Google compressed (Storage saver), so those are found by dedup key in the last scan (`gp_items`).
+- `_cleanup_items` decides per item, from Google's live answer: `trash` only for an edit with an upload receipt that Google lists as an app upload, that is not in a shared album or saved on the iPad, and whose Final is visible at original quality; `reject` for rejected photos; `archive` for the rest. `cleanup_apply` runs it again for the chosen photos and refuses if any answer changed.
+- `GetItemInfo` does not say reliably that an item is in the trash, so the trash is listed instead. Google also leaves items out of large answers at random, so `_all_details` asks again. An item without a basic answer is skipped, and one without a detailed answer is treated as coming from a phone.
 - **iPad auto-backup (`ipad_auto_backup`)** is a per-library setting enforced even when Photos web is disconnected. It excludes iPad edits from PC uploads while keeping them eligible for exact-hash matching and private album sync, preserves earlier album entries while an edit is pending, forces `exact` mode for `Kira Cleanup`, and holds unpinned ≤ 2048 px exports of > 2048 px originals.
 - **Automatic smaller-iPad-edit archiving** is a separate opt-in per library and web account. Triggered during the 10-minute session check, it archives an earlier ≤ 2048 px Kira upload only after re-verifying the account, timestamps, visibility, non-favorite status, upload description, local preview match, and presence of both exact Google matches. It never uploads, deletes, or edits albums.
 

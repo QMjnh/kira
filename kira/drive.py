@@ -54,11 +54,15 @@ class DriveBackup:
 
     # -- Planning -------------------------------------------------------------------
 
+    def _plan(self) -> list[archives.Archive]:
+        """One ZIP per shoot: the Final of each edited photo and its original, RAW as well as JPEG."""
+        return archives.plan(self.library, raws=True)
+
     def _stored(self) -> dict[str, dict]:
         return {row["shoot_id"]: dict(row) for row in self.state.execute("SELECT * FROM drive_archives")}
 
     def status(self) -> dict:
-        plans = archives.plan(self.library)
+        plans = self._plan()
         stored = self._stored()
         pending = [a for a in plans if stored.get(a.shoot_id, {}).get("fingerprint") != a.fingerprint]
         return {
@@ -284,7 +288,7 @@ class DriveBackup:
         self.library._require_online()
         self.library.flush()
         self._verify_root()
-        plans = archives.plan(self.library)
+        plans = self._plan()
         stored = self._stored()
         report = {"uploaded": 0, "updated": 0, "unchanged": 0, "failed": []}
         self.state.set("drive_last_error", "")

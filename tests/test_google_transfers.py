@@ -115,7 +115,7 @@ class GoogleTransferOptimizationTests(unittest.TestCase):
             with self.assertRaises(KiraError):
                 drive._upload(sample, "photo.jpg", "parent-1", digest)
 
-    def test_shoot_zip_only_selects_still_finals_and_matching_jpegs(self) -> None:
+    def test_shoot_zip_only_selects_still_finals_and_their_originals(self) -> None:
         shoot = self.lib.create_shoot("Selection", "2026")
 
         def add(pid, names, pin=None):
@@ -129,16 +129,23 @@ class GoogleTransferOptimizationTests(unittest.TestCase):
             shoot["photos"][pid] = {"id": pid, "files": records, "final": pin}
 
         add("raw", [("original", "x.arw"), ("edit", "x1.jpg"), ("edit", "x2.jpg")])
+        add("pair", [("original", "b.ARW"), ("original", "b.JPG"), ("edit", "b1.jpg")])
+        add("pinned", [("original", "k.ARW"), ("original", "k.JPG")], "k.JPG")
+        add("unedited", [("original", "u.ARW"), ("original", "u.JPG")])
         add("rawpin", [("original", "r.ARW"), ("original", "r.JPG")], "r.ARW")
         add("phone", [("original", "p.JPEG"), ("live", "p.mov"), ("copy", "p2.jpg"), ("edit", "p1.png")])
         add("unpaired", [("edit", "single.jpg")])
         add("video", [("original", "v.mp4"), ("edit", "v1.mp4")])
         add("missing", [("original", "m.jpg"), ("edit", "m1.jpg")], "m1.jpg")
         shoot["photos"]["missing"]["files"][-1]["missing"] = True
+        finals = ["Finals/b1.jpg", "Finals/k.JPG", "Finals/p1.png", "Finals/single.jpg", "Finals/x2.jpg"]
+        jpegs = ["Unedited/b.JPG", "Unedited/p.JPEG"]
+        raws = ["Unedited/b.ARW", "Unedited/k.ARW", "Unedited/x.arw"]
+        # Drive gets RAW and JPEG, or whichever a photo has. A card has its own RAW files.
+        [plan] = DriveBackup(self.lib, self.auth)._plan()
+        self.assertEqual([m.name for m in plan.members], sorted(finals + jpegs + raws))
         [plan] = archives.plan(self.lib)
-        self.assertEqual(
-            [m.name for m in plan.members], ["Finals/p1.png", "Finals/single.jpg", "Finals/x2.jpg", "Unedited/p.JPEG"]
-        )
+        self.assertEqual([m.name for m in plan.members], finals + jpegs)
         (shoot["path"] / "p.JPEG").write_bytes(b"changed")
         with self.assertRaises(KiraError):
             plan.write(self.root / "invalid.zip")

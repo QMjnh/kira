@@ -55,6 +55,14 @@ class FakePayloads:
         return FakePayload("create_album", album_title=album_title)
 
     @staticmethod
+    def GetTrashPage(page_id=None):
+        return FakePayload("trash_page", page_id=page_id)
+
+    @staticmethod
+    def MoveToTrash(dedup_keys):
+        return FakePayload("trash", dedup_keys=dedup_keys)
+
+    @staticmethod
     def SetArchive(dedup_keys):
         return FakePayload("archive", dedup_keys=dedup_keys)
 
@@ -532,6 +540,59 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.assertEqual(matches.keys(), {"hash-a", "hash-c"})
         calls = [call.hashes for client in FakeClient.instances for call in client.calls]
         self.assertEqual(sorted(calls), [["hash-a", "missing-b"], ["hash-c"]])
+
+    def test_tidying_asks_again_and_never_guesses(self) -> None:
+        self.sign_in()
+
+        def info(key, **more):
+            usual = dict(is_archived=False, is_favorite=False, is_original_quality=True, is_partial_upload=False)
+            return SimpleNamespace(**{"dedup_key": f"d-{key}", **usual, **more})
+
+        def described(source, shared=False):
+            return SimpleNamespace(source=source, albums=[SimpleNamespace(is_shared=shared)])
+
+        details = {key: [info(key)] for key in ("phone", "silent", "binned")}
+        details |= {"app": [None, info("app")], "swapped": [info("other")]}
+        extra = {"app": [None, described([None, None])], "phone": [described(["mobile", "ios"], shared=True)]}
+        pages = {None: (["d-old"], "2"), "2": (["d-binned"], None)}
+        moved = []
+
+        def send(client, requests):
+            many = isinstance(requests, list)
+            answers = []
+            for request in requests if many else [requests]:
+                if request.kind == "trash_page":
+                    keys, following = pages[request.page_id]
+                    late = moved if len(client.calls) > 3 else []
+                    data = SimpleNamespace(
+                        items=[SimpleNamespace(dedup_key=key) for key in [*keys, *late]], next_page_id=following
+                    )
+                elif request.kind == "trash":
+                    moved.extend(request.dedup_keys)
+                    data = None
+                else:
+                    waiting = (details if request.kind == "info" else extra).get(request.media_key)
+                    data = waiting.pop(0) if waiting else None
+                client.calls.append(request)
+                answers.append(SimpleNamespace(response_id=request.payload_id, data=data))
+            return answers if many else answers[0]
+
+        with (
+            patch.object(FakeClient, "send_api_request", send),
+            patch.object(self.service, "VERIFY_INTERVAL_SECONDS", 0),
+        ):
+            keys = ["app", "phone", "silent", "binned", "swapped", "gone"]
+            states = self.service.cleanup_states([{"media_key": key, "dedup_key": f"d-{key}"} for key in keys])
+            self.assertEqual(set(states), {"app", "phone", "silent"})
+            self.assertEqual((states["app"]["app_upload"], states["app"]["shared"]), (True, False))
+            for key in ("phone", "silent"):
+                self.assertEqual((states[key]["app_upload"], states[key]["shared"]), (False, True))
+            self.service.trash([{"media_key": "app", "dedup_key": "d-app"}])
+            self.assertEqual(moved, ["d-app"])
+            pages["2"] = ([], None)
+            with patch.object(self.service, "_trashed", return_value=set()):
+                with self.assertRaisesRegex(GooglePhotosWebError, "did not confirm the trash"):
+                    self.service.trash([{"media_key": "app", "dedup_key": "d-app"}])
 
     def test_organize_adds_to_album_then_archives_and_verifies(self) -> None:
         self.sign_in()

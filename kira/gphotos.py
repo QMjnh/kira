@@ -4,9 +4,10 @@
   and edits synced from phones). Drive ZIP selection is independent of this check.
 * **Sync Finals** uploads new files through the official API. The web session
   reconciles both new and existing Finals in private albums without archiving.
-* **Clean up** hides (Archives) copies that duplicate a Final: non-Final edits
-  and phone originals that were edited. It only runs on an explicit click,
-  never deletes anything, and uses the unofficial web client.
+* **Clean up** leaves the Final as the only visible version. Old edits Kira uploaded
+  go to the trash. Copies from a phone are only archived, since trashing one deletes
+  it on the phone too, and rejects also go to an album. It only runs on an explicit
+  click and uses the unofficial web client.
 * Optional iPad cleanup archives a smaller Kira upload only after the larger
   matching edit from Update Photos is visible in the same Google account.
 * **Google Photos import** lives in GooglePhotosIndex. Only an explicit request adds
@@ -49,8 +50,10 @@ CLEANUP_REASONS = {
     "rejected": "Rejected in Kira",
     "phone_original": "Phone original; its edit is the Final",
     "copy": "Lower-quality copy of a library photo",
-    "old_final": "Earlier Final uploaded by Kira",
 }
+CLEANUP_PLAN = "gphotos_tidy_plan"
+CLEANUP_BATCH = 100
+REJECTS_ALBUM = "Rejects"
 
 
 def google_hash_of(path: Path) -> str:
@@ -60,6 +63,11 @@ def google_hash_of(path: Path) -> str:
         while chunk := source.read(CHUNK_COPY_SIZE):
             digest.update(chunk)
     return base64.b64encode(digest.digest()).decode("ascii")
+
+
+def dedup_key_of(google_hash: str) -> str:
+    """Google's dedup key for a file whose standard base64 SHA-1 is ``google_hash``."""
+    return base64.urlsafe_b64encode(base64.b64decode(google_hash)).decode("ascii").rstrip("=")
 
 
 class PhotosSync:
@@ -604,47 +612,54 @@ class PhotosSync:
             count += len(done)
         return {"archived": count}
 
-    def _finals_of(self, items: list[dict]) -> dict[str, tuple[Path, str]]:
-        """The Final that stays visible once one of ``items`` is hidden, by photo. Rejected photos keep none."""
-        finals = {}
-        with self.library.lock:
-            for item in items:
-                if item["reason"] != "rejected":
-                    shoot, photo = self.library.photo(item["shoot_id"], item["photo_id"])
-                    record = self.library.file_record(photo, self.library.effective_final(photo))
-                    finals[photo["id"]] = (self.library.file_path(shoot, photo, record), record["sha256"])
-        return finals
+    def _find(self, wanted: dict[str, Path], task=None) -> dict[str, dict]:
+        """``_lookup``, plus photos Google compressed: its file search skips them, but the last scan lists them."""
+        found = self._lookup([(path, sha) for sha, path in wanted.items()], task, "Looking up ")
+        for sha in wanted.keys() - found.keys():
+            rows = self.state.execute("SELECT google_hash FROM ghash WHERE sha256=?", (sha,))
+            if rows:
+                rows = self.state.execute(
+                    "SELECT media_key, dedup_key FROM gp_items WHERE dedup_key=? AND owned=1",
+                    (dedup_key_of(rows[0]["google_hash"]),),
+                )
+            if rows:
+                found[sha] = dict(rows[0])
+        return found
 
-    def cleanup_plan(self, task=None) -> dict:
-        """List what clean-up would hide. Nothing changes until :meth:`cleanup_apply`."""
-        self.library._require_online()
-        uploads = {row["sha256"] for row in self.state.execute("SELECT sha256 FROM gphotos_uploads")}
+    def _cleanup_items(self, task=None, only: set[str] | None = None) -> list[dict]:
+        """The copies to tidy away and how, checked against Google Photos now. ``only`` limits it to some photos."""
         candidates: list[dict] = []
+        finals: dict[str, str] = {}
+        paths: dict[str, Path] = {}
         with self.library.lock:
             for shoot in self.library.shoots.values():
                 for photo in shoot["photos"].values():
+                    if only is not None and photo["id"] not in only:
+                        continue
                     final = self.library.effective_final(photo)
                     rejected = photo.get("rejected")
                     if not final and not rejected:
                         continue
                     final_record = self.library.file_record(photo, final) if final and not rejected else None
-                    if final_record and final_record.get("missing"):
-                        continue
+                    if final_record:
+                        if final_record.get("missing"):
+                            continue
+                        finals[photo["id"]] = final_record["sha256"]
+                        paths[final_record["sha256"]] = self.library.file_path(shoot, photo, final_record)
                     for record in photo["files"]:
                         if record.get("missing") or format_group(record["name"]) != "still":
-                            continue
-                        if final_record and record["sha256"] == final_record["sha256"]:
                             continue
                         reason = None
                         if rejected and record["role"] in {"original", "edit", "copy"}:
                             reason = "rejected"
                         elif record["role"] == "edit":
-                            reason = "old_final" if record["sha256"] in uploads else "edit"
+                            reason = "edit"
                         elif record["role"] == "original" and final_record and final_record["role"] == "edit":
                             reason = "phone_original" if photo.get("origin") == "phone" else "original"
                         elif record["role"] == "copy":
                             reason = "copy"
                         if reason:
+                            paths[record["sha256"]] = self.library.file_path(shoot, photo, record)
                             candidates.append(
                                 {
                                     "shoot_id": shoot["id"],
@@ -654,78 +669,112 @@ class PhotosSync:
                                     "name": record["name"],
                                     "sha256": record["sha256"],
                                     "reason": reason,
-                                    "reason_text": CLEANUP_REASONS[reason],
-                                    "path": self.library.file_path(shoot, photo, record),
                                 }
                             )
-        protected = {r["sha256"] for _, _, r in self._eligible_finals()[0]}
+            protected = {r["sha256"] for _, _, r in self._eligible_finals()[0]} | set(finals.values())
         candidates = [item for item in candidates if item["sha256"] not in protected]
-        finals = self._finals_of(candidates)
-        wanted = {item["sha256"]: item["path"] for item in candidates} | {sha: path for path, sha in finals.values()}
-        found = self._lookup([(path, sha) for sha, path in wanted.items()], task, "Looking up ")
+        wanted = {item["sha256"] for item in candidates}
+        wanted |= {finals[item["photo_id"]] for item in candidates if item["photo_id"] in finals}
+        found = self._find({sha: paths[sha] for sha in wanted}, task)
         if task and task.cancelled.is_set():
-            return {"cancelled": True}
-        items = []
+            return []
+        states = self.web.cleanup_states(list(found.values()))
+        uploads = {row["sha256"] for row in self.state.execute("SELECT sha256 FROM gphotos_uploads")}
+        on_ipad = {
+            row["edit_sha"] for row in self.state.execute("SELECT edit_sha FROM ipad_replacements WHERE saved=1")
+        }
+        items, seen = [], set()
         for item in candidates:
             match = found.get(item["sha256"])
-            if not match:
+            state = states.get(match["media_key"]) if match else None
+            if not state or state["archived"] or state["favorite"] or match["media_key"] in seen:
                 continue
-            if item["photo_id"] in finals and finals[item["photo_id"]][1] not in found:
+            final = found.get(finals.get(item["photo_id"], ""))
+            shown = states.get(final["media_key"]) if final else None
+            if item["reason"] == "rejected":
+                action = "reject"
+            elif not shown or shown["archived"]:
                 continue  # hiding it would leave nothing of this photo in the timeline
-            previous = self._present(item["sha256"])
-            if previous and previous["archived"]:
-                continue
-            item.pop("path")
-            items.append({**item, **match})
-        self.state.set("gphotos_cleanup_plan", json.dumps({"created_at": utc_now(), "items": items}))
-        return {"items": items, "created_at": utc_now()}
+            elif (
+                item["reason"] == "edit"
+                and item["sha256"] in uploads
+                and item["sha256"] not in on_ipad
+                and state["app_upload"]
+                and not state["shared"]
+                and shown["original_quality"]
+            ):
+                action = "trash"
+            else:
+                action = "archive"  # trashing a photo that came from a phone deletes it there too
+            seen.add(match["media_key"])
+            items.append({**item, **match, "action": action, "reason_text": CLEANUP_REASONS[item["reason"]]})
+        return items
+
+    def cleanup_plan(self, task=None) -> dict:
+        """List what tidying would do. Nothing changes until :meth:`cleanup_apply`."""
+        self.library._require_online()
+        items = self._cleanup_items(task)
+        if task and task.cancelled.is_set():
+            return {"cancelled": True}
+        plan = {"created_at": utc_now(), "items": items}
+        self.state.set(CLEANUP_PLAN, json.dumps(plan))
+        return plan
+
+    def cleanup_saved(self) -> dict:
+        return json.loads(self.state.get(CLEANUP_PLAN) or '{"items": []}')
 
     def cleanup_apply(self, media_keys: list[str], task=None) -> dict:
-        """Archive the chosen items from the last plan. Archived items stay in your account."""
-        plan = json.loads(self.state.get("gphotos_cleanup_plan") or '{"items": []}')
+        """Tidy away the chosen items from the last plan, unless something about them changed since."""
+        plan = self.cleanup_saved()
         chosen = [item for item in plan["items"] if item["media_key"] in set(media_keys)]
         if not chosen:
             raise KiraError(HTTPStatus.BAD_REQUEST, "Nothing selected; review the clean-up list again")
-        with self.library.lock:
-            for item in chosen:
-                _, photo = self.library.photo(item["shoot_id"], item["photo_id"])
-                record = self.library.file_record(photo, item["name"])
-                final = self.library.effective_final(photo)
-                if (
-                    record["sha256"] != item["sha256"]
-                    or record.get("missing")
-                    or bool(photo.get("rejected")) != (item["reason"] == "rejected")
-                    or (not photo.get("rejected") and (not final or final == record["name"]))
-                ):
-                    raise KiraError(HTTPStatus.CONFLICT, "Photo selection changed. Find copies again before archiving.")
-        # The list can be days old, and a newer Final may not have reached Google Photos yet.
-        finals = self._finals_of(chosen)
-        found = self._lookup(list(finals.values()), task, "Checking Final ")
+        self.library._require_online()
+        # The list can be days old. A newer Final may not have reached Google Photos, or the choice changed.
+        current = {
+            (item["media_key"], item["sha256"], item["action"])
+            for item in self._cleanup_items(task, {item["photo_id"] for item in chosen})
+        }
+        report = {"trash": 0, "archive": 0, "reject": 0}
         if task and task.cancelled.is_set():
-            return {"archived": 0}
-        if any(sha not in found for _, sha in finals.values()):
-            raise KiraError(HTTPStatus.CONFLICT, "Some Finals are not in Google Photos yet. Find copies again.")
-        archived: list[str] = []
-        for start in range(0, len(chosen), GooglePhotosWebService.MAX_MEDIA_ITEMS):
-            if task and task.cancelled.is_set():
-                break
-            batch = chosen[start : start + GooglePhotosWebService.MAX_MEDIA_ITEMS]
-            if task:
-                task.progress(start, len(chosen), f"Archiving {len(batch)} items")
-            archived += self.web.archive(batch)
-        done = set(archived)
+            return report
+        if any((item["media_key"], item["sha256"], item["action"]) not in current for item in chosen):
+            raise KiraError(HTTPStatus.CONFLICT, "Some photos changed. Find copies again.")
+        done: set[str] = set()
+        for action in report:
+            group = [item for item in chosen if item["action"] == action]
+            for start in range(0, len(group), CLEANUP_BATCH):
+                if task and task.cancelled.is_set():
+                    break
+                batch = group[start : start + CLEANUP_BATCH]
+                if task:
+                    task.progress(len(done), len(chosen), f"Tidying {len(batch)} photos")
+                self._tidy(action, batch)
+                report[action] += len(batch)
+                done.update(item["media_key"] for item in batch)
+                left = [item for item in plan["items"] if item["media_key"] not in done]
+                self.state.set(CLEANUP_PLAN, json.dumps({**plan, "items": left}))
+        return report
+
+    def _tidy(self, action: str, batch: list[dict]) -> None:
+        keys = [(item["media_key"],) for item in batch]
+        if action == "trash":
+            self.web.trash(batch)
+            # Without this a later Sync Finals would still count the edit as uploaded.
+            for table in ("gphotos", "gphotos_uploads"):
+                self.state.executemany(f"DELETE FROM {table} WHERE sha256=?", [(item["sha256"],) for item in batch])
+            self.state.executemany("DELETE FROM gp_items WHERE media_key=?", keys)
+            return
+        if action == "reject":
+            self.web.organize([item["media_key"] for item in batch], REJECTS_ALBUM)
+        else:
+            self.web.archive(batch)
         now = utc_now()
         self.state.executemany(
-            "INSERT OR REPLACE INTO gphotos VALUES (?,?,?,?,1,?,?)",
-            [
-                (item["sha256"], "present", item["media_key"], item["dedup_key"], "lookup", now)
-                for item in chosen
-                if item["media_key"] in done
-            ],
+            "INSERT OR REPLACE INTO gphotos VALUES (?,'present',?,?,1,'lookup',?)",
+            [(item["sha256"], item["media_key"], item["dedup_key"], now) for item in batch],
         )
-        plan["items"] = [item for item in plan["items"] if item["media_key"] not in done]
-        self.state.set("gphotos_cleanup_plan", json.dumps(plan))
-        return {"archived": len(done)}
+        self.state.executemany("UPDATE gp_items SET archived=1 WHERE media_key=?", keys)
 
     def organize_import(self, keys: list[str], album_title: str, cancelled) -> dict:
         """Add imported items to the shoot's album in Google Photos and archive them there."""

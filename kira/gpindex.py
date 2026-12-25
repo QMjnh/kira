@@ -21,7 +21,6 @@ Kira's working folder. Only an explicit selection downloads originals.
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import shutil
@@ -33,7 +32,7 @@ from pathlib import Path
 
 from .errors import KiraError
 from .google_photos_web import GooglePhotosWebError, GooglePhotosWebService
-from .gphotos import PhotosSync
+from .gphotos import PhotosSync, dedup_key_of
 from .library import Library, _capture_seconds
 from .media import PHOTO_EXTENSIONS, VIDEO_EXTENSIONS, match_key, safe_filename, utc_now
 from .metadata import read_metadata
@@ -44,11 +43,6 @@ SAME_SHOT_SECONDS = 2
 STATUSES = ("library", "similar", "missing")
 VIEW_STATUSES = (*STATUSES, "skipped")
 LINKABLE_ROLES = {"original", "edit", "copy", "live"}
-
-
-def dedup_key_of(google_hash: str) -> str:
-    """Google's dedup key for a file whose standard base64 SHA-1 is ``google_hash``."""
-    return base64.urlsafe_b64encode(base64.b64decode(google_hash)).decode("ascii").rstrip("=")
 
 
 def _subsec_ms(value: object) -> int | None:

@@ -88,8 +88,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 | **Non-destructive Quick Edit** | Test brightness, contrast, 90° rotation, straighten, shear, **Trim corners**, and aspect-ratio crop without modifying originals. **Save as edit** writes a full-resolution JPEG with capture EXIF. |
 | **Mobile editing over Wi-Fi** | Pair a phone or tablet via QR or 6-digit code. Send keepers to **Lightroom** or **Apple Photos** with Shortcuts, upload finished edits back, and use **Kira Cleanup** to swap Photos originals for finished edits. |
 | **Local drives browser** | Inspect SD cards or folders without importing. Find duplicates, write `_trash` shortcuts on cards, or move already-imported copies on the library drive into library trash. |
-| **Google Drive backup** | Verified per-shoot ZIPs of each **Final** and its matching unedited JPEG, updated in place, with **Restore missing files** and optional SD card ZIP backup. |
-| **Google Photos sync & clean-up** | Publish Finals to **★ All Finals** and private **Finals · Shoot** albums, reuse exact copies already in Photos, and Archive old edits, superseded originals, and rejects. |
+| **Google Drive backup** | Verified per-shoot ZIPs of each **Final** and its original RAW and JPEG, updated in place, with **Restore missing files** and optional SD card ZIP backup. |
+| **Google Photos sync & clean-up** | Publish Finals to **★ All Finals** and private **Finals · Shoot** albums, reuse exact copies already in Photos, and tidy away old edits, superseded originals, and rejects. |
 
 ---
 
@@ -123,7 +123,7 @@ G:\Kira Library\2026\2026-07 NYC\
    - **Desktop:** Open the shoot folder, save edits alongside the originals, and click **Rescan folder** — or drag and drop exports onto the shoot page.
 4. **Back up to Drive** — On **Cloud**, **Back up to Drive** builds or updates per-shoot ZIPs (optional ZIPs on an SD card too).
 5. **Sync Finals to Google Photos** — On **Cloud**, **Sync Finals** puts eligible Finals in **★ All Finals** and private **Finals · Shoot** albums.
-6. **Before erasing a card** — On **Import**, **Is it safe to wipe?** checks every file on the card against the library and Drive backups. RAW files, videos, and photos without a Final may still have only one local copy; formatting also erases backup ZIPs on the card.
+6. **Before erasing a card** — On **Import**, **Is it safe to wipe?** checks every file on the card against the library and Drive backups. Videos and photos without a Final may still have only one local copy; formatting also erases backup ZIPs on the card.
 
 ---
 
@@ -201,13 +201,16 @@ Google's API cannot read your existing library, so this uses the Photos website 
 
 Both live on the **Cloud** page and run independently.
 
-**Drive** writes one ZIP per shoot at `Kira Library/<year>/<shoot>.zip`: `Finals/` (pinned Final or newest still edit) and `Unedited/` (matching camera JPEG). Rejects, RAWs, videos, earlier edits, and photos without a Final stay out. **Smart updates** change only ZIPs that differ, then verify Drive's checksum. **Rescan folder** then **Restore missing files** recovers from those ZIPs. Optional **Save backup ZIPs to an SD card** writes to `Kira Backups` (or `Kira Backups - All JPEGs`), leaves 25% free for the camera, and does not count as proof a card is safe to wipe.
+**Drive** writes one ZIP per shoot at `Kira Library/<year>/<shoot>.zip`: `Finals/` (pinned Final or newest still edit) and `Unedited/` (its original RAW and JPEG, or whichever exists). Rejects, videos, earlier edits, and photos without a Final stay out. **Smart updates** change only ZIPs that differ, then verify Drive's checksum. **Rescan folder** then **Restore missing files** recovers from those ZIPs. Optional **Save backup ZIPs to an SD card** writes to `Kira Backups` (or `Kira Backups - All JPEGs`) without RAWs, leaves 25% free for the camera, and does not count as proof a card is safe to wipe.
 
 **Google Photos:** Without **More with Google Photos**, Kira only **Upload Finals** to the timeline. Turn it on and **Sign in to Photos web** for albums, exact-copy checks, and clean-up.
 
 - **Sync Finals** adds each eligible Final to **★ All Finals** and a private **Finals · Shoot** album. Reuses exact copies already in Photos; removes superseded or rejected entries from those albums. Other albums and the timeline are left alone.
 - **Check for exact copies** matches local files against Photos by hash.
-- **Clean up** lists older edits, unedited originals that have a Final, recompressed copies, and rejected stills. **Hide selected in Google Photos** Archives them.
+- **Clean up** leaves the Final as the only version in your timeline. **Find copies** lists the rest and where each goes; **Tidy up** checks again and moves them. Favorites, and photos whose Final isn't visible in Google Photos, are skipped.
+  - **Trash:** older edits that Kira uploaded from this PC. You can restore them in Google Photos for 30 days.
+  - **Archive:** originals, recompressed copies, and anything a mobile device saved or backed up. Google also deletes a trashed photo from the phone it came from, so Kira never trashes these.
+  - **Rejects album:** photos you rejected, archived as well.
 - **Let mobile devices upload their own edits:** Save finished exports to Apple Photos with Google Photos backup on. Kira skips uploading those edits and adds them to Finals albums once exact matches appear. **Update Photos** then transfers exact JPEGs and holds unpinned exports ≤ 2048 px when the original is larger (pin a smaller crop to use it).
 - **Hide smaller copies of mobile edits:** While Kira is running and signed in to Photos web, every 10 minutes it Archives an earlier ≤ 2048 px Kira upload once the larger Final from **Update Photos** is in Google Photos.
 

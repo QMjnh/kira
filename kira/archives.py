@@ -81,8 +81,12 @@ class Archive:
                         raise OSError(f"Could not verify {m.name}")
 
 
-def plan(library: Library, *, all_jpegs: bool = False) -> list[Archive]:
-    """Snapshot the selected paths and hashes under the library lock. No disk or network I/O."""
+def plan(library: Library, *, raws: bool = False, all_jpegs: bool = False) -> list[Archive]:
+    """Snapshot the selected paths and hashes under the library lock. No disk or network I/O.
+
+    With ``raws``, a Final brings its original in every still format it has, otherwise only as JPEG.
+    """
+    originals = PHOTO_EXTENSIONS if raws else JPEG_EXTENSIONS
     result = []
     with library.lock:
         for shoot in library.shoots.values():
@@ -105,7 +109,7 @@ def plan(library: Library, *, all_jpegs: bool = False) -> list[Archive]:
                         continue
                     if record is final:
                         folder = "Finals"
-                    elif record["role"] == "original" and Path(record["name"]).suffix.lower() in JPEG_EXTENSIONS:
+                    elif record["role"] == "original" and Path(record["name"]).suffix.lower() in originals:
                         if final and record["sha256"] == final["sha256"]:
                             continue
                         folder = "Unedited"

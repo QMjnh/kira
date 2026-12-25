@@ -2974,12 +2974,15 @@
     const warn = (drive.pending || 0) + (status.missing || 0);
     setBadge('cloud-badge', warn);
     // A backup or upload can refresh Cloud while the user is choosing what to archive.
+    const listed = new Set(state.cleanup.map((item) => item.media_key));
     state.cleanup = plan?.items || [];
     state.cleanupChosen = new Set(state.cleanup.map((item) => item.media_key)
-      .filter((key) => state.cleanupChosen.has(key)));
+      .filter((key) => !listed.has(key) || state.cleanupChosen.has(key)));
     renderCleanup();
     if (!plan) el('cleanup-list').textContent = 'Could not load the saved selection. Click Find copies to try again.';
   }
+
+  const cleanupActions = {trash: 'Trash', archive: 'Archive', reject: 'Rejects album'};
 
   function renderCleanup() {
     const items = state.cleanup;
@@ -2988,9 +2991,9 @@
       <label class="cleanup-item">
         <input type="checkbox" data-key="${escapeHtml(item.media_key)}" ${state.cleanupChosen.has(item.media_key) ? 'checked' : ''}>
         <img loading="lazy" src="${previewUrl(item.shoot_id, item.photo_id, item.name)}" alt="" onerror="this.classList.add('hidden')">
-        <span><b>${escapeHtml(item.name)}</b><br><span class="muted">${escapeHtml(item.shoot_name)} · ${escapeHtml(item.reason_text)}</span></span>
+        <span><b>${escapeHtml(item.name)}</b><br><span class="muted">${escapeHtml(item.shoot_name)} · ${escapeHtml(item.reason_text)} → ${cleanupActions[item.action]}</span></span>
       </label>`).join('') : '';
-    el('cleanup-apply').textContent = `Hide ${state.cleanupChosen.size} in Google Photos`;
+    el('cleanup-apply').textContent = `Tidy up ${state.cleanupChosen.size}`;
     el('cleanup-apply').disabled = !state.cleanupChosen.size;
     el('cleanup-toggle').textContent = state.cleanupChosen.size === items.length ? 'Select none' : 'Select all';
   }
@@ -3087,7 +3090,7 @@
     ${r.skipped.length ? `<p class="muted">${r.skipped.length} skipped: ${escapeHtml(r.skipped.slice(0, 3).map((s) => `${s.file} (${s.reason})`).join(', '))}</p>` : ''}
     ${failures(r)}`;
   cloudTask(el('photos-upload'), '/api/photos/upload-finals', 'photos-result', describeFinals);
-  cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Google Photos matched ${r.present} of ${r.checked} files exactly.</p>${r.phone_not_in_photos ? `<p class="notice warn">${plural(r.phone_not_in_photos, 'phone original')} without an exact match. Drive only includes JPEG originals paired with a Final.</p>` : ''}`);
+  cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Google Photos matched ${r.present} of ${r.checked} files exactly.</p>${r.phone_not_in_photos ? `<p class="notice warn">${plural(r.phone_not_in_photos, 'phone original')} without an exact match. Drive only includes originals paired with a Final.</p>` : ''}`);
 
   el('photos-ipad-backup').addEventListener('change', async (event) => {
     const checkbox = event.currentTarget;
@@ -3109,18 +3112,25 @@
     el('cleanup-list').innerHTML = '<p class="muted">Looking up copies in Google Photos…</p>';
     watchTask(task, (done) => {
       if (done.state !== 'done') { el('cleanup-list').innerHTML = `<p class="error-text">${escapeHtml(done.error)}</p>`; return; }
-      state.cleanup = done.result.items;
-      state.cleanupChosen = new Set();
-      if (!state.cleanup.length) { el('cleanup-list').innerHTML = '<p class="notice ok">No matching copies found to archive.</p>'; el('cleanup-actions').classList.add('hidden'); return; }
+      state.cleanup = done.result.items || [];
+      state.cleanupChosen = new Set(state.cleanup.map((item) => item.media_key));
+      if (!state.cleanup.length) { el('cleanup-list').innerHTML = '<p class="notice ok">Nothing to tidy up.</p>'; el('cleanup-actions').classList.add('hidden'); return; }
       renderCleanup();
     });
   }));
 
   el('cleanup-apply').addEventListener('click', () => guarded(el('cleanup-apply'), async () => {
-    if (!confirm(`Hide ${state.cleanupChosen.size} items in Google Photos? They move to Archive and stay in your account.`)) return;
+    const count = (action) => state.cleanup.filter((item) => item.action === action && state.cleanupChosen.has(item.media_key)).length;
+    const steps = [
+      [count('trash'), 'to the trash (you can restore them for 30 days)'],
+      [count('archive'), 'to the archive'],
+      [count('reject'), 'to the Rejects album and the archive'],
+    ].filter(([number]) => number).map(([number, where]) => `${number} ${where}`);
+    if (!confirm(`Move in Google Photos:\n\n${steps.join('\n')}`)) return;
     const task = await post('/api/photos/cleanup/apply', {media_keys: [...state.cleanupChosen]});
     watchTask(task, (done) => {
-      toast(done.state === 'done' ? `${done.result.archived} items hidden` : done.error, done.state !== 'done');
+      const {trash = 0, archive = 0, reject = 0} = done.result || {};
+      toast(done.state === 'done' ? `${plural(trash + archive + reject, 'photo')} tidied up` : done.error, done.state !== 'done');
       loadCloud();
     });
   }));
