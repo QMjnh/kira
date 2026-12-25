@@ -140,7 +140,6 @@ ruff format .
 | `desktop/StatusView.cs`, `desktop/FolderPicker.cs` | Starting and problem screens; the Windows folder picker behind the page's **Browse…** buttons. |
 | `scripts/build_ipad_shortcuts.py` | Generates the five unsigned `.shortcut` binary plists (sign for "anyone" before committing to `web/shortcuts/`). |
 | `scripts/migrate_old_folders.py` | One-off migration CLI converting pre-Kira photo folders into `<year>/<shoot>/` shoots with manifests. |
-| `scripts/bench_google_transfers.py` | Local HTTPS WAN-physics benchmark simulating Drive v3, Photos Library API, and Photos Web RPCs. |
 
 ---
 
