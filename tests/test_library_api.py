@@ -125,6 +125,13 @@ class LibraryWorkflowTest(unittest.TestCase):
                 path.chmod(0o666)
         shutil.rmtree(self.temp, ignore_errors=True)
 
+    def test_invalid_requests_leave_their_cause_in_the_log(self) -> None:
+        with self.assertLogs("kira", "WARNING") as logs, self.assertRaises(urllib.error.HTTPError) as invalid:
+            self.request("GET", "/api/source/preview?size=big&path=x")
+        self.assertEqual(invalid.exception.code, 400)
+        self.assertIn("GET /api/source/preview", logs.output[0])
+        self.assertIn("invalid literal for int() with base 10: 'big'", logs.output[0])
+
     def request(self, method: str, path: str, body: object = None, *, raw: bytes | None = None, headers=None):
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
         request = urllib.request.Request(self.base + path, data=data, method=method, headers=headers or {})
