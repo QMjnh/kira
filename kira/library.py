@@ -1014,6 +1014,32 @@ class Library:
         return image.rotate(turn, expand=True) if turn else image
 
     @staticmethod
+    def _seek_camera_preview(photo: Image.Image, size: int) -> None:
+        """Switch an opened JPEG to the small preview its camera stored after the photo, if it has one.
+
+        Reading a few hundred KB instead of the whole file is what keeps the grid quick on a USB drive.
+        Phones store HDR gain maps in the same place, so only an image marked as a thumbnail counts.
+        """
+        orientation = photo.getexif().get(0x0112, 1)
+        width, height = photo.size
+        for index, entry in enumerate(getattr(photo, "mpinfo", {}).get(0xB002, ())):
+            if not index or not entry["Attribute"]["MPType"].startswith("Large Thumbnail"):
+                continue
+            try:
+                photo.seek(index)
+                preview_width, preview_height = photo.size
+                # Black bars pad a preview whose shape differs from the photo's.
+                same_shape = abs(preview_width * height / (preview_height * width) - 1) < 0.01
+                if same_shape and max(photo.size) >= size:
+                    photo.draft("RGB", (size * 2, size * 2))
+                    photo.load()
+                    photo.getexif()[0x0112] = orientation
+                    return
+            except (OSError, SyntaxError, ValueError):  # an editor dropped or cut off the preview
+                pass
+            photo.seek(0)
+
+    @staticmethod
     def _video_frame(path: Path) -> Image.Image | None:
         """A keyframe about a second in (past any fade from black), turned upright."""
         if av is None:
@@ -2533,6 +2559,8 @@ class Library:
                         raise KiraError(HTTPStatus.NOT_FOUND, "This RAW file has no embedded preview")
                 else:
                     opened = Image.open(source)
+                    if size == 480:  # the viewer's 1600 px still comes from the photo itself
+                        self._seek_camera_preview(opened, size)
                     opened.draft("RGB", (size * 2, size * 2))
                 with opened:
                     image = ImageOps.exif_transpose(opened)

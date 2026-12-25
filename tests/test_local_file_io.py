@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -348,6 +349,50 @@ class LocalFileIOTest(unittest.TestCase):
         summary = self.lib.shoot_summary(shoot)
         self.assertEqual(summary["cover"], {"photo_id": "IMG_2", "file": "IMG_2.jpg"})
         self.assertEqual((summary["first_capture"], summary["last_capture"]), ("01", "03"))
+
+    def camera_jpeg(self, name: str, preview_size=(1616, 1080), kind=0x010002) -> Path:
+        """A red photo, turned on its side, with a blue image stored after it like cameras and phones do."""
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        out = io.BytesIO()
+        preview = Image.new("RGB", preview_size, "blue")
+        Image.new("RGB", (3000, 2000), "red").save(out, "MPO", save_all=True, append_images=[preview], exif=exif)
+        data = out.getvalue()
+        with Image.open(io.BytesIO(data)) as photo:
+            size = photo.mpinfo[0xB002][1]["Size"]
+            photo.seek(1)
+            start = photo.offset
+        entry, turned = struct.pack("<LL", 0, size), struct.pack(">HHLH", 0x0112, 3, 1, 6)
+        self.assertEqual((data.count(entry), data[start:].count(turned)), (1, 1))
+        stored = data[start:].replace(turned, struct.pack(">HHLH", 0x0112, 3, 1, 1))  # only the photo says it is turned
+        path = self.card / name
+        path.write_bytes(data[:start].replace(entry, struct.pack("<LL", kind, size)) + stored)
+        return path
+
+    def tile(self, path: Path, size: int = 480) -> tuple[tuple[int, int], str]:
+        with Image.open(self.lib._preview_of(path, path.stem, size)) as image:
+            red, _, blue = image.getpixel((image.width // 2, image.height // 2))
+            return image.size, "photo" if red > blue else "preview"
+
+    def test_grid_tiles_come_from_the_preview_a_camera_stores_after_the_photo(self):
+        path = self.camera_jpeg("sony.jpg")
+        self.assertEqual(self.tile(path), ((321, 480), "preview"))
+        self.assertEqual(self.tile(path, 1600), ((1067, 1600), "photo"))
+
+    def test_grid_tiles_skip_stored_images_that_are_not_the_photo(self):
+        whole = ((320, 480), "photo")
+        self.assertEqual(self.tile(self.camera_jpeg("gain-map.jpg", (1500, 1000), kind=0)), whole)
+        self.assertEqual(self.tile(self.camera_jpeg("padded.jpg", (1440, 1080))), whole)
+        self.assertEqual(self.tile(self.camera_jpeg("tiny.jpg", (300, 200))), whole)
+        cut = self.camera_jpeg("cut-off.jpg")
+        cut.write_bytes(cut.read_bytes()[:-2000])
+        self.assertEqual(self.tile(cut), whole)
+        gone = self.camera_jpeg("gone.jpg")
+        with Image.open(gone) as photo:
+            photo.seek(1)
+            start = photo.offset
+        gone.write_bytes(gone.read_bytes()[:start])
+        self.assertEqual(self.tile(gone), whole)
 
     def test_summary_and_offline_catalog_follow_updates_and_trash(self):
         sid = self.lib.create_shoot("Album", "2026")["id"]
