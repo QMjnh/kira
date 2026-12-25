@@ -328,13 +328,12 @@ class GoogleTransferOptimizationTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         path = self.root / "final.jpg"
-        with patch.dict(os.environ, {"KIRA_HTTP2": "0"}):  # the installed app has no curl_cffi
-            for size in (0, 5, google_auth.CHUNK_COPY_SIZE + 5):
-                content = os.urandom(size)
-                path.write_bytes(content)
-                status, _, _ = google_auth.send_file(f"http://127.0.0.1:{server.server_port}/", path, {})
-                self.assertEqual(status, 200)
-                self.assertEqual(received.pop(), (None, content))
+        for size in (0, 5, google_auth.CHUNK_COPY_SIZE + 5):
+            content = os.urandom(size)
+            path.write_bytes(content)
+            status, _, _ = google_auth.send_file(f"http://127.0.0.1:{server.server_port}/", path, {})
+            self.assertEqual(status, 200)
+            self.assertEqual(received.pop(), (None, content))
 
     def test_upload_retries_transient_statuses_but_not_client_errors(self) -> None:
         replies = iter([(503, {}, b""), (429, {}, b""), (200, {}, b"ok")])

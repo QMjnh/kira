@@ -191,7 +191,7 @@ class GooglePhotosWebService:
         with self._temporary_cookie_file(raw) as path:
             jar = MozillaCookieJar(str(path))
             jar.load(ignore_discard=True, ignore_expires=True)
-        return http_pool.create_cookie_session(jar)
+        return http_pool.new_session(jar)
 
     def _save_cookies(self, cookies: object) -> bool:
         """Fold cookies Google set during a session back into the saved sign-in.
@@ -210,8 +210,7 @@ class GooglePhotosWebService:
                 jar.load(ignore_discard=True, ignore_expires=True)
                 saved = {(c.domain.lstrip("."), c.path, c.name): c for c in jar}
                 changed = False
-                # curl_cffi iterates cookie names, its jar holds the Cookie objects.
-                for cookie in getattr(cookies, "jar", cookies):
+                for cookie in cookies:
                     domain = cookie.domain.casefold().lstrip(".")
                     if domain != "google.com" and not domain.endswith(".google.com"):
                         continue
@@ -995,8 +994,8 @@ class GooglePhotosWebService:
 
     @staticmethod
     def _unique_cookies(raw: bytes) -> bytes:
-        # curl can round-trip a host as .photos.google.com. requests sends both
-        # spellings from older jars, which Google rejects with CookieMismatch.
+        # A sign-in saved through curl, up to 1.0.0, can also hold a host as .photos.google.com.
+        # requests sends both spellings, which Google rejects with CookieMismatch.
         lines = raw.splitlines(keepends=True)
         seen = set()
         for index in reversed(range(len(lines))):
