@@ -1054,6 +1054,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 message = f"Check {name} in Review"
             else:
                 message = f"{name}: {result.get('detail') or result['status']}"
+            if result.get("small"):
+                message += " · Small copy (2048 px). Use Export as for full size"
             message += self.app.outbox.update_hint(shortcut)
             self._send_bytes(message.encode("utf-8"), "text/plain; charset=utf-8")
             return

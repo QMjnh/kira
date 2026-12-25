@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import re
 import shutil
 import struct
 import tempfile
@@ -758,6 +759,83 @@ class LibraryWorkflowTest(unittest.TestCase):
             self.assertEqual(self.app.photos.upload_finals()["removed"], 2)
             self.assertEqual(fake.albums["★ All Finals"], [])
             self.assertEqual(fake.archived, ["m-0"])
+
+    def test_a_small_export_never_replaces_a_full_size_final_and_says_so(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Shot.JPG", taken=taken, size=(3600, 2400))
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        photo_id = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]["id"]
+        warning = "Small copy (2048 px)"
+
+        def send(width: int, tint: int, height: int = 0) -> str:
+            size = (width, height or width * 2 // 3)
+            edit = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", size=size, tint=tint)
+            query = f"name=x.jpg&format=text&version={SHORTCUT_VERSIONS['Send to Kira']}"
+            return self.request("POST", f"/api/ipad/receive?{query}", raw=edit.read_bytes()).decode()
+
+        def view() -> dict:
+            return self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]
+
+        # With nothing better it is the Final, but the iPad hears about it right away.
+        self.assertRegex(send(2048, 10), rf"^Saved Shot_edit1.jpg · {re.escape(warning)}")
+        self.assertEqual((view()["final"], view()["small"]), ("Shot_edit1.jpg", ["Shot_edit1.jpg"]))
+        self.assertEqual(send(3600, 20), "Saved Shot_edit2.jpg")
+        self.assertEqual(view()["final"], "Shot_edit2.jpg")
+        self.assertIn(warning, send(2048, 40))
+        self.assertEqual((view()["final"], view()["small"]), ("Shot_edit2.jpg", ["Shot_edit1.jpg", "Shot_edit3.jpg"]))
+        self.assertEqual([m.name for m in archives.plan(self.app.library)[0].members][0], "Finals/Shot_edit2.jpg")
+
+        # A tight crop has few pixels too, but nobody shrank it.
+        self.assertEqual(send(1500, 50, 900), "Saved Shot_edit4.jpg")
+        self.assertEqual(view()["final"], "Shot_edit4.jpg")
+        # Choosing the small one by hand still works.
+        self.request("POST", f"/api/shoots/{shoot_id}/final", {"photo_id": photo_id, "name": "Shot_edit3.jpg"})
+        self.assertEqual(view()["final"], "Shot_edit3.jpg")
+
+    def test_a_small_export_of_a_small_photo_is_an_ordinary_edit(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Shot.JPG", taken=taken, size=(2048, 1365))
+        self.import_card("Trip")
+        edit = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", size=(2048, 1365), tint=20)
+        self.assertFalse(self.request("POST", "/api/ipad/receive?name=x.jpg", raw=edit.read_bytes())["small"])
+
+    def test_clean_up_waits_until_google_photos_has_the_final(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Shot.JPG", taken=taken)
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        photos, fake = self.app.photos, FakeWeb()
+        photos.web = fake
+        folder = self.library_root / "2026" / "Trip"
+
+        def edit(tint: int) -> Path:
+            export = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", tint=tint)
+            return folder / self.request("POST", "/api/ipad/receive?name=x.jpg", raw=export.read_bytes())["file"]
+
+        fake.hold(folder / "Shot.JPG")
+        fake.hold(edit(20))
+        second = edit(40)
+        # The first edit is the only one Google Photos shows, so hiding it would leave the photo without any.
+        self.assertEqual(photos.cleanup_plan()["items"], [])
+        fake.hold(second)
+        items = photos.cleanup_plan()["items"]
+        self.assertEqual({item["name"] for item in items}, {"Shot.JPG", "Shot_edit1.jpg"})
+
+        # A list from before a newer edit arrived must not hide them either.
+        third = edit(60)
+        keys = [item["media_key"] for item in items]
+        with self.assertRaisesRegex(KiraError, "not in Google Photos yet"):
+            photos.cleanup_apply(keys)
+        self.assertEqual(fake.archived, [])
+        fake.hold(third)
+        self.assertEqual(photos.cleanup_apply(keys)["archived"], 2)
+
+        # A rejected photo has no Final to wait for.
+        photo_id = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]["id"]
+        self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [photo_id], "rejected": True})
+        self.assertTrue(photos.cleanup_plan()["items"])
 
     def test_ipad_auto_backup_keeps_one_uploader_in_both_orders(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})

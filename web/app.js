@@ -694,6 +694,7 @@
       try {
         const result = await uploadFile(`/api/shoots/${state.shoot.id}/upload`, file);
         counts[result.status] = (counts[result.status] || 0) + 1;
+        if (result.small) counts['small (2048 px)'] = (counts['small (2048 px)'] || 0) + 1;
       } catch (error) {
         counts.failed = (counts.failed || 0) + 1;
         toast(`${file.name}: ${error.message}`, true);
@@ -837,7 +838,7 @@
     const files = [...photo.files].sort(versionOrder);
     el('version-list').innerHTML = files.map((file) => `
       <li class="${file.name === state.version ? 'current' : ''} ${file.missing ? 'missing' : ''}" data-version="${escapeHtml(file.name)}">
-        <span class="version-role">${escapeHtml(roleLabel(file))}${file.name === photo.final ? ' <span class="pill final">Final</span>' : ''}</span>
+        <span class="version-role">${escapeHtml(roleLabel(file))}${file.name === photo.final ? ' <span class="pill final">Final</span>' : ''}${photo.small.includes(file.name) ? ' <span class="pill warn" title="2048 px on the long side">Small</span>' : ''}</span>
         <span class="version-name">${escapeHtml(file.name)}</span>
         ${file.duplicates?.length ? `<span class="muted">${plural(file.duplicates.length, 'identical file')} hidden</span>` : ''}
         <span class="muted">${bytes(file.size)}${file.source ? ` · from ${escapeHtml(file.source)}` : ''}${file.missing ? ' · missing' : ''}</span>
@@ -2724,7 +2725,7 @@
       out.innerHTML = `<p class="muted">Sending ${index + 1} of ${files.length}: ${escapeHtml(file.name)}</p>`;
       try {
         const result = await uploadFile('/api/ipad/receive', file);
-        lines.push(`<li>${escapeHtml(file.name)}: ${escapeHtml(result.detail || result.status)}</li>`);
+        lines.push(`<li>${escapeHtml(file.name)}: ${escapeHtml(result.detail || result.status)}${result.small ? ' · Small copy (2048 px)' : ''}</li>`);
       } catch (error) {
         lines.push(`<li class="error-text">${escapeHtml(file.name)}: ${escapeHtml(error.message)}</li>`);
       }
