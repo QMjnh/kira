@@ -32,6 +32,7 @@ from kira.gpindex import dedup_key_of
 from kira.library import Library
 from kira.main import STATIC_ROOT
 from kira.metadata import read_metadata
+from kira.statedb import StateDB
 from kira.tasks import Task
 
 
@@ -210,7 +211,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         scan = self.app.sources.scan(self.card)
         self.assertEqual((scan["reused"], scan["hashed"]), (1, 0))
 
-    def test_sampled_receipt_cannot_hide_a_change_outside_the_middle(self) -> None:
+    def test_upgrading_forgets_hashes_from_partial_samples(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         first = make_photo(self.card / "same.JPG", taken="2026:07:01 10:00:00")
         first.write_bytes(first.read_bytes() + bytes(256 * 1024))
@@ -220,7 +221,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         second.parent.mkdir()
         second.write_bytes(first.read_bytes()[:-1] + b"x")
         info = second.stat()
-        # Simulate a partial match already propagated to Drives by an older Kira.
+        # A partial match that an older Kira already carried over to Local drives.
         db = self.app.library.state
         db.execute(
             "INSERT INTO receipts VALUES (?,?,?)",
@@ -230,6 +231,11 @@ class LibraryWorkflowTest(unittest.TestCase):
             "INSERT INTO source_hashes VALUES (?,?,?,?,?,?)",
             (str(second), str(second.parent), info.st_size, info.st_mtime_ns, original_hash, "2026-01-02"),
         )
+        kept = db.execute("SELECT * FROM receipts WHERE source_key LIKE 'sha256|%'")
+        self.assertTrue(kept)
+        db.execute("PRAGMA user_version=0")
+        StateDB(self.data / "kira.sqlite3").close()
+        self.assertEqual(db.execute("SELECT * FROM receipts"), kept)
         self.assertEqual(self.app.library.check_source(second.parent)["not_imported"], [first.name])
         report = self.app.library.import_folder(second.parent, shoot_id)
         self.assertEqual(report["recognised"], 0)
