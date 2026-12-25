@@ -9,9 +9,9 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
-from kira.ipad import SHORTCUT_UPDATER, SHORTCUT_VERSIONS
+from kira.ipad import SHORTCUT_INSTALLER, SHORTCUT_VERSIONS
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "build_ipad_shortcuts.py"
 spec = importlib.util.spec_from_file_location("build_ipad_shortcuts", SCRIPT)
@@ -81,28 +81,48 @@ class ShortcutsTest(unittest.TestCase):
             with self.subTest(name):
                 addresses = json.dumps(self.actions(name, "downloadurl"))
                 self.assertEqual(set(re.findall(r"&version=(\d+)", addresses)), {str(version)})
-                if name != SHORTCUT_UPDATER:
+                if name != SHORTCUT_INSTALLER:
                     self.assertIn(f"&shortcut={quote(name, safe='')}&version={version}", addresses)
 
-    def test_an_update_opens_in_shortcuts_under_the_name_it_replaces(self) -> None:
+    def test_the_old_copies_are_gone_before_the_new_one_is_added(self) -> None:
+        kinds = [step["WFWorkflowActionIdentifier"] for step in self.workflows[SHORTCUT_INSTALLER]["WFWorkflowActions"]]
+        kinds = [kind.rsplit(".", 1)[1] for kind in kinds]
+        delete, add = kinds.index("DeleteWorkflowAction"), kinds.index("openin")
+        self.assertLess(max(i for i, kind in enumerate(kinds) if kind == "downloadurl"), delete)
+        self.assertIn("getmyworkflows", kinds[:delete])
+        self.assertIn("getmyworkflows", kinds[delete:add])
+        (hand_over,) = self.actions(SHORTCUT_INSTALLER, "openin")
+        self.assertEqual(hand_over["WFOpenInAppIdentifier"], "com.apple.shortcuts")
+        # Everything else leaves adding to the installer, since a shortcut cannot replace itself.
+        for name in set(SHORTCUT_VERSIONS) - {SHORTCUT_INSTALLER}:
+            self.assertEqual(self.actions(name, "openin"), [])
+
+    def test_numbered_copies_count_as_the_same_shortcut(self) -> None:
+        find = self.actions(SHORTCUT_INSTALLER, "text.replace")[0]["WFReplaceTextFind"]
         for name in SHORTCUT_VERSIONS:
-            with self.subTest(name):
-                (rename,), (hand_over,) = self.actions(name, "setitemname"), self.actions(name, "openin")
-                self.assertEqual(hand_over["WFOpenInAppIdentifier"], "com.apple.shortcuts")
-                self.assertEqual(hand_over["WFInput"]["Value"]["OutputUUID"], rename["UUID"])
-                if name != SHORTCUT_UPDATER:
-                    self.assertEqual(rename["WFName"], f"{name}.shortcut")
+            for copy in (name, f"{name} 1", f"{name} 12", f"{name}.shortcut"):
+                self.assertEqual(re.sub(find, "", copy), name)
+        self.assertNotEqual(re.sub(find, "", "My Kira Cleanup"), "Kira Cleanup")
+        self.assertNotEqual(re.sub(find, "", "Kira Cleanup old"), "Kira Cleanup")
 
     def test_only_kira_can_point_a_shortcut_at_an_update(self) -> None:
         token = "?token=" + "a" * 64
-        find_name = self.actions(SHORTCUT_UPDATER, "text.match")[1]["WFMatchTextPattern"]
+        run = "shortcuts://run-shortcut?name=Kira%20Installer&input=text&text="
         for name in SHORTCUT_VERSIONS:
             address = f"{ADDRESS}/shortcut/{quote(name, safe='')}.shortcut{token}"
             self.assertEqual(search(builder.SHORTCUT_PATTERN, address), address)
-            self.assertEqual(unquote(search(find_name, address)), f"{name}.shortcut")
-        for address in (
+            self.assertEqual(
+                search(builder.UPDATE_PATTERN, run + quote(address, safe="")), run + quote(address, safe="")
+            )
+        self.assertTrue(search(builder.UPDATE_PATTERN, "http://192.168.1.10:8787/#ipad"))
+        for answer in (
             "Up to date",
             '{"error": "Method not allowed"}',
+            "https://example.com/#ipad",
+            "shortcuts://run-shortcut?name=Other&input=text&text=x",
+        ):
+            self.assertEqual(search(builder.UPDATE_PATTERN, answer), "")
+        for address in (
             f"{ADDRESS}/receive{token}",
             f"https://example.com/api/ipad/shortcut/Kira%20Cleanup.shortcut{token}",
             f"{ADDRESS}/shortcut/../Kira%20Cleanup.shortcut{token}",

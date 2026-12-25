@@ -2577,19 +2577,17 @@
 
   const runShortcut = (name, text) => `shortcuts://run-shortcut?name=${encodeURIComponent(name)}&input=text&text=${encodeURIComponent(text)}`;
 
-  // Kira Updater hands the file to Shortcuts under its own name. Safari would number a repeat download, and
-  // Shortcuts would then add "Kira Cleanup 2" instead of replacing the one that is there.
   function renderShortcuts(shortcuts) {
     const label = ({name, installed, outdated}) => outdated ? `Update ${name}` : installed ? `Get ${name} again` : `Get ${name}`;
     const point = (link, shortcut) => {
-      link.href = runShortcut('Kira Updater', shortcut.url);
+      link.href = shortcut.url;
       link.textContent = label(shortcut);
     };
     document.querySelectorAll('[data-shortcut]').forEach((link) => point(link, shortcuts.find(({name}) => name === link.dataset.shortcut)));
     const outdated = shortcuts.filter((shortcut) => shortcut.outdated);
     el('ipad-updates').classList.toggle('hidden', !outdated.length);
     el('ipad-updates-title').textContent = `${plural(outdated.length, 'shortcut')} on this iPad ${outdated.length === 1 ? 'is' : 'are'} out of date`;
-    el('ipad-updates-setup').classList.toggle('hidden', shortcuts.some(({name, installed}) => name === 'Kira Updater' && installed));
+    el('ipad-updates-setup').classList.toggle('hidden', shortcuts.some(({name, installed}) => name === 'Kira Installer' && installed));
     el('ipad-updates-links').replaceChildren(...outdated.map((shortcut) => {
       const link = document.createElement('a');
       link.className = 'quiet-button small';

@@ -30,7 +30,7 @@ from kira.errors import KiraError
 from kira.google_photos_web import GooglePhotosWebError
 from kira.gphotos import google_hash_of
 from kira.gpindex import dedup_key_of
-from kira.ipad import SHORTCUT_VERSIONS
+from kira.ipad import SHORTCUT_INSTALLER, SHORTCUT_VERSIONS
 from kira.library import Library
 from kira.main import STATIC_ROOT
 from kira.metadata import read_metadata
@@ -379,12 +379,25 @@ class LibraryWorkflowTest(unittest.TestCase):
             fetch(*request)
             self.assertEqual(shortcuts("outdated"), set(list(first_run)[:count]))
 
+        def check(name, version):
+            return fetch(f"{upload}&shortcut={urllib.parse.quote(name, safe='')}&version={version}").decode()
+
+        def address(link):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+            self.assertEqual((link.split("?")[0], query["name"]), ("shortcuts://run-shortcut", [SHORTCUT_INSTALLER]))
+            return query["text"][0]
+
+        # Nothing could run the link before Kira Installer is there, so the page explains how to get it.
+        self.assertEqual(check("Kira Cleanup", 1), f"{self.base}/#ipad")
+        links = {item["name"]: item["url"] for item in outbox["shortcuts"]}
+        self.assertEqual(fetch(address(links["Kira Cleanup"]) + "&name=1&version=1"), b"Kira Cleanup")
+        self.assertEqual(shortcuts("installed") - set(first_run), {SHORTCUT_INSTALLER})
+        self.assertIn("Kira Cleanup", shortcuts("outdated"))  # Only asked for its name so far.
         for name, version in SHORTCUT_VERSIONS.items():
-            check = f"{upload}&shortcut={urllib.parse.quote(name, safe='')}&version="
-            self.assertEqual(fetch(check + str(version)), b"Up to date")
+            self.assertEqual(check(name, version), "Up to date")
             self.assertNotIn(name, shortcuts("outdated"))
-            update = fetch(check + str(version - 1)).decode()
-            with urllib.request.urlopen(update, timeout=10) as response:
+            self.assertEqual(check(name, version - 1) if version > 1 else links[name], links[name])
+            with urllib.request.urlopen(address(links[name]), timeout=10) as response:
                 self.assertEqual(response.headers.get_filename(), f"{name}.shortcut")
                 self.assertEqual(response.read(), (STATIC_ROOT / "shortcuts" / f"{name}.shortcut").read_bytes())
             self.assertIn(name, shortcuts("installed"))
@@ -394,14 +407,14 @@ class LibraryWorkflowTest(unittest.TestCase):
         fetch(cleanup + f"&version={SHORTCUT_VERSIONS['Kira Cleanup']}")
         self.assertEqual(shortcuts("outdated"), set())
 
-        for address, status in (
+        for refused_url, status in (
             (upload + "&shortcut=Other&version=1", 404),
             (upload + "&shortcut=Kira%20Cleanup&version=x", 400),
-            (update.replace("Cleanup", "Import"), 401),
+            (address(links["Kira Cleanup"]).replace("Cleanup", "Import"), 401),
             (self.base + "/api/ipad/shortcut/Kira%20Cleanup.shortcut", 401),
         ):
             with self.assertRaises(urllib.error.HTTPError) as refused:
-                fetch(address)
+                fetch(refused_url)
             self.assertEqual(refused.exception.code, status)
 
     @patch("kira.api.discover_local_ip", return_value="127.0.0.1")

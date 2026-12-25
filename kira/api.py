@@ -32,7 +32,7 @@ from . import APP_NAME, APP_VERSION, archives
 from .app import KiraApp, suggested_library
 from .errors import KiraError
 from .google_auth import SERVICES, GoogleError
-from .ipad import SHORTCUT_UPDATER, SHORTCUT_VERSIONS
+from .ipad import SHORTCUT_INSTALLER, SHORTCUT_VERSIONS
 from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
@@ -153,7 +153,7 @@ STATIC_PATHS = {
     "/quick_edit.js",
     "/sha256.js",
     "/styles.css",
-    "/shortcuts/Kira%20Updater.shortcut",
+    "/shortcuts/Kira%20Installer.shortcut",
     "/shortcuts/Kira%20Import.shortcut",
     "/shortcuts/Kira%20Photos.shortcut",
     "/shortcuts/Kira%20+%20Photos.shortcut",
@@ -791,7 +791,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "shortcuts": [
                     {
                         "name": name,
-                        "url": self._shortcut_file_url(base, name),
+                        "url": self._install_link(base, name),
                         "installed": seen > 0,
                         "outdated": 0 < seen < SHORTCUT_VERSIONS[name],
                     }
@@ -810,8 +810,11 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _return_url(self, base: str) -> str:
         return self._shortcut_url(base, "/api/ipad/receive") + "&format=text"
 
-    def _shortcut_file_url(self, base: str, name: str) -> str:
-        return self._shortcut_url(base, f"/api/ipad/shortcut/{quote(name, safe='')}.shortcut")
+    def _install_link(self, base: str, name: str) -> str:
+        """Run Kira Installer on the iPad with the address of a shortcut file."""
+        address = self._shortcut_url(base, f"/api/ipad/shortcut/{quote(name, safe='')}.shortcut")
+        installer = quote(SHORTCUT_INSTALLER, safe="")
+        return f"shortcuts://run-shortcut?name={installer}&input=text&text={quote(address, safe='')}"
 
     def _shortcut_ran(self, name: str, query: dict) -> int:
         """Remember which version of a shortcut the iPad has. The first ones did not say."""
@@ -824,17 +827,22 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         name = _query(query, "shortcut")
         if name not in SHORTCUT_VERSIONS:
             raise KiraError(HTTPStatus.NOT_FOUND, "Shortcut not found")
-        outdated = self._shortcut_ran(name, query) < SHORTCUT_VERSIONS[name]
-        answer = self._shortcut_file_url(self._ipad_url(), name) if outdated else "Up to date"
+        answer = "Up to date"
+        if self._shortcut_ran(name, query) < SHORTCUT_VERSIONS[name]:
+            base = self._ipad_url()
+            ready = self.app.outbox.shortcuts()[SHORTCUT_INSTALLER]
+            answer = self._install_link(base, name) if ready else f"{base}/#ipad"
         self._send_bytes(answer.encode(), "text/plain; charset=utf-8")
 
     def _h_ipad_shortcut(self, params: dict, query: dict) -> None:
-        """A shortcut file on its way into the Shortcuts app, fetched by Kira Updater or by an older version of it."""
+        """Kira Installer asks for a shortcut's name, and then for the file."""
         name = params["file"].removesuffix(".shortcut")
         if name not in SHORTCUT_VERSIONS:
             raise KiraError(HTTPStatus.NOT_FOUND, "Shortcut not found")
-        if "version" in query:
-            self._shortcut_ran(SHORTCUT_UPDATER, query)
+        if "name" in query:
+            self._shortcut_ran(SHORTCUT_INSTALLER, query)
+            self._send_bytes(name.encode(), "text/plain; charset=utf-8")
+            return
         path = self.server.static_root / "shortcuts" / f"{name}.shortcut"
         self._serve_file(path, path.name, self.command == "HEAD", "application/octet-stream")
         if self.command == "GET":

@@ -30,14 +30,14 @@ from .media import safe_filename, sha256_file, utc_now
 HINT_DAYS = 60
 INBOX_SHOOT = "iPad inbox"
 # The version of each shortcut in web/shortcuts, see scripts/build_ipad_shortcuts.py. The first ones sent none.
-SHORTCUT_UPDATER = "Kira Updater"
+SHORTCUT_INSTALLER = "Kira Installer"
 SHORTCUT_VERSIONS = {
-    SHORTCUT_UPDATER: 1,
-    "Kira Import": 2,
-    "Kira Photos": 2,
-    "Send to Kira": 2,
-    "Kira + Photos": 2,
-    "Kira Cleanup": 2,
+    SHORTCUT_INSTALLER: 1,
+    "Kira Import": 3,
+    "Kira Photos": 3,
+    "Send to Kira": 3,
+    "Kira + Photos": 3,
+    "Kira Cleanup": 3,
 }
 PHOTOS_EXTENSIONS = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".tif", ".tiff"}
 REPLACE_BATCH_LIMIT = 200

@@ -15,11 +15,12 @@ import re
 import sys
 from pathlib import Path
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 from uuid import NAMESPACE_URL, uuid5
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from kira.ipad import SHORTCUT_UPDATER, SHORTCUT_VERSIONS
+from kira.ipad import SHORTCUT_INSTALLER, SHORTCUT_VERSIONS
 
 SIGNING_SERVICE = "https://sign.shortcuty.app/api/v1/sign"
 
@@ -58,6 +59,9 @@ RETURN_PATTERN = ORIGIN_PATTERN + r"api/ipad/receive\?token=[a-f0-9]{64}&format=
 CLEANUP_PATTERN = ORIGIN_PATTERN + r"api/ipad/replace\?token=[a-f0-9]{64}\z"
 CLEANUP_FILE = "Kira-Cleanup.txt"
 SHORTCUT_PATTERN = ORIGIN_PATTERN + r"api/ipad/shortcut/[A-Za-z0-9%]+\.shortcut\?token=[a-f0-9]{64}\z"
+UPDATE_PATTERN = (
+    ORIGIN_PATTERN + r"#ipad\z|\Ashortcuts://run-shortcut\?name=Kira%20Installer&input=text&text=[A-Za-z0-9%._-]+\z"
+)
 
 
 def as_text(source: dict) -> dict:
@@ -98,23 +102,190 @@ def validate_address(source: dict) -> list[dict]:
     ]
 
 
-def install(name: str | dict, address: dict) -> list[dict]:
-    """Hand a shortcut file to the Shortcuts app under its exact name, so it offers to replace the copy it has.
-
-    Shortcuts names an import after its file. Safari numbers repeat downloads, so the same file from there
-    would arrive as a separate "Kira Cleanup 2".
-    """
+def stop_without(matches: str, message: str | dict) -> list[dict]:
+    group = identifier(f"{matches}-missing")
     return [
-        action("downloadurl", WFURL=address, WFHTTPMethod="GET", UUID=identifier("shortcut-file")),
+        action(
+            "conditional",
+            GroupingIdentifier=group,
+            WFControlFlowMode=0,
+            WFCondition=101,
+            WFInput={"Type": "Variable", "Variable": attachment(output(matches, "Matches"))},
+        ),
+        action("showresult", Text=message),
+        action("exit"),
+        action("conditional", GroupingIdentifier=group, WFControlFlowMode=2, UUID=identifier(f"{matches}-found")),
+    ]
+
+
+def offer_update(name: str, address: dict) -> list[dict]:
+    """Tell Kira which version this is, and open the link Kira answers with when there is a newer one.
+
+    The link runs Kira Installer, since a shortcut cannot count on deleting itself while it runs.
+    """
+    found, menu = identifier("update-found"), identifier("update-menu")
+    query = f"&shortcut={quote(name, safe='')}&version={SHORTCUT_VERSIONS[name]}"
+    return [
+        action("downloadurl", WFURL=text(address, query), WFHTTPMethod="GET", UUID=identifier("update-check")),
+        action(
+            "gettext", WFTextActionText=as_text(output("update-check", "Contents of URL")), UUID=identifier("update")
+        ),
+        action(
+            "text.match",
+            WFMatchTextPattern=UPDATE_PATTERN,
+            text=text(output("update", "Text")),
+            UUID=identifier("update-link"),
+        ),
+        action(
+            "conditional",
+            GroupingIdentifier=found,
+            WFControlFlowMode=0,
+            WFCondition=100,
+            WFInput={"Type": "Variable", "Variable": attachment(output("update-link", "Matches"))},
+        ),
+        action(
+            "choosefrommenu",
+            GroupingIdentifier=menu,
+            WFControlFlowMode=0,
+            WFMenuPrompt=f"Kira has a newer {name} shortcut.",
+            WFMenuItems=["Update now", "Later"],
+        ),
+        action("choosefrommenu", GroupingIdentifier=menu, WFControlFlowMode=1, WFMenuItemTitle="Update now"),
+        action("openurl", WFInput=text(output("update-link", "Matches"))),
+        action("exit"),
+        action("choosefrommenu", GroupingIdentifier=menu, WFControlFlowMode=1, WFMenuItemTitle="Later"),
+        action("choosefrommenu", GroupingIdentifier=menu, WFControlFlowMode=2, UUID=identifier("update-chosen")),
+        action("conditional", GroupingIdentifier=found, WFControlFlowMode=2, UUID=identifier("update-offered")),
+    ]
+
+
+def find_copies(name: dict, variable: str) -> list[dict]:
+    """Collect every shortcut with this name in a variable, including numbered copies such as "Kira Cleanup 2"."""
+    each, same = identifier(f"{variable}-each"), identifier(f"{variable}-same")
+    return [
+        action("getmyworkflows", UUID=identifier(f"{variable}-all")),
+        action(
+            "repeat.each",
+            GroupingIdentifier=each,
+            WFControlFlowMode=0,
+            WFInput=attachment(output(f"{variable}-all", "My Shortcuts")),
+        ),
+        action("gettext", WFTextActionText=text(REPEAT_ITEM), UUID=identifier(f"{variable}-name")),
+        action(
+            "text.replace",
+            WFInput=text(output(f"{variable}-name", "Text")),
+            WFReplaceTextFind=r"( [0-9]+)?(\.shortcut)?$",
+            WFReplaceTextReplace="",
+            WFReplaceTextRegularExpression=True,
+            UUID=identifier(f"{variable}-base"),
+        ),
+        action(
+            "conditional",
+            GroupingIdentifier=same,
+            WFControlFlowMode=0,
+            WFCondition=4,
+            WFInput={"Type": "Variable", "Variable": attachment(output(f"{variable}-base", "Updated Text"))},
+            WFConditionalActionString=text(name),
+        ),
+        action("appendvariable", WFVariableName=variable, WFInput=attachment(REPEAT_ITEM)),
+        action("conditional", GroupingIdentifier=same, WFControlFlowMode=2),
+        action("repeat.each", GroupingIdentifier=each, WFControlFlowMode=2),
+    ]
+
+
+def install_shortcut() -> list[dict]:
+    """Kira Installer: put the shortcut picked on Kira's iPad page in place of every copy of it.
+
+    Shortcuts names an import after its file, and Safari numbers repeat downloads, so the file gets its exact
+    name here. The old copies are deleted first, because Replace in Shortcuts can leave two with the same name.
+    """
+    address, name = output("shortcut-address", "Matches"), output("shortcut-name", "Matches")
+    old, left = "Old copies", "Copies left"
+
+    def when_any(variable: str, actions: list[dict]) -> list[dict]:
+        group = identifier(f"{variable}-any")
+        value = attachment({"Type": "Variable", "VariableName": variable})
+        return [
+            action(
+                "conditional",
+                GroupingIdentifier=group,
+                WFControlFlowMode=0,
+                WFCondition=100,
+                WFInput={"Type": "Variable", "Variable": value},
+            ),
+            *actions,
+            action("conditional", GroupingIdentifier=group, WFControlFlowMode=2),
+        ]
+
+    return [
+        action("gettext", WFTextActionText=text(SHORTCUT_INPUT), UUID=identifier("shortcut-requested")),
+        action(
+            "text.match",
+            WFMatchTextPattern=SHORTCUT_PATTERN,
+            text=text(output("shortcut-requested", "Text")),
+            UUID=identifier("shortcut-address"),
+        ),
+        *stop_without("shortcut-address", "Open Kira on the iPad and tap the shortcut you want to add or update."),
+        action(
+            "downloadurl",
+            WFURL=text(address, f"&name=1&version={SHORTCUT_VERSIONS[SHORTCUT_INSTALLER]}"),
+            WFHTTPMethod="GET",
+            UUID=identifier("shortcut-answer"),
+        ),
+        action(
+            "gettext",
+            WFTextActionText=as_text(output("shortcut-answer", "Contents of URL")),
+            UUID=identifier("shortcut-answer-text"),
+        ),
+        action(
+            "text.match",
+            WFMatchTextPattern=r"\A[A-Za-z+ ]+\z",
+            text=text(output("shortcut-answer-text", "Text")),
+            UUID=identifier("shortcut-name"),
+        ),
+        *stop_without("shortcut-name", "Kira did not recognize this iPad. Reload Kira's iPad page and try again."),
+        # Everything that can fail comes before the old copies go.
+        action("downloadurl", WFURL=text(address), WFHTTPMethod="GET", UUID=identifier("shortcut-file")),
         action(
             "setitemname",
             WFInput=attachment(output("shortcut-file", "Contents of URL")),
-            WFName=name,
-            UUID=identifier("named-shortcut"),
+            WFName=text(name, ".shortcut"),
+            UUID=identifier("shortcut-named"),
+        ),
+        *find_copies(name, old),
+        *when_any(
+            old,
+            [
+                {
+                    "WFWorkflowActionIdentifier": "com.apple.shortcuts.DeleteWorkflowAction",
+                    "WFWorkflowActionParameters": {
+                        "AppIntentDescriptor": {
+                            "AppIntentIdentifier": "DeleteWorkflowAction",
+                            "BundleIdentifier": "com.apple.shortcuts",
+                            "Name": "Shortcuts",
+                            "TeamIdentifier": "0000000000",
+                        },
+                        "entities": attachment({"Type": "Variable", "VariableName": old}),
+                        "UUID": identifier("shortcut-deleted"),
+                    },
+                },
+                action("delay", WFDelayTime=1),
+                *find_copies(name, left),
+                *when_any(
+                    left,
+                    [
+                        action(
+                            "showresult",
+                            Text=text(name, " is still there. Delete it in the Shortcuts app, then try again."),
+                        ),
+                        action("exit"),
+                    ],
+                ),
+            ],
         ),
         action(
             "openin",
-            WFInput=attachment(output("named-shortcut", "Renamed Item")),
+            WFInput=attachment(output("shortcut-named", "Renamed Item")),
             WFOpenInAskWhenRun=False,
             WFOpenInAppIdentifier="com.apple.shortcuts",
             WFSelectedApp={
@@ -126,81 +297,6 @@ def install(name: str | dict, address: dict) -> list[dict]:
         # Stopping right away can cancel the hand-over.
         action("delay", WFDelayTime=1),
         action("exit"),
-    ]
-
-
-def offer_update(name: str, address: dict) -> list[dict]:
-    """Tell Kira which version this is, and offer the newer one when Kira answers with its address."""
-    found, menu = identifier("update-found"), identifier("update-menu")
-    query = f"&shortcut={quote(name, safe='')}&version={SHORTCUT_VERSIONS[name]}"
-    return [
-        action("downloadurl", WFURL=text(address, query), WFHTTPMethod="GET", UUID=identifier("update-check")),
-        action(
-            "gettext", WFTextActionText=as_text(output("update-check", "Contents of URL")), UUID=identifier("update")
-        ),
-        action(
-            "text.match",
-            WFMatchTextPattern=SHORTCUT_PATTERN,
-            text=text(output("update", "Text")),
-            UUID=identifier("update-address"),
-        ),
-        action(
-            "conditional",
-            GroupingIdentifier=found,
-            WFControlFlowMode=0,
-            WFCondition=100,
-            WFInput={"Type": "Variable", "Variable": attachment(output("update-address", "Matches"))},
-        ),
-        action(
-            "choosefrommenu",
-            GroupingIdentifier=menu,
-            WFControlFlowMode=0,
-            WFMenuPrompt=f"Kira has a newer {name} shortcut. When Shortcuts asks, choose Replace.",
-            WFMenuItems=["Update now", "Later"],
-        ),
-        action("choosefrommenu", GroupingIdentifier=menu, WFControlFlowMode=1, WFMenuItemTitle="Update now"),
-        *install(f"{name}.shortcut", text(output("update-address", "Matches"))),
-        action("choosefrommenu", GroupingIdentifier=menu, WFControlFlowMode=1, WFMenuItemTitle="Later"),
-        action("choosefrommenu", GroupingIdentifier=menu, WFControlFlowMode=2, UUID=identifier("update-chosen")),
-        action("conditional", GroupingIdentifier=found, WFControlFlowMode=2, UUID=identifier("update-offered")),
-    ]
-
-
-def add_shortcut() -> list[dict]:
-    """Kira Updater: add or replace the shortcut picked on Kira's iPad page."""
-    invalid = identifier("shortcut-invalid")
-    address = output("shortcut-address", "Matches")
-    return [
-        action("gettext", WFTextActionText=text(SHORTCUT_INPUT), UUID=identifier("shortcut-requested")),
-        action(
-            "text.match",
-            WFMatchTextPattern=SHORTCUT_PATTERN,
-            text=text(output("shortcut-requested", "Text")),
-            UUID=identifier("shortcut-address"),
-        ),
-        action(
-            "conditional",
-            GroupingIdentifier=invalid,
-            WFControlFlowMode=0,
-            WFCondition=101,
-            WFInput={"Type": "Variable", "Variable": attachment(address)},
-        ),
-        action("showresult", Text="Open Kira on the iPad and tap the shortcut you want to add or update."),
-        action("exit"),
-        action("conditional", GroupingIdentifier=invalid, WFControlFlowMode=2, UUID=identifier("shortcut-checked")),
-        action(
-            "text.match", WFMatchTextPattern=r"[^/]+\.shortcut", text=text(address), UUID=identifier("shortcut-encoded")
-        ),
-        action(
-            "urlencode",
-            WFEncodeMode="Decode",
-            WFInput=text(output("shortcut-encoded", "Matches")),
-            UUID=identifier("shortcut-name"),
-        ),
-        *install(
-            text(output("shortcut-name", "URL Encoded Text")),
-            text(address, f"&version={SHORTCUT_VERSIONS[SHORTCUT_UPDATER]}"),
-        ),
     ]
 
 
@@ -654,7 +750,7 @@ def cleanup_photos() -> list[dict]:
 def build(folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     for name, actions in [
-        (SHORTCUT_UPDATER, add_shortcut()),
+        (SHORTCUT_INSTALLER, install_shortcut()),
         ("Kira Photos", import_photos(apple_photos=True)),
         ("Kira Import", import_photos()),
         ("Send to Kira", return_edits()),
@@ -687,20 +783,22 @@ def build(folder: Path) -> None:
 
 def sign(folder: Path, signed: Path) -> None:
     """Apple signs shortcuts only on a Mac with an iCloud account, so a public service that has one does it."""
-    import requests  # from vendor/, which importing kira makes available
-
     for name in SHORTCUT_VERSIONS:
         source = (folder / f"{name}.shortcut").read_bytes()
         if re.search(r"https?://[\w.]|token=[a-f0-9]", str(plistlib.loads(source))):
             raise SystemExit(f"{name} holds an address or a token. Shortcuts must get those from Kira when they run.")
-        response = requests.post(
-            SIGNING_SERVICE, files={"file": (f"{name}.shortcut", source, "application/octet-stream")}, timeout=60
-        )
-        response.raise_for_status()
-        for part, data in (("Input", source), ("Signed", response.content)):
+        boundary = hashlib.sha256(source).hexdigest()
+        body = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}.shortcut"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode() + b"%b\r\n--%b--\r\n" % (source, boundary.encode())
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "User-Agent": "Kira"}
+        with urlopen(Request(SIGNING_SERVICE, body, headers), timeout=60) as response:
+            shortcut = response.read()
+        for part, data in (("Input", source), ("Signed", shortcut)):
             if response.headers[f"X-Shortcut-{part}-SHA256"] != hashlib.sha256(data).hexdigest():
                 raise SystemExit(f"{name} was damaged on the way to or from the signing service")
-        (signed / f"{name}.shortcut").write_bytes(response.content)
+        (signed / f"{name}.shortcut").write_bytes(shortcut)
         print(f"Signed {name}")
 
 
