@@ -122,6 +122,8 @@ ruff format .
 
 ### Frontend (`web/`) & Scripts (`scripts/`)
 
+Keep text on the page short. Buttons and labels explain themselves. Use at most one short line where photos could be lost, an (i) button (`.info`) for a setting with side effects, and the README for everything else.
+
 | Path | Responsibility |
 | --- | --- |
 | `web/index.html`, `web/styles.css` | Single-page desktop + iPad UI layout and styling. |
