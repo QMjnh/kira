@@ -93,7 +93,7 @@ class KiraApp:
         try:
             self.tasks.start(
                 "photos-ipad-archive",
-                "Check iPad backups in Google Photos",
+                "Check mobile backups in Google Photos",
                 self.photos.check_ipad_backups,
                 conflicts=("photos-cleanup", "photos-check", "photos-upload", "gphotos-scan"),
                 awake=False,  # it runs every ten minutes, so the PC would never sleep

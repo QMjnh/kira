@@ -22,7 +22,7 @@
           <a href="#import" data-view="import" class="desktop-only">Import <span id="gphotos-badge" class="badge warn hidden" title="Google Photos items missing from the library"></span></a>
           <a href="#drives" data-view="drives" class="desktop-only">Local drives</a>
           <a href="#review" data-view="review">Review <span id="review-badge" class="badge hidden"></span></a>
-          <a href="#ipad" data-view="ipad">iPad <span id="ipad-badge" class="badge hidden"></span></a>
+          <a href="#ipad" data-view="ipad">Mobile <span id="ipad-badge" class="badge hidden"></span></a>
           <a href="#cloud" data-view="cloud" class="desktop-only">Cloud <span id="cloud-badge" class="badge warn hidden"></span></a>
         </nav>
         <div id="connection-state" class="connection-state"><span></span>Connecting…</div>
@@ -43,7 +43,7 @@
         <div class="card pair-card">
           <img class="pair-brand" src="/media/kira_light.png" alt="Kira" width="128" height="64">
           <h1 id="pair-title">Pair with your desktop</h1>
-          <p>Enter the six-digit code shown on the iPad page of Kira on your desktop.</p>
+          <p>Enter the six-digit code shown on the Mobile page of Kira on your desktop.</p>
           <form id="pair-form" class="stack">
             <label for="pair-code">Pairing code</label>
             <input id="pair-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required>
@@ -91,7 +91,7 @@
           <div>
             <h1>Library</h1>
             <p id="library-root" class="muted"></p>
-            <a href="#received">Recently received from iPad</a>
+            <a href="#received">Recently received from mobile</a>
           </div>
           <div class="row desktop-only">
             <button id="empty-trash" class="quiet-button hidden" type="button">Empty trash</button>
@@ -103,7 +103,7 @@
           <div class="row spread"><h2>Get started</h2><button id="next-steps-hide" class="quiet-button small" type="button">Hide</button></div>
           <ol class="steps">
             <li data-step="import"><a href="#import">Import your first photos</a></li>
-            <li data-step="ipad"><a href="#ipad">Connect your iPad</a> <span class="muted small-text">Optional</span></li>
+            <li data-step="ipad"><a href="#ipad">Connect a mobile device</a> <span class="muted small-text">Optional</span></li>
             <li data-step="cloud"><a href="#cloud">Back up to Google</a> <span class="muted small-text">Optional</span></li>
           </ol>
         </div>
@@ -140,7 +140,7 @@
             <button id="select-all" class="quiet-button small" type="button">Select all</button>
             <button id="compare-selected" class="quiet-button small" type="button" disabled title="Select 2 or more photos to compare side by side (C)">Compare</button>
             <button id="to-edit-selected" class="quiet-button small" type="button" disabled>To edit</button>
-            <button id="send-ipad" class="primary-button small" type="button" disabled>Send to iPad</button>
+            <button id="send-ipad" class="primary-button small" type="button" disabled>Send to mobile</button>
             <select id="send-format" class="small" aria-label="File to send">
               <option value="raw">RAW when available</option>
               <option value="jpeg">JPEG</option>
@@ -281,8 +281,8 @@
       <section id="view-received" class="view hidden">
         <div class="view-head">
           <div>
-            <a class="back-link" href="#ipad">← iPad transfers</a>
-            <h1>Recently received from iPad</h1>
+            <a class="back-link" href="#ipad">← Mobile</a>
+            <h1>Recently received from mobile</h1>
             <p class="muted" id="received-summary" aria-live="polite"></p>
           </div>
           <button class="quiet-button" id="received-refresh" type="button">Refresh</button>
@@ -293,24 +293,24 @@
         <button type="button" class="quiet-button hidden" id="received-more">Show older files</button>
       </section>
 
-      <!-- iPad -->
+      <!-- Mobile: the iPad, or a phone -->
       <section id="view-ipad" class="view hidden">
         <div class="view-head">
-          <div><h1>iPad</h1><p class="muted" id="ipad-waiting"></p></div>
-          <a class="quiet-button" href="#received">Recently received from iPad →</a>
+          <div><h1>Mobile</h1><p class="muted" id="ipad-waiting"></p></div>
+          <a class="quiet-button" href="#received">Recently received from mobile →</a>
         </div>
         <div class="card stack desktop-only" id="ipad-setup">
           <div class="row spread">
-            <h2>Pair your iPad</h2>
-            <button id="network-off" class="quiet-button small hidden" type="button">Turn off iPad access</button>
+            <h2>Pair a mobile device</h2>
+            <button id="network-off" class="quiet-button small hidden" type="button">Turn off mobile access</button>
           </div>
           <div id="network-closed" class="stack hidden">
             <p class="muted small-text">Use this on your own Wi-Fi. If Windows asks about Python, choose Allow for every network it lists.</p>
-            <div class="row"><button id="network-on" class="primary-button" type="button">Turn on iPad access</button></div>
+            <div class="row"><button id="network-on" class="primary-button" type="button">Turn on mobile access</button></div>
           </div>
           <div id="network-open" class="pairing">
             <img id="pair-qr" alt="Pairing QR code" width="148" height="148">
-            <div>Scan with the iPad camera, or open <b id="ipad-url"></b> and enter <b id="pair-code-display" class="code"></b>.</div>
+            <div>Scan with its camera, or open <b id="ipad-url"></b> and enter <b id="pair-code-display" class="code"></b>.</div>
           </div>
         </div>
         <div id="ipad-updates" class="notice warn ipad-only hidden">
@@ -396,9 +396,9 @@
           </div>
         </div>
         <div class="card stack">
-          <div class="row spread"><h2>iPad outbox</h2><button id="outbox-clear" class="quiet-button small" type="button">Clear outbox</button></div>
+          <div class="row spread"><h2>Mobile outbox</h2><button id="outbox-clear" class="quiet-button small" type="button">Clear outbox</button></div>
           <div id="outbox-list" class="outbox-list"></div>
-          <p id="outbox-empty" class="empty hidden">Select photos in a shoot and click <b>Send to iPad</b>.</p>
+          <p id="outbox-empty" class="empty hidden">Select photos in a shoot and click <b>Send to mobile</b>.</p>
         </div>
       </section>
 
@@ -433,12 +433,12 @@
               <button id="web-signin" class="quiet-button web-on" type="button">Sign in to Photos web</button>
             </div>
             <div id="photos-ipad-backup-option" class="row web-on">
-              <label class="row gp-organize"><input id="photos-ipad-backup" type="checkbox" disabled> Let the iPad upload its own edits</label>
-              <button class="info" type="button" popovertarget="about-ipad-backup" aria-label="About iPad uploads">i</button>
-              <p id="about-ipad-backup" class="info-text" popover>For Google Photos backup on the iPad. Save finished edits to Apple Photos there. Kira only adds them to albums, so edits you just send to Kira are not uploaded.</p>
+              <label class="row gp-organize"><input id="photos-ipad-backup" type="checkbox" disabled> Let mobile devices upload their own edits</label>
+              <button class="info" type="button" popovertarget="about-ipad-backup" aria-label="About mobile uploads">i</button>
+              <p id="about-ipad-backup" class="info-text" popover>For Google Photos backup on your device. Save finished edits to Apple Photos there. Kira only adds them to albums, so edits you just send to Kira are not uploaded.</p>
             </div>
             <div class="row web-on">
-              <label class="row gp-organize"><input id="photos-ipad-archive" type="checkbox" disabled> Hide smaller copies of iPad edits</label>
+              <label class="row gp-organize"><input id="photos-ipad-archive" type="checkbox" disabled> Hide smaller copies of mobile edits</label>
               <button class="info" type="button" popovertarget="about-ipad-archive" aria-label="About hiding smaller copies">i</button>
               <p id="about-ipad-archive" class="info-text" popover>When a larger copy of the same edit is in Google Photos, Kira archives the smaller one it uploaded. Originals and favorites stay visible.</p>
             </div>

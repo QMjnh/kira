@@ -511,7 +511,7 @@ class PhotosSync:
         paths = {
             r["sha256"]: self.library.file_path(s, p, r) for s, p, old, new in candidates.values() for r in (old, new)
         }
-        matches = self._lookup([(path, digest) for digest, path in paths.items()], task, "Checking iPad edit ")
+        matches = self._lookup([(path, digest) for digest, path in paths.items()], task, "Checking mobile edit ")
         pairs = []
         for digest, (shoot, photo, _, new) in candidates.items():
             if task.cancelled.is_set():

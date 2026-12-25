@@ -386,7 +386,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         try:
             if not self.server.accepting:  # a connection the iPad kept open after access was switched off
                 self.close_connection = True
-                raise KiraError(HTTPStatus.SERVICE_UNAVAILABLE, "iPad access is turned off on the desktop")
+                raise KiraError(HTTPStatus.SERVICE_UNAVAILABLE, "Mobile access is turned off on the desktop")
             if path == "/" and method == "GET" and "state" in query and ("code" in query or "error" in query):
                 self._google_oauth_callback(query)
                 return
@@ -1222,7 +1222,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_ipad_archive(self, params: dict, query: dict) -> None:
         enabled = self._read_json().get("enabled")
         if not isinstance(enabled, bool):
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose whether to archive smaller iPad edits.")
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose whether to archive smaller mobile edits.")
         self.app.photos.set_ipad_archive(enabled)
         if enabled:
             self.app.check_ipad_backups()
@@ -1231,7 +1231,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_ipad_auto_backup(self, params: dict, query: dict) -> None:
         enabled = self._read_json().get("enabled")
         if not isinstance(enabled, bool):
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose who backs up iPad edits.")
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose who backs up mobile edits.")
         with self.app.tasks.lock:
             if any(t.kind == "photos-upload" and t.state == "running" for t in self.app.tasks.tasks.values()):
                 raise KiraError(HTTPStatus.CONFLICT, "Wait for the current Google Photos upload to finish.")
