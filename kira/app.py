@@ -24,6 +24,7 @@ from .metadata import file_kind
 from .sources import SourceBrowser
 from .sync import SyncCenter
 from .tasks import TaskRunner
+from .tiles import TileMaker
 from .winshell import FIXED_DRIVE, drives
 
 LIBRARY_NAME = "Kira Library"
@@ -86,6 +87,7 @@ class KiraApp:
         self.outbox = Outbox(self.library)
         self.sources = SourceBrowser(self.library)
         self.tasks = TaskRunner()
+        self.tiles = TileMaker(self.library, self.tasks)
         self.sync = SyncCenter(self)
         self._ipad_noted = float("-inf")
         self.web.start_keepalive(self.check_ipad_backups)
@@ -211,6 +213,7 @@ class KiraApp:
 
     def close(self) -> None:
         self.tasks.cancel_all()  # or a check of a large Google Photos library would hold up quitting
+        self.tiles.close()
         try:
             self.outbox.close()
         finally:

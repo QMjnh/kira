@@ -141,6 +141,10 @@ class TaskRunner:
             task.finished_at = utc_now()
             task.ended.set()
 
+    @property
+    def busy(self) -> bool:
+        return any(task.state == "running" for task in list(self.tasks.values()))
+
     def follow(self, started: dict, parent: Task) -> Task:
         """Wait inside ``parent`` for a task that ``start`` returned. Stopping ``parent`` stops it too."""
         task = self.tasks[started["id"]]
