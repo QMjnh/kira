@@ -3090,7 +3090,7 @@
     ${r.skipped.length ? `<p class="muted">${r.skipped.length} skipped: ${escapeHtml(r.skipped.slice(0, 3).map((s) => `${s.file} (${s.reason})`).join(', '))}</p>` : ''}
     ${failures(r)}`;
   cloudTask(el('photos-upload'), '/api/photos/upload-finals', 'photos-result', describeFinals);
-  cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Google Photos matched ${r.present} of ${r.checked} files exactly.</p>${r.phone_not_in_photos ? `<p class="notice warn">${plural(r.phone_not_in_photos, 'phone original')} without an exact match. Drive only includes JPEG originals paired with a Final.</p>` : ''}`);
+  cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Google Photos matched ${r.present} of ${r.checked} files exactly.</p>${r.phone_not_in_photos ? `<p class="notice warn">${plural(r.phone_not_in_photos, 'phone original')} without an exact match. Drive only includes originals paired with a Final.</p>` : ''}`);
 
   el('photos-ipad-backup').addEventListener('change', async (event) => {
     const checkbox = event.currentTarget;
