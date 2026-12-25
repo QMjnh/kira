@@ -95,6 +95,16 @@ def use(kira: dict) -> None:
     check("it has a preview", preview.startswith(b"\xff\xd8\xff"))
 
 
+def connect_google(token: str) -> None:
+    """Only as far as the address of Google's sign-in page, where people use their own account."""
+    if not (program / "app" / "google-oauth-client.json").exists():
+        print("--    built without a Google client", flush=True)
+        return
+    for service in ("drive", "photos"):
+        url = json.loads(ask("/api/google/connect", {"service": service}, token=token))["url"]
+        check(f"Google {service} asks for a sign-in and no file", url.startswith("https://accounts.google.com/"))
+
+
 def main() -> None:
     if bootstrap() or SHORTCUT.exists():
         raise SystemExit("Kira is already on this PC. Quit and remove it first.")
@@ -116,6 +126,7 @@ def main() -> None:
     print(f"      after {time.monotonic() - started:.1f} s", flush=True)
     check("with its data in the Windows profile", Path(kira["data_dir"]).samefile(profile / "Kira" / "data"))
     use(kira)
+    connect_google(kira["token"])
 
     stale = program / "app" / "stale.txt"
     stale.write_text("left over from an older version", encoding="utf-8")

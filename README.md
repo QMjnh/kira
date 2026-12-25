@@ -212,13 +212,18 @@ Both live on the **Cloud** page and run independently.
 - **Hide smaller copies of mobile edits:** While Kira is running and signed in to Photos web, every 10 minutes it Archives an earlier ≤ 2048 px Kira upload once the larger Final from **Update Photos** is in Google Photos.
 
 <details>
-<summary>Google setup (<code>google-oauth-client.json</code>)</summary>
+<summary>Google setup</summary>
 
-Drive backups and **Upload Finals** use Google's official APIs, so they need an OAuth client file. Kira does not ship one. Import, albums, and clean-up use Photos web sign-in instead (Chrome or Edge).
+On **Cloud**, click **Connect Google Drive** and/or **Connect Google Photos** and sign in to your own Google account. The sign-in is encrypted and stays on your PC. If Google says it hasn't verified Kira, choose **Advanced → Go to Kira**.
+
+For import, albums, and clean-up, also turn on **More with Google Photos** and **Sign in to Photos web** (Chrome or Edge).
+
+**Running from source** needs an OAuth client of your own. The Windows app can use one instead of Kira's too:
 
 1. Create a **Desktop app** OAuth client in the [Google Cloud Console](https://console.cloud.google.com/) with the **Google Drive API** and **Photos Library API** enabled.
-2. Save it as `google-oauth-client.json` in `%LOCALAPPDATA%\Kira\data` (Windows app) or `kira-data` (from source).
-3. On **Cloud**, **Connect Google Drive** and/or **Connect Google Photos**. For import, albums, and clean-up, also turn on **More with Google Photos** and **Sign in to Photos web**.
+2. Save it as `google-oauth-client.json` in `kira-data` (from source) or `%LOCALAPPDATA%\Kira\data` (Windows app).
+
+Kira only sees Drive backups made through the same Google project, so switching later starts a new backup.
 
 </details>
 
