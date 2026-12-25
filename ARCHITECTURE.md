@@ -60,7 +60,7 @@ python desktop/smoke_test.py  # installs, uses, updates and removes it; needs a 
 - `build.py` takes nothing that ships from the PC it runs on. Python's embeddable package, Pillow, pi-heif and Inno Setup are downloaded and pinned by SHA-256. To move to newer versions, change them there and in `.github/workflows/build.yml`. Use a Python version that still gets Windows builds, since that is where OpenSSL fixes come from.
 - It leaves out the parts of Python and Pillow that Kira does not use, imports every Kira module, and compiles all code ahead of time.
 - `setup.iss` installs for the current user, then has Windows compress the files (LZX).
-- The installer never contains a Google client. Put `google-oauth-client.json` in the working folder, which updates leave alone.
+- The installer contains Kira's Google OAuth client, so people only sign in to their own account. It identifies the app and opens no account; anyone can read it out, which Google [expects of desktop apps](https://developers.google.com/identity/protocols/oauth2#installed). It stays out of this public repo: `build.py` takes it from `GOOGLE_OAUTH_CLIENT` (a GitHub Actions secret holding Google's JSON file) or from an ignored `google-oauth-client.json` in the checkout. A release fails without it. A `google-oauth-client.json` in the working folder wins over it, and updates leave that one alone.
 
 ### Releasing
 
