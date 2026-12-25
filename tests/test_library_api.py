@@ -463,7 +463,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         with patch("kira.library.edit_pixel_digest", side_effect=AssertionError("already indexed")):
             reopened = Library(self.data, self.temp / "unplugged")
             try:
-                self.assertEqual(reopened.shoot_view(shoot_id)["photos"][0], pinned)
+                self.assertEqual(json.loads(reopened.shoot_view_json(shoot_id))["photos"][0], pinned)
             finally:
                 reopened.close()
         self.request("POST", shoot + "/delete", selected)

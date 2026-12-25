@@ -1286,7 +1286,6 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "token": self.app.token,
                 "pair_code": self.app.pair_code,
                 "ipad_url": ipad_url,
-                "pair_url": self._pair_url(ipad_url),
                 "pair_qr_url": "/api/pair-qr.svg",
                 "data_dir": str(self.app.root),
                 "installed": self.server.installed,

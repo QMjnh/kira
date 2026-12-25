@@ -104,7 +104,6 @@ class TaskRunner:
         title: str,
         work: Callable[[Task], object],
         *,
-        exclusive: bool = True,
         conflicts: tuple[str, ...] = (),
         awake: bool = True,
     ) -> dict:
@@ -112,10 +111,9 @@ class TaskRunner:
             for existing in self.tasks.values():
                 if existing.kind in conflicts and existing.state == "running":
                     raise KiraError(HTTPStatus.CONFLICT, f"Already running: {existing.title}. Wait for it to finish.")
-            if exclusive:
-                for task in self.tasks.values():
-                    if task.kind == kind and task.state == "running":
-                        return task.view()
+            for task in self.tasks.values():
+                if task.kind == kind and task.state == "running":
+                    return task.view()
             task = Task(kind, title)
             self.tasks[task.id] = task
             finished = [item for item in self.tasks.values() if item.state != "running"]

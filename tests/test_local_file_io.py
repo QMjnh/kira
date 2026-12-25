@@ -327,7 +327,7 @@ class LocalFileIOTest(unittest.TestCase):
 
         with patch.object(self.lib, "_move", side_effect=fail_second), self.assertRaisesRegex(KiraError, "locked"):
             self.lib.move_photos(source["id"], ids, dest["id"])
-        self.assertEqual(self.lib.shoot_view(source["id"]), json.loads(before))
+        self.assertEqual(json.loads(self.lib.shoot_view_json(source["id"])), json.loads(before))
         self.assertFalse(dest["photos"])
         for original in self.card.iterdir():
             restored = source["path"] / original.name
@@ -354,8 +354,7 @@ class LocalFileIOTest(unittest.TestCase):
         self.assertEqual(self.lib.overview()["shoots"][0]["photo_count"], 0)
         source = make_photo(self.card / "one.jpg", taken="2026:01:02 12:34:56")
         self.lib.import_folder(self.card, sid)
-        view = self.lib.shoot_view(sid)
-        self.assertEqual(json.loads(self.lib.shoot_view_json(sid)), view)
+        view = json.loads(self.lib.shoot_view_json(sid))
         self.assertEqual(view["photo_count"], 1)
         photo_id = view["photos"][0]["id"]
         self.lib.set_rejected(sid, [photo_id], True)
@@ -368,11 +367,11 @@ class LocalFileIOTest(unittest.TestCase):
             self.lib.set_rejected(sid, [photo_id], True)
             self.lib.update_tags(sid, [photo_id], ["spring"], [])
         self.lib.open(self.base / "unplugged")
-        cached = self.lib.shoot_view(sid)
+        cached = json.loads(self.lib.shoot_view_json(sid))
         self.assertEqual(cached["photos"][0]["tags"], ["spring"])
         self.assertEqual(Path(cached["path"]).name, "Renamed")
         self.lib.open(self.root)
-        self.assertEqual(self.lib.shoot_view(sid)["photos"], cached["photos"])
+        self.assertEqual(json.loads(self.lib.shoot_view_json(sid))["photos"], cached["photos"])
         self.lib.delete_file(sid, photo_id)
         self.assertEqual(json.loads(self.lib.shoot_view_json(sid))["photos"], [])
         self.assertEqual(self.lib.overview()["shoots"][0]["rejected_count"], 0)

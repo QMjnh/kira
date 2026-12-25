@@ -704,11 +704,6 @@ class Library:
             ],
         }
 
-    def shoot_view(self, shoot_id: str) -> dict:
-        self.prepare_edit_versions(shoot_id)
-        with self.lock:
-            return self._shoot_view(shoot_id)
-
     def _shoot_view(self, shoot_id: str) -> dict:
         shoot = self.shoot(shoot_id)
         ordered = sorted(shoot["photos"].values(), key=self._photo_order)
