@@ -140,7 +140,7 @@ G:\Kira Library\2026\2026-07 NYC\
 1. **Import** — Open **Import** and import from a **folder or card** (Kira finds a connected SD card and suggests a shoot name from the dates; it copies only new files and verifies every byte) or **Google Photos** *(experimental, off until you turn it on)* to pull phone photos, videos, and Live Photos directly into a shoot.
 2. **Cull, Compare & Quick Edit** — Reject misses (`X`), compare close shots side by side (`C`), test crops/tone/straightening with **Quick edit** (`Q`), and flag keepers for full editing with **To edit** (`E`).
 3. **Edit on iPad or Desktop**
-   - **iPad:** Select keepers and click **Send to iPad** (choose **RAW when available** or **JPEG**). Import with Shortcuts, edit in Lightroom or Apple Photos, and share finished exports back with **Send to Kira**.
+   - **iPad:** Select keepers and click **Send to mobile** (choose **RAW when available** or **JPEG**). Import with Shortcuts, edit in Lightroom or Apple Photos, and share finished exports back with **Send to Kira**.
    - **Desktop editors:** Open files right from the shoot folder (**Open folder**), save edits alongside them, and click **Rescan folder** — or drag and drop exports onto the shoot page.
 4. **Back up to Drive** — On **Cloud**, click **Back up to Drive** to build or update verified per-shoot ZIPs (and optionally save backup ZIPs to an SD card).
 5. **Sync Finals to Google Photos** — On **Cloud**, click **Sync Finals** to publish and organize eligible Finals in **★ All Finals** and private **Finals · Shoot** albums.
@@ -163,43 +163,43 @@ G:\Kira Library\2026\2026-07 NYC\
 
 ## iPad Editing & Shortcuts
 
-On the **iPad** page, click **Turn on iPad access** (until then only your PC can open Kira), then pair your iPad once by scanning the QR code or entering the 6-digit pairing code. If Windows asks about Python, that is Kira: choose **Allow**, for both kinds of network if it lists two. Kira remembers which photos have already been sent so clicking **Send to iPad** again won't duplicate them unless you confirm a resend.
+On the **Mobile** page, click **Turn on mobile access** (until then only your PC can open Kira), then pair your iPad once by scanning the QR code or entering the 6-digit pairing code. If Windows asks about Python, that is Kira: choose **Allow**, for both kinds of network if it lists two. Kira remembers which photos have already been sent so clicking **Send to mobile** again won't duplicate them unless you confirm a resend.
 
 ### Ready-made Shortcuts
 
-1. On Kira's **iPad** page in Safari, tap **Get Kira Installer**, open it from Safari's Downloads list and tap **Add Shortcut**. You do this once.
+1. On Kira's **Mobile** page in Safari, tap **Get Kira Installer**, open it from Safari's Downloads list and tap **Add Shortcut**. You do this once.
 2. Tap the shortcuts you need. Kira Installer deletes the copies you have, numbered ones like **Kira Cleanup 2** included, and hands the new one to the Shortcuts app for you to add.
 
 | Shortcut | When to use it | What it does |
 | --- | --- | --- |
-| **Kira Installer** | Adding and updating the others | Puts the shortcut you tapped on the iPad page in place of every older copy. |
+| **Kira Installer** | Adding and updating the others | Puts the shortcut you tapped on the Mobile page in place of every older copy. |
 | **Kira Import** | Starting in **Lightroom** *(default)* | Imports queued originals — including RAWs — straight into Lightroom and saves your PC's return address (`Kira-Return.txt`). |
 | **Kira Photos** | Starting in **Apple Photos** | Saves queued camera JPEGs into Apple Photos in chunked ZIPs (RAW-only items stay queued for Lightroom). |
-| **Send to Kira** | Sending finished edits back | Uploads exported edits from Lightroom or Apple Photos over Wi-Fi straight into the right shoot. Check **Recently received from iPad** to verify. |
+| **Send to Kira** | Sending finished edits back | Uploads exported edits from Lightroom or Apple Photos over Wi-Fi straight into the right shoot. Check **Recently received from mobile** to verify. |
 | **Kira + Photos** | Sending to Kira **and** Apple Photos *(optional)* | Uploads new Lightroom exports to Kira and saves a copy to Apple Photos once Kira accepts them (skips repeat exports already in Kira). |
 | **Kira Cleanup** | Replacing Photos originals with Kira edits *(optional)* | Matches pending camera JPEGs in Apple Photos in one fast pass, downloads missing Finals in batches, previews only the originals, and moves confirmed originals to Recently Deleted. |
 
-**Updates:** Each shortcut tells Kira its version when it runs. The iPad page lists the ones that are out of date, and Send to Kira and Kira + Photos mention it after sending, once a day.
+**Updates:** Each shortcut tells Kira its version when it runs. The Mobile page lists the ones that are out of date, and Send to Kira and Kira + Photos mention it after sending, once a day.
 
 **Permissions:** The first time you use a new or updated shortcut, iPadOS asks whether it may send your photos and Kira's address to your PC. Tap **Always Allow**, not Allow Once, and it stops asking. Sharing from another app asks once more.
 
 ### Recommended iPad workflows
 
-- **Start in Lightroom *(recommended to keep one image in Apple Photos)*:** Pick **Start in → Lightroom** on the iPad page and run **Kira Import**. When done editing, either share to **Send to Kira** (or **Kira + Photos** to also save to Photos), or save one copy to Photos via **Share → Save copy to device** *(for full size: **Export as → JPG → Largest Available Dimensions → Save Image** with capture metadata)* and finish in Apple Photos before using **Share → Send to Kira**.
+- **Start in Lightroom *(recommended to keep one image in Apple Photos)*:** Pick **Start in → Lightroom** on the Mobile page and run **Kira Import**. When done editing, either share to **Send to Kira** (or **Kira + Photos** to also save to Photos), or save one copy to Photos via **Share → Save copy to device** *(for full size: **Export as → JPG → Largest Available Dimensions → Save Image** with capture metadata)* and finish in Apple Photos before using **Share → Send to Kira**.
 - **Start in Apple Photos:** Pick **Start in → Apple Photos** and run **Kira Photos**. Edit in Photos and tap **Done → Share → Send to Kira** — or hand off to Lightroom via **Done → Share → Lightroom**.
-- **If your PC's Wi-Fi IP changes:** Run an import again or tap **Connect for uploads** on the iPad page to refresh `Kira-Return.txt`.
+- **If your PC's Wi-Fi IP changes:** Run an import again or tap **Connect for uploads** on the Mobile page to refresh `Kira-Return.txt`.
 
 <details>
 <summary>How <strong>Kira Cleanup</strong> (Update Photos) works</summary>
 
-1. Get **Kira Cleanup** on the iPad page and tap **Update Photos** once to connect (`Kira-Cleanup.txt`). After that, you can also run it directly from the Shortcuts app.
+1. Get **Kira Cleanup** on the Mobile page and tap **Update Photos** once to connect (`Kira-Cleanup.txt`). After that, you can also run it directly from the Shortcuts app.
 2. Each run scans up to **200 pending camera JPEGs** saved via **Kira Photos** in the last 60 days that now have a newer iPad JPEG marked **Final** in Kira.
-3. Choose an **Edit transfer** mode on the iPad page:
-   - **Exact file** — transfers the exact bytes *(the only choice while **Let the iPad upload its own edits** is on)*.
+3. Choose an **Edit transfer** mode on the Mobile page:
+   - **Exact file** — transfers the exact bytes *(the only choice while **Let mobile devices upload their own edits** is on)*.
    - **Fast (~4× smaller)** — keeps full resolution, EXIF, and ICC profile while re-encoding large JPEGs for faster Wi-Fi transfer.
 4. Favorites, hidden photos, known Live Photos, and ambiguous matches are automatically skipped.
 5. Before deleting anything, the shortcut previews **only the originals** and asks for confirmation. Removal moves them to Apple Photos' **Recently Deleted** (which syncs via iCloud Photos). Both files always remain safe in Kira, and Lightroom is untouched.
-6. Use **Retry skipped** on the iPad page to retry skipped or cancelled items without duplicating already-saved edits.
+6. Use **Retry skipped** on the Mobile page to retry skipped or cancelled items without duplicating already-saved edits.
 
 </details>
 
@@ -225,8 +225,8 @@ Without **More with Google Photos**, Kira only uploads your Finals to your timel
 - **Sync Finals:** Adds each eligible photo's Final to **★ All Finals** and a private **Finals · Shoot** album. Skips rejects, RAWs, videos, and phone originals. Reuses exact copies already in Google Photos (zero duplicate uploads) and removes superseded or rejected entries from managed Finals albums on the next sync. Ordinary albums and your main timeline are never modified by sync.
 - **Check for exact copies:** Matches phone photos, edits, and Google Photos imports against Google Photos by hash (independent of Drive ZIP selection).
 - **Clean up:** Lists older edits, unedited originals that have a Final, recompressed copies, and rejected stills that exist in Google Photos. Review, tick what you want, and click **Hide selected in Google Photos** to **Archive** them (nothing is ever trashed).
-- **Let the iPad upload its own edits *(optional)*:** Keeps a single uploader for iPad edits in the current library. Save finished exports to Apple Photos with Google Photos backup enabled; Kira skips uploading iPad edits itself (including pinned ones) and adds them to private Finals albums once exact matches appear in Google Photos. In this mode, **Update Photos** transfers exact JPEGs and holds unpinned exports ≤ 2048 px when the original is larger than 2048 px (pin a smaller crop if you want to use it).
-- **Hide smaller copies of iPad edits *(optional)*:** While Kira is running and signed in to Photos web, checks every 10 minutes for larger matching Finals saved via **Update Photos**. Once both versions appear in Google Photos, Kira archives the earlier ≤ 2048 px Kira upload while leaving originals, favorites, and different edits untouched.
+- **Let mobile devices upload their own edits *(optional)*:** Keeps a single uploader for iPad edits in the current library. Save finished exports to Apple Photos with Google Photos backup enabled; Kira skips uploading iPad edits itself (including pinned ones) and adds them to private Finals albums once exact matches appear in Google Photos. In this mode, **Update Photos** transfers exact JPEGs and holds unpinned exports ≤ 2048 px when the original is larger than 2048 px (pin a smaller crop if you want to use it).
+- **Hide smaller copies of mobile edits *(optional)*:** While Kira is running and signed in to Photos web, checks every 10 minutes for larger matching Finals saved via **Update Photos**. Once both versions appear in Google Photos, Kira archives the earlier ≤ 2048 px Kira upload while leaving originals, favorites, and different edits untouched.
 
 ### Google Setup
 
@@ -264,7 +264,7 @@ python scripts/migrate_old_folders.py --apply  # move and classify files
 
 - **Local-first by design:** Your originals and edits live in plain folders on your own drive.
 - **Loopback-only desktop UI:** Administrative and desktop-only endpoints reject non-loopback clients.
-- **Closed to your network until you say so:** A new Kira answers only your PC. **Turn on iPad access** on the iPad page opens it to your network, and **Turn off iPad access** closes it again. If you used Kira before this switch existed, access stays on.
+- **Closed to your network until you say so:** A new Kira answers only your PC. **Turn on mobile access** on the Mobile page opens it to your network, and **Turn off mobile access** closes it again. If you used Kira before this switch existed, access stays on.
 - **Trusted networks only:** iPad pairing requires a one-time QR/6-digit code and issues a persistent device token, with narrowly scoped tokens for Shortcuts. Traffic between your PC and iPad uses plain HTTP, so run Kira on a trusted home network or private hotspot. Kira keeps your PC from falling asleep during transfers, but closing a laptop's lid still stops them.
 - **Keep Shortcut connection files private:** `Kira-Return.txt` grants upload access and `Kira-Cleanup.txt` grants retrieval of eligible edits; both live in your iCloud Shortcuts folder.
 

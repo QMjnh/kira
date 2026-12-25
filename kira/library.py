@@ -1215,7 +1215,7 @@ class Library:
                 runner_up is None or runner_up[0] - best[0][0] >= visual.EDIT_MARGIN
             ):
                 if source_kind == "ipad":
-                    return self._attach(best[1:], "edit", "closest match among the photos sent to the iPad")
+                    return self._attach(best[1:], "edit", "closest match among the photos sent to mobile")
                 return self._review([best[1:]], "Looks like an edit of an existing photo")
         if source_kind == "ipad":
             return self._review([row[1:] for row in ranked[:3]], "Could not match this return to a photo")

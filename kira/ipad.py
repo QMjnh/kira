@@ -28,7 +28,7 @@ from .library import Library, format_group
 from .media import safe_filename, sha256_file, utc_now
 
 HINT_DAYS = 60
-INBOX_SHOOT = "iPad inbox"
+INBOX_SHOOT = "Mobile inbox"
 # The version of each shortcut in web/shortcuts, see scripts/build_ipad_shortcuts.py. The first ones sent none.
 SHORTCUT_INSTALLER = "Kira Installer"
 SHORTCUT_VERSIONS = {
@@ -199,7 +199,7 @@ class Outbox:
             if self.shortcuts()[name] >= SHORTCUT_VERSIONS[name] or self._update_hints.get(name) == today:
                 return ""
             self._update_hints[name] = today
-            return f" · Update {name} on Kira's iPad page"
+            return f" · Update {name} on Kira's Mobile page"
 
     def replace_mode(self) -> str:
         if self.library.ipad_auto_backup:
@@ -210,7 +210,7 @@ class Outbox:
         if mode not in {"exact", "fast"}:
             raise KiraError(HTTPStatus.BAD_REQUEST, "Mode must be 'exact' or 'fast'")
         if mode == "fast" and self.library.ipad_auto_backup:
-            raise KiraError(HTTPStatus.CONFLICT, "iPad auto-backup uses exact files for Google Photos matching.")
+            raise KiraError(HTTPStatus.CONFLICT, "Mobile backup uses exact files for Google Photos matching.")
         self.state.set("ipad_replace_mode", mode)
         return mode
 
@@ -740,7 +740,7 @@ class Outbox:
     def replacement(self, item_id: str, target: str, status: str = "") -> dict:
         item = self.replacement_candidates().get(item_id)
         if not item or item["target"] != target:
-            raise KiraError(HTTPStatus.CONFLICT, "This edit changed. Refresh the iPad page.")
+            raise KiraError(HTTPStatus.CONFLICT, "This edit changed. Refresh the Mobile page.")
         if status:
             if status not in {"checking", "missing", "ambiguous", "changed", "saved", "verified", "present", "failed"}:
                 raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid replacement status")

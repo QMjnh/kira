@@ -300,7 +300,9 @@ class LibraryWorkflowTest(unittest.TestCase):
         returned = self.request("POST", "/api/ipad/receive?name=export.jpg", raw=edit.read_bytes())
         self.assertEqual(returned["role"], "edit")
         self.assertEqual(returned["photo_id"], photo_ids["DSC00002"])
-        self.assertFalse(any(shoot["name"] == "iPad inbox" for shoot in self.request("GET", "/api/library")["shoots"]))
+        self.assertFalse(
+            any(shoot["name"] == "Mobile inbox" for shoot in self.request("GET", "/api/library")["shoots"])
+        )
         # Clearing keeps the delivery record, so the iPad still counts as having it.
         resend = {"shoot_id": shoot_id, "photo_ids": [photo_ids["DSC00002"]]}
         self.assertEqual(self.request("POST", "/api/ipad/send", resend)["on_ipad"], ["DSC00002"])
@@ -396,7 +398,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertEqual(self.app.outbox.update_hint("Send to Kira"), "")
         self.app.outbox._update_hints.clear()
         self.assertTrue(
-            fetch(*first_run["Send to Kira"]).decode().endswith(" · Update Send to Kira on Kira's iPad page")
+            fetch(*first_run["Send to Kira"]).decode().endswith(" · Update Send to Kira on Kira's Mobile page")
         )
         self.assertNotIn("Update", fetch(*first_run["Send to Kira"]).decode())
         self.assertIn(" · Update Kira + Photos on", fetch(*first_run["Kira + Photos"]).decode())

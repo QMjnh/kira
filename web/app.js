@@ -510,14 +510,14 @@
     const body = {shoot_id: state.shoot.id, photo_ids: [...state.selected], format: el('send-format').value};
     let result = await post('/api/ipad/send', body);
     // Everything picked was sent before. The iPad may have deleted them, so ask instead of doing nothing.
-    if (!result.queued && result.on_ipad.length && confirm(`${plural(result.on_ipad.length, 'photo is', 'photos are')} already on the iPad. Send again?`)) {
+    if (!result.queued && result.on_ipad.length && confirm(`${plural(result.on_ipad.length, 'photo is', 'photos are')} already on your device. Send again?`)) {
       result = await post('/api/ipad/send', {...body, resend: true});
     }
     const notes = [
-      result.on_ipad.length ? `${result.on_ipad.length} already on the iPad` : '',
+      result.on_ipad.length ? `${result.on_ipad.length} already on your device` : '',
       result.skipped.length ? `${result.skipped.length} skipped` : '',
     ].filter(Boolean);
-    toast(`${plural(result.queued, 'photo')} waiting for the iPad${notes.length ? ` (${notes.join(', ')})` : ''}`);
+    toast(`${plural(result.queued, 'photo')} waiting for your device${notes.length ? ` (${notes.join(', ')})` : ''}`);
     state.selected.clear();
     updateSelection();
     loadLibrary();
@@ -711,6 +711,9 @@
     return api(`${path}?name=${encodeURIComponent(file.name)}`, {method: 'POST', body: file, headers});
   }
 
+  // How a file arrived. Kira files everything from a paired device as ``ipad``.
+  const sourceLabel = (source) => (source === 'ipad' ? 'mobile' : source);
+
   // -- Photo detail -----------------------------------------------------------------------
 
   const roleLabel = (file) => ({original: 'Original', edit: `Edit ${file.edit || ''}`.trim(), copy: 'Copy', live: 'Live Photo video', sidecar: 'Sidecar', project: 'Project file'}[file.role] || file.role);
@@ -841,7 +844,7 @@
         <span class="version-role">${escapeHtml(roleLabel(file))}${file.name === photo.final ? ' <span class="pill final">Final</span>' : ''}${photo.small.includes(file.name) ? ' <span class="pill warn" title="2048 px on the long side">Small</span>' : ''}</span>
         <span class="version-name">${escapeHtml(file.name)}</span>
         ${file.duplicates?.length ? `<span class="muted">${plural(file.duplicates.length, 'identical file')} hidden</span>` : ''}
-        <span class="muted">${bytes(file.size)}${file.source ? ` · from ${escapeHtml(file.source)}` : ''}${file.missing ? ' · missing' : ''}</span>
+        <span class="muted">${bytes(file.size)}${file.source ? ` · from ${escapeHtml(sourceLabel(file.source))}` : ''}${file.missing ? ' · missing' : ''}</span>
       </li>`).join('');
     const file = photo.files.find((f) => f.name === state.version);
     const playable = file && !file.missing && isVideoName(file.name);
@@ -1211,7 +1214,7 @@
           file?.name === photo.final ? '<span class="pill final">Final</span>' : '',
           file?.missing ? '<span class="pill warn">Missing</span>' : '',
         ].join('');
-        meta = [file?.name || '', file ? bytes(file.size) : '', file?.source ? `from ${file.source}` : ''].filter(Boolean).join(' · ');
+        meta = [file?.name || '', file ? bytes(file.size) : '', file?.source ? `from ${sourceLabel(file.source)}` : ''].filter(Boolean).join(' · ');
         const finalBtn = finalButtonState(photo, file);
         actions = `${stepControls}<button type="button" class="${finalBtn.className}" data-photo-action="final" ${finalBtn.finalable ? '' : 'disabled'}>${finalBtn.label}</button>${removeBtn}`;
       } else {
@@ -2462,7 +2465,7 @@
         <img loading="lazy" src="${withToken(`/api/review/${item.id}/preview?size=480`)}" alt="" onerror="this.classList.add('hidden')">
         <div class="stack">
           <b>${escapeHtml(item.name)}</b>
-          <span class="muted">${escapeHtml(item.reason)} · from ${escapeHtml(item.source)}${item.capture_time ? ` · taken ${escapeHtml(day(item.capture_time))}` : ''}</span>
+          <span class="muted">${escapeHtml(item.reason)} · from ${escapeHtml(sourceLabel(item.source))}${item.capture_time ? ` · taken ${escapeHtml(day(item.capture_time))}` : ''}</span>
           <div class="candidates">${item.candidates.map((c) => `
             <div class="candidate">
               ${c.cover ? `<img loading="lazy" src="${previewUrl(c.shoot_id, c.photo_id, c.cover)}" alt="">` : '<div class="no-cover"></div>'}
@@ -2587,7 +2590,7 @@
     renderShortcuts.shown = true;
     const outdated = shortcuts.filter((shortcut) => shortcut.outdated);
     el('ipad-updates').classList.toggle('hidden', !outdated.length);
-    el('ipad-updates-title').textContent = `${plural(outdated.length, 'shortcut')} on this iPad ${outdated.length === 1 ? 'is' : 'are'} out of date`;
+    el('ipad-updates-title').textContent = `${plural(outdated.length, 'shortcut')} on this device ${outdated.length === 1 ? 'is' : 'are'} out of date`;
     el('ipad-updates-setup').classList.toggle('hidden', has('Kira Installer'));
     el('ipad-updates-links').replaceChildren(...outdated.map((shortcut) => {
       const link = document.createElement('a');
@@ -2633,7 +2636,7 @@
     el('outbox-list').innerHTML = visible.map((item) => `
       <div class="outbox-item">
         <img loading="lazy" src="${previewUrl(item.shoot_id, item.photo_id, item.file_name)}" alt="" onerror="this.classList.add('hidden')">
-        <div><b>${escapeHtml(item.file_name)}</b><br><span class="muted">${escapeHtml(item.shoot_name)} · ${bytes(item.size)} · ${item.state === 'waiting' ? 'waiting' : item.returned ? 'edit received' : 'on the iPad'}</span></div>
+        <div><b>${escapeHtml(item.file_name)}</b><br><span class="muted">${escapeHtml(item.shoot_name)} · ${bytes(item.size)} · ${item.state === 'waiting' ? 'waiting' : item.returned ? 'edit received' : 'on your device'}</span></div>
         ${state.desktop ? '' : `<a class="quiet-button small link-button" href="${escapeHtml(item.url)}" download>Download</a>`}
         <button class="quiet-button small" type="button" data-remove="${item.id}" aria-label="Remove">✕</button>
       </div>`).join('');
@@ -2692,7 +2695,7 @@
   };
   el('network-on').addEventListener('click', () => guarded(el('network-on'), setNetwork(true)));
   el('network-off').addEventListener('click', () => {
-    if (!confirm('Turn off iPad access? Your iPad stays paired, but it cannot reach Kira until you turn this on again.')) return;
+    if (!confirm('Turn off mobile access? Your device stays paired, but it cannot reach Kira until you turn this on again.')) return;
     guarded(el('network-off'), setNetwork(false));
   });
 
@@ -2711,10 +2714,10 @@
     if (button) guarded(button, async () => { await api(`/api/ipad/outbox/${button.dataset.remove}`, {method: 'DELETE'}); await Promise.all([loadIpad(), loadLibrary()]); });
   });
   el('outbox-clear').addEventListener('click', () => guarded(el('outbox-clear'), async () => {
-    if (!confirm('Clear the iPad outbox? This cancels photos waiting to download and removes sent entries from the list. Your library photos stay in place.')) return;
+    if (!confirm('Clear the mobile outbox? This cancels photos waiting to download and removes sent entries from the list. Your library photos stay in place.')) return;
     const {cleared} = await api('/api/ipad/outbox', {method: 'DELETE'});
     await Promise.all([loadIpad(), loadLibrary()]);
-    toast(cleared ? `Cleared ${plural(cleared, 'outbox entry', 'outbox entries')}` : 'The iPad outbox is already empty');
+    toast(cleared ? `Cleared ${plural(cleared, 'outbox entry', 'outbox entries')}` : 'The mobile outbox is already empty');
   }));
 
   el('ipad-upload').addEventListener('change', async (event) => {
@@ -2778,7 +2781,7 @@
     el('photos-upload').classList.toggle('hidden', !photos.upload_connected);
     el('photos-facts').innerHTML = `
       <dt>To upload</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` · ${photos.skipped_finals} unsupported` : ''}</dd>
-      ${photos.ipad_auto_backup ? `<dt>Waiting for the iPad</dt><dd>${photos.waiting_for_ipad}</dd>` : ''}
+      ${photos.ipad_auto_backup ? `<dt>Waiting for mobile</dt><dd>${photos.waiting_for_ipad}</dd>` : ''}
       ${web ? `<dt>Photos web</dt><dd>${photos.web_signed_in ? escapeHtml(photos.web.account || 'Signed in') : 'Not signed in'}</dd>
       <dt>Last check</dt><dd>${escapeHtml(when(photos.last_check))}</dd>` : ''}
       ${web && photos.phone_not_in_photos ? `<dt>Phone photos without an exact copy</dt><dd>${photos.phone_not_in_photos}</dd>` : ''}`;
@@ -2903,7 +2906,7 @@
     <p class="notice ${r.failed.length || (withAlbums() && r.album_warning) ? 'warn' : 'ok'}">${plural(r.uploaded, 'new upload')}${withAlbums() ? ` · ${plural(r.albums, 'album')} synced` : ''}</p>
     ${r.added || r.removed ? `<p>Album entries added: ${r.added} · removed: ${r.removed}</p>` : ''}
     ${withAlbums() && r.album_warning ? `<p class="notice warn">${escapeHtml(r.album_warning)}</p>` : ''}
-    ${r.waiting_for_ipad?.length ? `<details class="notice warn"><summary>${plural(r.waiting_for_ipad.length, 'iPad edit')} awaiting an exact match in Google Photos</summary>
+    ${r.waiting_for_ipad?.length ? `<details class="notice warn"><summary>${plural(r.waiting_for_ipad.length, 'mobile edit')} awaiting an exact match in Google Photos</summary>
       <p>Save the final export to Apple Photos once. After Google Photos finishes backing up, sync again to update the albums.</p>
       <ul>${r.waiting_for_ipad.map(item => `<li>${escapeHtml(item.shoot)} · ${escapeHtml(item.file)}</li>`).join('')}</ul></details>` : ''}
     ${r.skipped.length ? `<p class="muted">${r.skipped.length} skipped: ${escapeHtml(r.skipped.slice(0, 3).map((s) => `${s.file} (${s.reason})`).join(', '))}</p>` : ''}

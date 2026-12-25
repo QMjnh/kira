@@ -65,7 +65,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Kira — connects your camera, phone, PC and cloud into one photo workflow"
     )
-    parser.add_argument("--host", help="Listen on this address only, instead of turning iPad access on and off in Kira")
+    parser.add_argument(
+        "--host", help="Listen on this address only, instead of turning mobile access on and off in Kira"
+    )
     parser.add_argument("--port", type=int, default=8787, help="TCP port")
     folder = parser.add_mutually_exclusive_group()
     folder.add_argument(
@@ -107,7 +109,7 @@ def start_server(args: argparse.Namespace) -> KiraHTTPServer:
         try:
             server.set_network(True)
         except OSError as exc:
-            log.warning("The iPad cannot connect: another program uses port %s (%s)", args.port, exc)
+            log.warning("Mobile devices cannot connect: another program uses port %s (%s)", args.port, exc)
     return server
 
 
@@ -135,14 +137,14 @@ def run(args: argparse.Namespace) -> bool:
     actual_port = server.server_address[1]
     local_url = f"http://127.0.0.1:{actual_port}"
     ipad_url = (
-        f"http://{discover_local_ip()}:{actual_port}" if server.on_network else "off (turn on from the iPad page)"
+        f"http://{discover_local_ip()}:{actual_port}" if server.on_network else "off (turn on from the Mobile page)"
     )
     log.info("Kira %s started at %s, working folder %s", APP_VERSION, local_url, server.app.root)
     if sys.stdout is not None:
         print()
         print(f"Kira {APP_VERSION} is running")
         print(f"Desktop dashboard: {local_url}")
-        print(f"iPad address:   {ipad_url}")
+        print(f"Mobile address: {ipad_url}")
         print(f"Pairing code:   {server.app.pair_code}")
         print(f"Data folder:    {server.app.root}")
         print(f"Library:        {server.app.library.root or 'not chosen yet'}")
