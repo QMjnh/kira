@@ -118,7 +118,8 @@ ruff format .
 | `kira/google_photos_web.py` | Unofficial Google Photos web client wrapper (`gpwc`): library listing, item details, hash lookups, album reconciliation, and Archive. |
 | `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
 | `kira/http_pool.py` | Shared HTTP sessions (vendored `requests`) and a bounded-RAM multi-stream `Range` downloader. |
-| `kira/winshell.py` | Windows calls through `ctypes`: COM helpers for shortcuts, File Explorer's video frames, listing drives, and keeping the PC awake during tasks and iPad transfers. |
+| `kira/winshell.py` | Windows calls through `ctypes`: COM helpers for shortcuts, File Explorer's video frames, listing drives, how busy a drive is, and keeping the PC awake during tasks and iPad transfers. |
+| `kira/tiles.py` | `TileMaker`: makes missing grid tiles in the background, one at a time. It pauses while a Kira task runs or any program uses the library drive, and goes on after the drive has rested for 3 seconds. |
 | `kira/tasks.py` | Background task runner with progress, cancellation, and `ordered_parallel` worker helper. |
 
 ### Frontend (`web/`) & Scripts (`scripts/`)

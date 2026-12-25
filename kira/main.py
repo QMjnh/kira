@@ -110,6 +110,7 @@ def start_server(args: argparse.Namespace) -> KiraHTTPServer:
             server.set_network(True)
         except OSError as exc:
             log.warning("Mobile devices cannot connect: another program uses port %s (%s)", args.port, exc)
+    server.app.tiles.start()
     return server
 
 

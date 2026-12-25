@@ -193,6 +193,7 @@ class Library:
         self._stage_write_lock = threading.Lock()
         self.thumbnail_slots = threading.Semaphore(2)
         self.root: Path | None = None
+        self.changes = 0  # a different number means that shoots were loaded or changed since
         self.shoots: dict[str, dict] = {}
         self._summaries: dict[str, dict] = {}
         self._last_view: tuple[str, bytes] | None = None
@@ -212,6 +213,7 @@ class Library:
         """Load every shoot manifest, or the cached copies when the drive is unplugged."""
         with self.lock:
             self.root = Path(root)
+            self.changes += 1
             self.shoots.clear()
             self._summaries.clear()
             self._last_view = None
@@ -287,6 +289,7 @@ class Library:
         return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
     def _invalidate_views(self, shoot_id: str) -> None:
+        self.changes += 1
         self._summaries.pop(shoot_id, None)
         if self._last_view and self._last_view[0] == shoot_id:
             self._last_view = None
@@ -2530,6 +2533,24 @@ class Library:
                     temporary.unlink(missing_ok=True)
             return destination
         return self._preview_of(source, digest, requested_size)
+
+    def missing_tiles(self) -> list[tuple[str, str, str, str]]:
+        """Photos whose grid tile is not made yet, newest shoot first: what ``preview`` needs to make it."""
+        made = set(os.listdir(self.thumbnails_root))
+        missing = []
+        for summary in self.overview()["shoots"]:
+            with self.lock:
+                shoot = self.shoots.get(summary["id"], {"photos": {}})
+                for photo in sorted(shoot["photos"].values(), key=self._photo_order):
+                    name = self._cover(photo)
+                    if name is None:
+                        continue
+                    video = photo.get("kind", "photo") == "video"
+                    qe = "" if video else quick_edit.quick_edit_hash(photo.get("quick_edit"))
+                    tile = f"{self.file_record(photo, name)['sha256']}-480{f'-qe-{qe}' if qe else ''}.jpg"
+                    if tile not in made:
+                        missing.append((shoot["id"], photo["id"], name, qe))
+        return missing
 
     def review_preview(self, review_id: str, requested_size: int) -> Path:
         path = self.review_path(review_id)
