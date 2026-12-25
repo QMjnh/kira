@@ -144,7 +144,7 @@ G:\Kira Library\2026\2026-07 NYC\
    - **Desktop editors:** Open files right from the shoot folder (**Open folder**), save edits alongside them, and click **Rescan folder** — or drag and drop exports onto the shoot page.
 4. **Back up to Drive** — On **Cloud**, click **Back up to Drive** to build or update verified per-shoot ZIPs (and optionally save backup ZIPs to an SD card).
 5. **Sync Finals to Google Photos** — On **Cloud**, click **Sync Finals** to publish and organize eligible Finals in **★ All Finals** and private **Finals · Shoot** albums.
-6. **Verify before erasing a card** — On **Import**, with the card chosen, click **Is it safe to wipe?** to check every file on the card against your library and Drive backups. *(RAW files, videos, and photos without a Final may still have only one local copy; formatting also erases any backup ZIPs on the card.)*
+6. **Verify before erasing a card** — On **Import**, with the card chosen, click **Is it safe to wipe?** to check every file on the card against your library and Drive backups. *(Videos and photos without a Final may still have only one local copy; formatting also erases any backup ZIPs on the card.)*
 
 ---
 
@@ -213,10 +213,10 @@ Both cloud workflows live on the **Cloud** page and run independently.
 
 - **What's backed up:** One verified ZIP per eligible shoot at `Kira Library/<year>/<shoot>.zip`:
   - `Finals/` — each photo's pinned Final or newest still edit.
-  - `Unedited/` — the matching original camera JPEG, when available *(an original pinned as Final appears once; a RAW-only shot with a JPEG edit contributes just the edit)*.
-- **What stays out:** Rejects, RAW files, videos (including Live Photo clips), earlier edits, sidecars, project files, and photos without a usable Final.
+  - `Unedited/` — its original, RAW and JPEG, or whichever of the two exists *(an original pinned as Final appears once)*.
+- **What stays out:** Rejects, videos (including Live Photo clips), earlier edits, sidecars, project files, and photos without a usable Final. Your library keeps all of them.
 - **Smart updates & restore:** Subsequent backups update only changed ZIPs in place and verify Drive's SHA-256 checksum. If files go missing locally, run **Rescan folder** and **Restore missing files** to recover them from verified ZIPs (or legacy individual Drive backups).
-- **Optional SD card backup ZIPs:** Expand **Save backup ZIPs to an SD card** on the Cloud page to write verified shoot ZIPs to `Kira Backups` on a card (or enable **Include photos without edits** to write to `Kira Backups - All JPEGs`). Both exclude rejects, reserve at least 25% free space for the camera, and are never counted as proof that a card is safe to wipe.
+- **Optional SD card backup ZIPs:** Expand **Save backup ZIPs to an SD card** on the Cloud page to write verified shoot ZIPs to `Kira Backups` on a card (or enable **Include photos without edits** to write to `Kira Backups - All JPEGs`). Both exclude rejects and RAW files, reserve at least 25% free space for the camera, and are never counted as proof that a card is safe to wipe.
 
 ### Google Photos Finals & Clean-Up
 

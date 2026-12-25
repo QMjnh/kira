@@ -188,11 +188,11 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 
 ### Google Drive & SD card ZIPs
 
-- **Drive backup** writes one `ZIP_STORED` archive per shoot under `Kira Library/<year>/<shoot>.zip` containing `Finals/` and matching `Unedited/` JPEGs.
+- **Drive backup** writes one `ZIP_STORED` archive per shoot under `Kira Library/<year>/<shoot>.zip` containing `Finals/` and the matching `Unedited/` originals, RAW and JPEG.
 - Member relative paths and SHA-256 hashes form an archive fingerprint; unchanged ZIPs are verified remotely, and changed ZIPs are updated in place by Drive file ID.
 - After verifying Drive's `sha256Checksum`, Kira records the archive and its member hashes in one SQLite transaction.
 - The `drive_sources` SQL view unifies ZIP members and legacy individual Drive backups for restore, card wipe checks, and iPad backup badges. Restore downloads each needed ZIP once and verifies both archive and extracted member hashes.
-- **Card export** shares `kira/archives.py`'s planner (with optional `all_jpegs=True`), writes a verified temporary ZIP before replacing any prior Kira ZIP on the card, reserves 25% free space, and never enters the Drive index.
+- **Card export** shares `kira/archives.py`'s planner (JPEG originals only, with optional `all_jpegs=True`), writes a verified temporary ZIP before replacing any prior Kira ZIP on the card, reserves 25% free space, and never enters the Drive index.
 
 ### Google Photos sync & clean-up
 

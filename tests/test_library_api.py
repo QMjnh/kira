@@ -738,7 +738,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [second["id"]], "rejected": True})
         self.assertTrue((self.library_root / "2026" / "2026-07 NYC" / "_rejects" / "DSC00002.JPG").exists())
 
-        # Only the matching JPEG and pinned Final go to Drive, regardless of other edits or rejects.
+        # Only the matching JPEG and pinned Final are backed up, regardless of other edits or rejects.
         [archive] = archives.plan(self.app.library)
         self.assertEqual([m.name for m in archive.members], ["Finals/DSC00001_edit1.jpg", "Unedited/DSC00001.JPG"])
 
