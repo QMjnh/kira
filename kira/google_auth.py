@@ -17,7 +17,7 @@ import random
 import secrets
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -350,24 +350,14 @@ def send_bytes(url: str, data: bytes, headers: dict[str, str], method: str = "PO
         raise GoogleError(f"Upload was interrupted: {exc}") from exc
 
 
-def _file_chunks(path: Path, offset: int, length: int) -> Iterator[bytes]:
-    with path.open("rb") as source:
-        source.seek(offset)
-        while length > 0 and (chunk := source.read(min(CHUNK_COPY_SIZE, length))):
-            length -= len(chunk)
-            yield chunk
-
-
-def send_file(url: str, path: Path, headers: dict[str, str], method: str = "POST", offset: int = 0) -> Reply:
-    """Send a file (from ``offset``) as a request body over the pooled connection."""
-    length = max(0, path.stat().st_size - offset)
+def send_file(url: str, path: Path, headers: dict[str, str]) -> Reply:
+    """Send a file as a request body over the pooled connection."""
+    length = path.stat().st_size
     try:
-        if length <= CHUNK_COPY_SIZE:
-            with path.open("rb") as source:
-                source.seek(offset)
-                body: object = source.read(length)
-        else:
-            body = _file_chunks(path, offset, length)
-        return _send(url, method, headers, body, length, 300)
+        with path.open("rb") as source:
+            # A generator would make requests add "Transfer-Encoding: chunked", and Google refuses that
+            # next to Content-Length. An open file has a length.
+            body = source.read() if length <= CHUNK_COPY_SIZE else source
+            return _send(url, "POST", headers, body, length, 300)
     except Exception as exc:
         raise GoogleError(f"Upload of {path.name} was interrupted: {exc}") from exc

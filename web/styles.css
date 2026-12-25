@@ -94,6 +94,15 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .pill.edited { background: var(--forest-soft); color: var(--forest); }
 .pill.final { background: var(--forest); color: white; }
 
+/* An (i) button, for what is worth knowing but not worth a line on the page */
+.info { position: relative; display: inline-grid; place-items: center; width: 18px; height: 18px; padding: 0; flex: none; border: 1px solid var(--line-strong); border-radius: 50%; background: none; color: var(--muted); font: italic 700 12px/1 Georgia, serif; letter-spacing: 0; vertical-align: 2px; cursor: pointer; }
+.info::after { content: ""; position: absolute; inset: -12px; } /* room for a finger */
+.info:hover { border-color: var(--forest); color: var(--forest); }
+.info-text { max-width: min(340px, calc(100vw - 32px)); margin: auto; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--ink); box-shadow: var(--shadow); font-size: 13px; }
+@supports (position-area: bottom) {
+  .info-text { inset: auto; margin: 8px 16px; position-area: bottom; position-try-fallbacks: flip-block; }
+}
+
 /* Pairing and setup */
 .pair-view { min-height: calc(100vh - 160px); display: grid; place-items: center; }
 .pair-card { width: min(440px, 100%); }
@@ -147,7 +156,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 #gp-toolbar .segmented { flex-wrap: wrap; }
 .gp-organize { align-items: flex-start; line-height: 1.4; }
 .gp-organize input { width: 16px; height: 16px; flex: none; accent-color: var(--forest); }
-#gp-organize-hint:empty { display: none; }
+#gp-organize-hint:empty, #gp-hint:empty { display: none; }
 #gp-more-row { justify-content: center; margin-top: 18px; }
 
 /* Drives */
@@ -216,7 +225,6 @@ dialog::backdrop { background: rgba(14, 24, 19, .55); }
 .browse-dialog { width: min(640px, 94vw); padding: 20px; }
 .steps { margin: 0; padding-left: 22px; display: grid; gap: 10px; }
 .steps a { font-weight: 650; }
-.steps span { display: block; }
 .steps .done { list-style-type: "✓  "; }
 .steps .done a { color: var(--muted); text-decoration: none; }
 #import-cards .active { background: var(--forest-soft); border-color: var(--forest); }
@@ -339,11 +347,10 @@ dialog::backdrop { background: rgba(14, 24, 19, .55); }
 details { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
 details summary { cursor: pointer; }
 #ipad-shortcuts > p { margin: 12px 0; font-size: 14px; }
+#ipad-shortcut-files { margin-top: 12px; }
+#ipad-shortcut-files p { margin-top: 8px; }
+#ipad-updates > * + * { margin-top: 8px; }
 #view-ipad summary { cursor: pointer; color: var(--forest); font-size: 14px; font-weight: 650; }
-.ipad-handoff { padding: 12px 14px; border-radius: 12px; background: var(--surface-soft); font-size: 13px; }
-.ipad-handoff p { margin: 5px 0 0; }
-#ipad-cleanup .row { margin-top: 10px; }
-#ipad-save-both p { margin: 8px 0; }
 
 /* Cloud */
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 4px 0; font-size: 14px; }

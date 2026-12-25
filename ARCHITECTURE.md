@@ -15,7 +15,6 @@ This document is for contributors and anyone working on the code. For usage and 
 - **Optional runtime packages:**
   - `pi_heif` (or `pillow_heif`) — opens HEIC photos. Prefer `pi_heif` for anything distributed: it is decode-only, while `pillow_heif` ships the GPL x265 encoder.
   - `av` (PyAV) — extracts video frames for thumbnails and verifies recompressed Google Photos videos. Its wheels bundle GPL encoders and about 80 MB of FFmpeg, so the desktop app goes without: Windows supplies the frame (`kira/winshell.py`) and `is_complete_video` checks the file's structure.
-  - `curl_cffi` — native C HTTP/2 (and optional HTTP/3) transport for faster Google API & media transfers; falls back cleanly to vendored `requests` HTTP/1.1 keep-alive pools.
 - **Browser sign-in** uses installed Chrome or Edge with a temporary profile (no Playwright or bundled browser).
 
 ### Start the server
@@ -118,11 +117,13 @@ ruff format .
 | `kira/google_auth.py` | OAuth for Drive (`drive.file`) and Photos (append-only), consented to one at a time and kept in one DPAPI-encrypted token; retry helpers. |
 | `kira/google_photos_web.py` | Unofficial Google Photos web client wrapper (`gpwc`): library listing, item details, hash lookups, album reconciliation, and Archive. |
 | `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
-| `kira/http_pool.py` | Shared thread-safe HTTP transport (`curl_cffi` HTTP/2–3 with automatic vendored `requests` HTTP/1.1 fallback) and bounded-RAM multi-stream `Range` downloader. |
+| `kira/http_pool.py` | Shared HTTP sessions (vendored `requests`) and a bounded-RAM multi-stream `Range` downloader. |
 | `kira/winshell.py` | Windows calls through `ctypes`: COM helpers for shortcuts, File Explorer's video frames, listing drives, and keeping the PC awake during tasks and iPad transfers. |
 | `kira/tasks.py` | Background task runner with progress, cancellation, and `ordered_parallel` worker helper. |
 
 ### Frontend (`web/`) & Scripts (`scripts/`)
+
+Keep text on the page short. Buttons and labels explain themselves. Use at most one short line where photos could be lost, an (i) button (`.info`) for a setting with side effects, and the README for everything else.
 
 | Path | Responsibility |
 | --- | --- |
@@ -133,16 +134,15 @@ ruff format .
 | `web/compare.js` | Pure side-by-side comparison layout, zoom/pan clamping, and 2-up slot helpers. |
 | `web/quick_edit.js` | Pure Quick Edit canvas geometry, aspect-ratio crop, and tone math mirrored from `kira/quick_edit.py`. |
 | `web/sha256.js` | Browser-side SHA-256 helper for uploads. |
-| `web/shortcuts/*.shortcut` | Signed Apple Shortcuts served directly to paired devices (`Kira Import`, `Kira Photos`, `Send to Kira`, `Kira + Photos`, `Kira Cleanup`). |
+| `web/shortcuts/*.shortcut` | Signed Apple Shortcuts served directly to paired devices (`Kira Installer`, `Kira Import`, `Kira Photos`, `Send to Kira`, `Kira + Photos`, `Kira Cleanup`). Their signing certificates expire in January 2028; iPadOS may refuse to add a file after that, so sign them again before then. |
 | `desktop/Program.cs`, `desktop/MainWindow.cs` | Windows app: single instance, WebView2 window, notification area, closing rules, crash recovery. |
 | `desktop/Backend.cs` | Starts and stops the backend, waits until it answers, and turns its errors into messages. |
 | `desktop/Updater.cs` | Finds, checks and starts updates. |
 | `desktop/build.py`, `desktop/setup.iss`, `desktop/smoke_test.py` | Building the Windows installer and trying it out. |
 | `.github/workflows/build.yml` | Tests and builds every change; drafts a release for a version tag. |
 | `desktop/StatusView.cs`, `desktop/FolderPicker.cs` | Starting and problem screens; the Windows folder picker behind the page's **Browse…** buttons. |
-| `scripts/build_ipad_shortcuts.py` | Generates the five unsigned `.shortcut` binary plists (sign for "anyone" before committing to `web/shortcuts/`). |
+| `scripts/build_ipad_shortcuts.py` | Generates the six `.shortcut` binary plists. `--sign web/shortcuts` has them signed for "anyone" by sign.shortcuty.app, because Apple only signs on a Mac. The files hold no address or token. Raise a changed shortcut's number in `SHORTCUT_VERSIONS` (`kira/ipad.py`) first. |
 | `scripts/migrate_old_folders.py` | One-off migration CLI converting pre-Kira photo folders into `<year>/<shoot>/` shoots with manifests. |
-| `scripts/bench_google_transfers.py` | Local HTTPS WAN-physics benchmark simulating Drive v3, Photos Library API, and Photos Web RPCs. |
 
 ---
 
@@ -181,6 +181,7 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 | **Queue originals** | `POST /api/ipad/send` | Queues originals (RAW when available unless `format: "jpeg"`). Tracks previously delivered photos per shoot (`on_ipad`) and skips resending unless `resend: true`. |
 | **Import to Lightroom / Apple Photos** | `GET /api/ipad/import`, `GET/POST /api/ipad/import/{id}/{name}`, `GET/POST /api/ipad/import/photos/chunk/{batch_id}/{chunk}` | Returns the return-upload URL (`format=return`) for `Kira-Return.txt`, or a JSON list of item/chunk URLs for Shortcuts' *Repeat with Each*. Lightroom downloads one file at a time; Apple Photos downloads chunked ZIPs of camera JPEGs (`destination=photos&mode=chunks`). Each item/chunk is confirmed via `POST` after the Shortcut finishes saving it. (`GET /api/ipad/outbox.zip` also streams a ZIP64 archive on demand.) |
 | **Upload edits back** | `POST /api/ipad/receive` | Accepts raw file body (optional `X-Kira-Sha256`), sniffs file type if extensionless, matches against the 60-day sent hints, deduplicates repeat exports by pixel digest, and returns a plain-text receipt (`Saved ...` lets `Kira + Photos` know when to also save to Apple Photos). |
+| **Add and update shortcuts** | `GET /api/ipad/shortcut/{name}.shortcut` | `Kira Installer` downloads the file, sets its exact name (Shortcuts names an import after its file, and Safari numbers repeat downloads), deletes every copy of the shortcut, checks that they are gone, and opens the file in Shortcuts. It does not rely on **Replace** in Shortcuts, which can leave two shortcuts with the same name. iPadOS accepts `shortcuts://import-shortcut` only for iCloud links. Shortcuts add their version to the requests they make anyway: iPadOS asks for permission per action that sends something, so a separate update check would cost another question. It remembers **Always Allow** by the action's `UUID`, and since macOS 26 it no longer saves one for actions that lack it, so the build script gives every action a fixed one. The Mobile page lists versions older than `SHORTCUT_VERSIONS`, and upload receipts mention them once a day. The last version seen is kept in the state store; requests without one come from the first shortcuts and count as version 1. |
 | **Batch replace in Apple Photos (`Kira Cleanup`)** | `GET /api/ipad/replace` → `POST /api/ipad/replace/match` → `GET /api/ipad/replace/batch/{batch_id}/{chunk}` → `POST /api/ipad/replace/done/{batch_id}` | Computes a tight `Date Taken` window for up to 200 pending replacements, matches Apple Photos metadata in one server pass, streams missing edits as chunked ZIPs (`exact` lossless bytes, or `fast` Q88 re-encode preserving dimensions/EXIF/ICC when >3 MB and iPad auto-backup is off), and records `saved` / `verified` stages separately so retries never double-save. |
 
 ---
@@ -216,8 +217,7 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 
 ### HTTP transport (`kira/http_pool.py`)
 
-- Prefers native `curl_cffi` (HTTP/2 by default; set `KIRA_HTTP3=1` for HTTP/3 QUIC) to run TLS and framing outside Python's GIL.
-- Automatically falls back to vendored `requests`/`urllib3` HTTP/1.1 keep-alive pools (or force with `KIRA_HTTP2=0`).
+- Each thread keeps one vendored `requests` session, so its HTTP/1.1 connections stay open between requests.
 - Large downloads (> 6 MB) use a bounded-RAM, sequential-write 6-stream HTTP `Range` downloader.
 
 ---
@@ -236,7 +236,7 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 
 Everything that needs the web session is an experimental extra: `photos_web` in `config.json`, switched with `POST /api/photos/web`. New installs start with it off, which hides those controls (`.web-on` in the page); a `config.json` without the key keeps it on. Turning it off deletes the saved session.
 
-`POST /api/google/web-signin` starts a background sign-in (`GET` polls status, `DELETE` cancels); all three require desktop loopback auth. Kira launches installed Chrome or Edge with a fresh temporary profile and an ephemeral loopback DevTools port. The user completes Google's login/MFA directly; Kira extracts only Google-domain cookies via CDP, verifies them with `gpwc`, encrypts and saves the session, and closes/deletes the temporary browser profile. Failed or cancelled sign-ins never overwrite an existing session; sign-in expires after 10 minutes.
+`POST /api/google/web-signin` starts a background sign-in (`GET` polls status, `DELETE` cancels); all three require desktop loopback auth. Kira launches installed Chrome or Edge with a fresh temporary profile. The user completes Google's login/MFA directly and closes the window, which has no DevTools port. Kira then opens the profile headless on an ephemeral loopback DevTools port, extracts only Google-domain cookies via CDP, verifies them with `gpwc`, encrypts and saves the session, and closes/deletes the temporary browser profile. Failed or cancelled sign-ins never overwrite an existing session; sign-in expires after 15 minutes.
 
 *Why this approach:* Google's [Library API changes](https://developers.google.com/photos/support/updates) restrict official API access to app-created items, Windows Chrome [App-Bound Encryption](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html) prevents reading the default profile's cookie DB, and Chrome [requires a separate profile for remote debugging](https://developer.chrome.com/blog/remote-debugging-port). Following the browser-login pattern from [gphotohandler](https://github.com/hensenx/gphotohandler) with vendored `websocket-client` avoids bundling Playwright/Chromium while keeping the everyday profile untouched.
 

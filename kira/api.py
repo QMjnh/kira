@@ -32,6 +32,7 @@ from . import APP_NAME, APP_VERSION
 from .app import KiraApp, suggested_library
 from .errors import KiraError
 from .google_auth import SERVICES, GoogleError
+from .ipad import SHORTCUT_INSTALLER, SHORTCUT_VERSIONS
 from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
@@ -110,6 +111,7 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "ipad", "outbox", "{item_id}"), ("GET", "HEAD"), "_h_ipad_outbox_file", False),
     (("api", "ipad", "outbox", "{item_id}"), ("DELETE",), "_h_ipad_outbox_remove", False),
     (("api", "ipad", "receive"), ("POST", "PUT"), "_h_ipad_receive", False),
+    (("api", "ipad", "shortcut", "{file}"), ("GET", "HEAD"), "_h_ipad_shortcut", False),
     (("api", "ipad", "received"), ("GET",), "_h_ipad_received", False),
     (("api", "ipad", "replace"), ("GET",), "_h_ipad_replace", False),
     (("api", "ipad", "replace", "retry"), ("POST",), "_h_ipad_retry", False),
@@ -154,6 +156,7 @@ STATIC_PATHS = {
     "/quick_edit.js",
     "/sha256.js",
     "/styles.css",
+    "/shortcuts/Kira%20Installer.shortcut",
     "/shortcuts/Kira%20Import.shortcut",
     "/shortcuts/Kira%20Photos.shortcut",
     "/shortcuts/Kira%20+%20Photos.shortcut",
@@ -444,7 +447,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 )
             else:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
-        except (ValueError, TypeError, json.JSONDecodeError):
+        except (ValueError, TypeError):  # bad input, or a mistake of Kira's own that only the log can show
+            log.warning("Invalid request: %s %s", method, path, exc_info=True)
             self._send_json({"error": "Invalid request"}, status=HTTPStatus.BAD_REQUEST)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
@@ -801,6 +805,15 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "replacement_counts": counts,
                 "import_url": self._shortcut_url(base, "/api/ipad/import"),
                 "return_url": self._return_url(base),
+                "shortcuts": [
+                    {
+                        "name": name,
+                        "url": self._install_link(base, name),
+                        "installed": seen > 0,
+                        "outdated": 0 < seen < SHORTCUT_VERSIONS[name],
+                    }
+                    for name, seen in self.app.outbox.shortcuts().items()
+                ],
             }
         )
 
@@ -814,6 +827,31 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _return_url(self, base: str) -> str:
         return self._shortcut_url(base, "/api/ipad/receive") + "&format=text"
 
+    def _install_link(self, base: str, name: str) -> str:
+        """Run Kira Installer on the iPad with the address of a shortcut file."""
+        address = self._shortcut_url(base, f"/api/ipad/shortcut/{quote(name, safe='')}.shortcut")
+        installer = quote(SHORTCUT_INSTALLER, safe="")
+        return f"shortcuts://run-shortcut?name={installer}&input=text&text={quote(address, safe='')}"
+
+    def _shortcut_ran(self, name: str, query: dict) -> None:
+        """Remember which version of a shortcut the iPad has. The first ones did not say."""
+        self.app.outbox.shortcut_seen(name, int(_query(query, "version", "1")))
+
+    def _h_ipad_shortcut(self, params: dict, query: dict) -> None:
+        """Kira Installer asks for a shortcut's name, and then for the file."""
+        name = params["file"].removesuffix(".shortcut")
+        if name not in SHORTCUT_VERSIONS:
+            raise KiraError(HTTPStatus.NOT_FOUND, "Shortcut not found")
+        if "name" in query:
+            self._shortcut_ran(SHORTCUT_INSTALLER, query)
+            self._send_bytes(name.encode(), "text/plain; charset=utf-8")
+            return
+        path = self.server.static_root / "shortcuts" / f"{name}.shortcut"
+        self._serve_file(path, path.name, self.command == "HEAD", "application/octet-stream")
+        if self.command == "GET":
+            # If it was not added after all, the old one says so on its next run.
+            self.app.outbox.shortcut_seen(name, SHORTCUT_VERSIONS[name])
+
     def _h_ipad_import(self, params: dict, query: dict) -> None:
         if _query(query, "format") == "return":
             self._send_bytes(self._return_url(self._ipad_url()).encode(), "text/plain; charset=utf-8")
@@ -824,6 +862,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         limit = int(_query(query, "limit", "0"))
         if limit < 0:
             raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid batch size")
+        self._shortcut_ran("Kira Photos" if _query(query, "destination") == "photos" else "Kira Import", query)
         items = self.app.outbox.items("waiting")
         prefix = "/api/ipad/import"
         if _query(query, "destination") == "photos":
@@ -937,6 +976,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._send_json(self.app.outbox.clear())
 
     def _h_ipad_replace(self, params: dict, query: dict) -> None:
+        self._shortcut_ran("Kira Cleanup", query)
         window = self.app.outbox.replacement_window()
         base = self._ipad_url()
         window["match_url"] = self._shortcut_url(base, "/api/ipad/replace/match") if window["count"] else ""
@@ -1013,6 +1053,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         finally:
             staged.unlink(missing_ok=True)
         if _query(query, "format") == "text":
+            shortcut = "Kira + Photos" if _query(query, "photos") == "1" else "Send to Kira"
+            self._shortcut_ran(shortcut, query)
             if _query(query, "photos") == "1":
                 # Kira + Photos uses the "Saved " prefix to add only new exports to the camera roll.
                 if result["status"] == "duplicate":
@@ -1029,6 +1071,9 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 message = f"Check {name} in Review"
             else:
                 message = f"{name}: {result.get('detail') or result['status']}"
+            if result.get("small"):
+                message += " · Small copy (2048 px). Use Export as for full size"
+            message += self.app.outbox.update_hint(shortcut)
             self._send_bytes(message.encode("utf-8"), "text/plain; charset=utf-8")
             return
         self._send_json(result)
@@ -1282,7 +1327,6 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "token": self.app.token,
                 "pair_code": self.app.pair_code,
                 "ipad_url": ipad_url,
-                "pair_url": self._pair_url(ipad_url),
                 "pair_qr_url": "/api/pair-qr.svg",
                 "data_dir": str(self.app.root),
                 "installed": self.server.installed,
@@ -1341,7 +1385,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         if path in {"/api/ipad/receive", "/api/ipad/import", "/api/ipad/replace"} or (
-            path.startswith(("/api/ipad/import/", "/api/ipad/replace/"))
+            path.startswith(("/api/ipad/import/", "/api/ipad/replace/", "/api/ipad/shortcut/"))
             and path not in {"/api/ipad/replace/retry", "/api/ipad/replace/mode"}
         ):
             if supplied and secrets.compare_digest(supplied, self._shortcut_token(path)):

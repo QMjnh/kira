@@ -559,7 +559,7 @@ class PhotosSync:
         paths = {
             r["sha256"]: self.library.file_path(s, p, r) for s, p, old, new in candidates.values() for r in (old, new)
         }
-        matches = self._lookup([(path, digest) for digest, path in paths.items()], task, "Checking iPad edit ")
+        matches = self._lookup([(path, digest) for digest, path in paths.items()], task, "Checking mobile edit ")
         pairs = []
         for digest, (shoot, photo, _, new) in candidates.items():
             if task.cancelled.is_set():
@@ -603,6 +603,17 @@ class PhotosSync:
                     db.execute("UPDATE gp_items SET archived=1 WHERE media_key=?", (pair["old"]["media_key"],))
             count += len(done)
         return {"archived": count}
+
+    def _finals_of(self, items: list[dict]) -> dict[str, tuple[Path, str]]:
+        """The Final that stays visible once one of ``items`` is hidden, by photo. Rejected photos keep none."""
+        finals = {}
+        with self.library.lock:
+            for item in items:
+                if item["reason"] != "rejected":
+                    shoot, photo = self.library.photo(item["shoot_id"], item["photo_id"])
+                    record = self.library.file_record(photo, self.library.effective_final(photo))
+                    finals[photo["id"]] = (self.library.file_path(shoot, photo, record), record["sha256"])
+        return finals
 
     def cleanup_plan(self, task=None) -> dict:
         """List what clean-up would hide. Nothing changes until :meth:`cleanup_apply`."""
@@ -649,7 +660,9 @@ class PhotosSync:
                             )
         protected = {r["sha256"] for _, _, r in self._eligible_finals()[0]}
         candidates = [item for item in candidates if item["sha256"] not in protected]
-        found = self._lookup([(item["path"], item["sha256"]) for item in candidates], task, "Looking up ")
+        finals = self._finals_of(candidates)
+        wanted = {item["sha256"]: item["path"] for item in candidates} | {sha: path for path, sha in finals.values()}
+        found = self._lookup([(path, sha) for sha, path in wanted.items()], task, "Looking up ")
         if task and task.cancelled.is_set():
             return {"cancelled": True}
         items = []
@@ -657,6 +670,8 @@ class PhotosSync:
             match = found.get(item["sha256"])
             if not match:
                 continue
+            if item["photo_id"] in finals and finals[item["photo_id"]][1] not in found:
+                continue  # hiding it would leave nothing of this photo in the timeline
             previous = self._present(item["sha256"])
             if previous and previous["archived"]:
                 continue
@@ -683,6 +698,13 @@ class PhotosSync:
                     or (not photo.get("rejected") and (not final or final == record["name"]))
                 ):
                     raise KiraError(HTTPStatus.CONFLICT, "Photo selection changed. Find copies again before archiving.")
+        # The list can be days old, and a newer Final may not have reached Google Photos yet.
+        finals = self._finals_of(chosen)
+        found = self._lookup(list(finals.values()), task, "Checking Final ")
+        if task and task.cancelled.is_set():
+            return {"archived": 0}
+        if any(sha not in found for _, sha in finals.values()):
+            raise KiraError(HTTPStatus.CONFLICT, "Some Finals are not in Google Photos yet. Find copies again.")
         archived: list[str] = []
         for start in range(0, len(chosen), GooglePhotosWebService.MAX_MEDIA_ITEMS):
             if task and task.cancelled.is_set():
@@ -714,7 +736,7 @@ class PhotosSync:
                 if cancelled.is_set():
                     break
                 batch = keys[start : start + GooglePhotosWebService.MAX_MEDIA_ITEMS]
-                self.web.organize(batch, album_title, archive=True)
+                self.web.organize(batch, album_title)
                 outcome["archived"] += len(batch)
                 self.state.executemany("UPDATE gp_items SET archived=1 WHERE media_key=?", [(key,) for key in batch])
                 self.state.executemany("UPDATE gphotos SET archived=1 WHERE media_key=?", [(key,) for key in batch])
@@ -729,17 +751,15 @@ class PhotosSync:
         web = self.web.status()
         entries, skipped = self._eligible_finals() if self.library.root else ([], [])
         pending, waiting = self._upload_plan(entries)
-        plan = json.loads(self.state.get("gphotos_cleanup_plan") or '{"items": []}')
         return {
             "upload_connected": auth["photos"],
-            "web_signed_in": bool(web.get("connected") or web.get("signed_in")),
+            "web_signed_in": bool(web["connected"]),
             "web": web,
             "ipad_archive": self.ipad_archive_enabled(web.get("account")),
             "ipad_auto_backup": self.library.ipad_auto_backup,
             "waiting_for_ipad": len(waiting),
             "pending_finals": len(pending),
             "skipped_finals": len(skipped),
-            "cleanup_waiting": len(plan.get("items", [])),
             "last_check": self.state.get("gphotos_last_check"),
             "phone_not_in_photos": len(self.phone_not_backed_up()) if self.library.root else 0,
         }

@@ -358,7 +358,6 @@ class SourceBrowser:
                 "groups": len(groups),
                 "copies": sum(len(group["copies"]) for group in groups),
                 "copy_bytes": sum(group["size"] * len(group["copies"]) for group in groups),
-                "links_folder": str(current / LINKS_DIR),
             },
         }
 

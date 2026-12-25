@@ -69,8 +69,38 @@
     return from === to ? from : `${from} to ${to}`;
   }
 
+  const isRaw = (name) => /\.(3fr|arw|cr2|cr3|crw|dng|erf|iiq|kdc|mef|mos|mrw|nef|nrw|orf|pef|raf|rw2|rwl|sr2|srf|srw|x3f)$/i.test(name);
+  const isMedia = (file) => ['photo', 'video'].includes(file.kind);
+
+  // One card per capture, like a shoot: IMG_1234.HEIC, .MOV and .AAE side by side are one item.
+  function driveGroups(files) {
+    const groups = new Map();
+    for (const file of files) {
+      const stem = file.name.replace(/\.[^.]+$/, '');
+      const key = `${file.folder || ''}/${stem}`.toLowerCase();
+      if (!groups.has(key)) groups.set(key, {stem, folder: file.folder || '', files: []});
+      groups.get(key).files.push(file);
+    }
+    const rank = (file) => (file.kind === 'photo' ? (isRaw(file.name) ? 1 : 0) : file.kind === 'video' ? 2 : 3);
+    return [...groups.values()].map((group) => {
+      const media = group.files.filter(isMedia);
+      const cover = [...group.files].sort((a, b) => rank(a) - rank(b))[0];
+      return {
+        ...group,
+        cover: isMedia(cover) ? cover : null,
+        video: media.length > 0 && media.every((file) => file.kind === 'video'),
+        size: group.files.reduce((total, file) => total + file.size, 0),
+        inLibrary: media.filter((file) => file.library),
+        missing: media.filter((file) => file.checked && !file.library),
+        duplicates: group.files.filter((file) => file.duplicate_of),
+        copies: Math.max(0, ...group.files.map((file) => file.copies || 0)),
+        unchecked: group.files.some((file) => !file.checked),
+      };
+    });
+  }
+
   const exported = {
-    TO_EDIT_TAG, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
+    TO_EDIT_TAG, isMedia, driveGroups, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
     versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
     shootNameFor, plural, bytes,
   };

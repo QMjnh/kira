@@ -1,26 +1,13 @@
-"""Shared, thread-safe HTTP transport for Google APIs and media transfers.
-
-Transport priority:
-  1. Native C ``curl_cffi`` (libcurl + BoringSSL + nghttp2 HTTP/2, or HTTP/3 QUIC
-     when ``KIRA_HTTP3=1``) — runs TLS and HTTP/2 framing outside Python's GIL.
-  2. Vendored ``requests``/``urllib3`` HTTP/1.1 keep-alive connection pools
-     (automatic zero-dependency fallback, or selected via ``KIRA_HTTP2=0``).
-
-Also provides a bounded-RAM, sequential-write multi-stream HTTP ``Range`` downloader
-for large media files.
-"""
+"""Shared HTTP sessions for Google APIs and media transfers, and a parallel ``Range`` downloader for large files."""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import threading
-import time
-import weakref
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -31,18 +18,11 @@ from urllib3.util.retry import Retry
 
 from .media import CHUNK_COPY_SIZE
 
-try:
-    from curl_cffi import CurlHttpVersion
-    from curl_cffi import requests as curl_requests
-except ImportError:  # pragma: no cover - optional native HTTP/2-3 acceleration
-    CurlHttpVersion = None  # type: ignore[assignment]
-    curl_requests = None  # type: ignore[assignment]
-
 POOL_SIZE = 64
 RANGE_MIN_BYTES = 6 * 1024 * 1024
 RANGE_CHUNK_BYTES = 2 * 1024 * 1024
 RANGE_STREAMS = 6
-# Bodies up to this size are read in one call (or buffered before a locked write) instead of streamed.
+# Bodies up to this size are buffered before a locked write instead of streamed.
 SMALL_BODY_BYTES = 16 * 1024 * 1024
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 _RETRY_ATTEMPTS = 4
@@ -51,10 +31,6 @@ _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _RANGE_READ_BYTES = 256 * 1024
 
 _state = threading.local()
-_generation = 0
-_sessions_lock = threading.Lock()
-# Weak, so a session dies with the worker thread that owned it instead of holding its sockets forever.
-_sessions: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 class SizeExceeded(ValueError):
@@ -66,26 +42,6 @@ class Download(NamedTuple):
     sha1: bytes | None
     size: int
     headers: dict[str, str]
-
-
-def _env_flag(name: str, default: bool) -> bool:
-    value = os.environ.get(name, "").strip().lower()
-    if not value:
-        return default
-    return value not in {"0", "false", "no", "off"}
-
-
-def http2_enabled() -> bool:
-    return curl_requests is not None and _env_flag("KIRA_HTTP2", True)
-
-
-def _curl_http_version() -> Any:
-    version = os.environ.get("KIRA_HTTP_VERSION", "").strip().lower()
-    if version == "h1":
-        return CurlHttpVersion.V1_1
-    if version == "h3" or _env_flag("KIRA_HTTP3", False):
-        return CurlHttpVersion.V3
-    return CurlHttpVersion.V2TLS
 
 
 def _ca_verify() -> str | bool:
@@ -100,103 +56,7 @@ def lower_headers(headers: Any) -> dict[str, str]:
     return {key.lower(): value for key, value in headers.items()}
 
 
-class _CurlResponse:
-    """Adds ``requests``-style context management to a ``curl_cffi`` response."""
-
-    def __init__(self, response: Any) -> None:
-        self._response = response
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._response, name)
-
-    def __enter__(self) -> _CurlResponse:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self._response.close()
-
-
-class _CurlSession:
-    """Keep-alive native libcurl HTTP/2 (or HTTP/3) session matching Kira's ``requests.Session`` surface."""
-
-    def __init__(self, cookies: CookieJar | None = None) -> None:
-        self._verify = _ca_verify()
-        self._session = curl_requests.Session(
-            http_version=_curl_http_version(), verify=self._verify, allow_redirects=True
-        )
-        for cookie in cookies or ():
-            self._session.cookies.set(cookie.name, cookie.value, domain=cookie.domain, path=cookie.path)
-        self.cookies = self._session.cookies
-
-    def request(
-        self,
-        method: str,
-        url: str,
-        *,
-        headers: dict[str, str] | None = None,
-        data: Any = None,
-        params: dict[str, Any] | None = None,
-        timeout: float | tuple[float, float] = 60,
-        stream: bool = False,
-    ) -> _CurlResponse:
-        method = method.upper()
-        if data is not None and not isinstance(data, (bytes, bytearray, str, dict)):
-            data = b"".join(data)  # curl_cffi takes whole bodies, not iterables
-        headers = dict(headers or {})
-        if data is not None and method in {"POST", "PUT", "PATCH"}:
-            headers.setdefault("Expect", "")  # skip libcurl's 1 s wait for "100 Continue"
-        # libcurl has no separate connect timeout here; the read timeout bounds the whole request.
-        total_timeout = float(timeout[1] if isinstance(timeout, tuple) else timeout)
-        retries = _RETRY_ATTEMPTS - 1 if not stream and method in _IDEMPOTENT_METHODS else 0
-        for attempt in range(retries + 1):
-            last = attempt == retries
-            try:
-                response = self._session.request(
-                    method,
-                    url,
-                    headers=headers,
-                    data=data,
-                    params=params,
-                    timeout=total_timeout,
-                    stream=stream,
-                    verify=self._verify,
-                )
-            except Exception:
-                if last:
-                    raise
-            else:
-                if last or response.status_code not in RETRY_STATUSES:
-                    return _CurlResponse(response)
-                response.close()
-            time.sleep(_RETRY_BACKOFF_SECONDS * 2**attempt)
-        raise AssertionError("unreachable")
-
-    def get(
-        self,
-        url: str,
-        *,
-        headers: dict[str, str] | None = None,
-        timeout: float | tuple[float, float] = 60,
-        stream: bool = False,
-    ) -> _CurlResponse:
-        return self.request("GET", url, headers=headers, timeout=timeout, stream=stream)
-
-    def post(
-        self,
-        url: str,
-        *,
-        data: Any = None,
-        params: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-        timeout: float | tuple[float, float] = 60,
-    ) -> _CurlResponse:
-        return self.request("POST", url, headers=headers, data=data, params=params, timeout=timeout)
-
-    def close(self) -> None:
-        self._session.close()
-
-
-def _requests_session(cookies: CookieJar | None = None) -> requests.Session:
+def new_session(cookies: CookieJar | None = None) -> requests.Session:
     session = requests.Session()
     retry = Retry(
         total=_RETRY_ATTEMPTS,
@@ -214,46 +74,12 @@ def _requests_session(cookies: CookieJar | None = None) -> requests.Session:
     return session
 
 
-def _new_session(cookies: CookieJar | None = None) -> Any:
-    session = _CurlSession(cookies) if http2_enabled() else _requests_session(cookies)
-    with _sessions_lock:
-        _sessions.add(session)
-    return session
-
-
-def _close_quietly(session: Any) -> None:
-    try:
-        session.close()
-    except Exception:
-        pass
-
-
-def create_cookie_session(cookies: CookieJar) -> Any:
-    """Create a pooled HTTP/2 (or HTTP/1.1 fallback) session carrying ``cookies``."""
-    return _new_session(cookies)
-
-
-def get_session() -> Any:
-    """Return a warm per-thread native HTTP/2 (or HTTP/1.1 keep-alive) client."""
-    key = (_generation, http2_enabled())
+def get_session() -> requests.Session:
+    """This thread's session, so its connections stay open between requests."""
     session = getattr(_state, "session", None)
-    if session is None or _state.key != key:
-        if session is not None:
-            _close_quietly(session)
-        session = _state.session = _new_session()
-        _state.key = key
+    if session is None:
+        session = _state.session = new_session()
     return session
-
-
-def reset_clients() -> None:
-    """Close all pooled sessions (used by tests/benchmarks when TLS settings change)."""
-    global _generation
-    with _sessions_lock:
-        _generation += 1
-        sessions = list(_sessions)
-        _sessions.clear()
-    for session in sessions:
-        _close_quietly(session)
 
 
 def request(
@@ -264,8 +90,8 @@ def request(
     data: Any = None,
     timeout: float | tuple[float, float] = 60,
     stream: bool = False,
-) -> Any:
-    """Execute an HTTP request over the pooled native HTTP/2 or keep-alive HTTP/1.1 transport."""
+) -> requests.Response:
+    """Execute an HTTP request over this thread's kept-alive connections."""
     return get_session().request(method, url, headers=headers, data=data, timeout=timeout, stream=stream)
 
 
@@ -356,7 +182,6 @@ def download_file(
         url,
         destination,
         headers,
-        expected_size=expected_size,
         max_size=max_size,
         timeout=timeout,
         cancelled=cancelled,
@@ -373,7 +198,6 @@ def _download_single(
     destination: Path,
     headers: dict[str, str],
     *,
-    expected_size: int | None,
     max_size: int | None,
     timeout: float | tuple[float, float],
     cancelled: threading.Event | None,
@@ -383,31 +207,22 @@ def _download_single(
     write_lock: threading.Lock | None,
     mode: str,
 ) -> Download:
-    session = session_getter()
-    known_small = any(limit is not None and limit <= SMALL_BODY_BYTES for limit in (expected_size, max_size))
-    # libcurl reads a small body in one native call; streaming it through Python only adds overhead.
-    read_whole = isinstance(session, _CurlSession) and known_small
-    kwargs: dict[str, Any] = {"stream": not read_whole, "timeout": timeout}
+    kwargs: dict[str, Any] = {"stream": True, "timeout": timeout}
     if headers:
         kwargs["headers"] = headers
-    with session.get(url, **kwargs) as response:
+    with session_getter().get(url, **kwargs) as response:
         if validate_response is not None:
             validate_response(response)
         response_headers = lower_headers(response.headers)
         length = response_headers.get("content-length", "")
         digest = _Digest(compute_sha1, max_size)
-        if read_whole or (write_lock is not None and length.isdigit() and 0 < int(length) <= SMALL_BODY_BYTES):
+        if write_lock is not None and length.isdigit() and 0 < int(length) <= SMALL_BODY_BYTES:
             # Hash in memory so the shared write lock covers one contiguous write, never the network.
-            if read_whole:
-                _raise_if_set(cancelled)
-                parts = [response.content]
-                digest.update(parts[0])
-            else:
-                parts = []
-                for chunk in _body_chunks(response, CHUNK_COPY_SIZE, cancelled):
-                    digest.update(chunk)
-                    parts.append(chunk)
-            with write_lock or nullcontext(), destination.open(mode) as output:
+            parts = []
+            for chunk in _body_chunks(response, CHUNK_COPY_SIZE, cancelled):
+                digest.update(chunk)
+                parts.append(chunk)
+            with write_lock, destination.open(mode) as output:
                 output.writelines(parts)
         else:
             with destination.open(mode) as output:
@@ -442,10 +257,8 @@ def _download_ranged(
     def fetch(span: tuple[int, int]) -> tuple[bytes, dict[str, str]] | None:
         start, end = span
         _raise_if_set(stop, cancelled)
-        session = session_getter()
-        stream = not isinstance(session, _CurlSession)
         range_headers = {**headers, "Range": f"bytes={start}-{end}"}
-        with session.get(url, headers=range_headers, stream=stream, timeout=timeout) as response:
+        with session_getter().get(url, headers=range_headers, stream=True, timeout=timeout) as response:
             if response.status_code == 200:
                 range_ignored.set()
                 stop.set()
@@ -454,10 +267,7 @@ def _download_ranged(
                 validate_response(response)
             if response.status_code != 206:
                 raise RuntimeError(f"HTTP {response.status_code}")
-            if stream:
-                data = b"".join(_body_chunks(response, _RANGE_READ_BYTES, stop, cancelled))
-            else:
-                data = response.content
+            data = b"".join(_body_chunks(response, _RANGE_READ_BYTES, stop, cancelled))
             if len(data) != end - start + 1:
                 raise RuntimeError(f"Incomplete range {start}-{end}: got {len(data)} of {end - start + 1}")
             return data, lower_headers(response.headers)

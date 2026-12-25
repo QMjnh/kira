@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from . import http_pool
 from .google_auth import GoogleError, _windows_protect, _windows_unprotect
 from .google_signin import GoogleSignInBrowser, GoogleSignInError, find_browser
+from .logs import log
 from .media import CHUNK_COPY_SIZE, atomic_json_write
 from .metadata import is_complete_video
 
@@ -33,9 +34,7 @@ class GooglePhotosWebError(GoogleError):
 class GooglePhotosWebService:
     """Focused adapter for album assignment and Archive through Google Photos' web client."""
 
-    MAX_COOKIE_BYTES = 5 * 1024 * 1024
     MAX_MEDIA_ITEMS = 500
-    MAX_HASHES = 5000
     HASH_BATCH_SIZE = 100
     INFO_BATCH_SIZE = 100
     PRIME_INFO_BATCH = 16
@@ -74,21 +73,11 @@ class GooglePhotosWebService:
         self._session_expired = False
 
     def status(self) -> dict:
-        metadata = self._session_metadata()
-        try:
-            self._dependency()
-            available = True
-        except GooglePhotosWebError:
-            available = False
         readable = self._session_readable()
         return {
-            "available": available,
             "connected": readable and not self._session_expired,
             "expired": readable and self._session_expired,
-            "account": metadata.get("account"),
-            "account_index": metadata.get("account_index", 0),
-            "session_path": str(self.session_path),
-            "browser_available": find_browser() is not None,
+            "account": self._session_account(),
             "sign_in": self.sign_in_status(),
         }
 
@@ -133,7 +122,7 @@ class GooglePhotosWebService:
                     if self.verify_session() and on_connected and not self._keepalive_stop.is_set():
                         on_connected()
                 except Exception:
-                    pass
+                    log.exception("The regular Google Photos check failed")
                 if self._keepalive_stop.wait(self.ROTATE_EVERY_SECONDS):
                     return
 
@@ -202,7 +191,7 @@ class GooglePhotosWebService:
         with self._temporary_cookie_file(raw) as path:
             jar = MozillaCookieJar(str(path))
             jar.load(ignore_discard=True, ignore_expires=True)
-        return http_pool.create_cookie_session(jar)
+        return http_pool.new_session(jar)
 
     def _save_cookies(self, cookies: object) -> bool:
         """Fold cookies Google set during a session back into the saved sign-in.
@@ -221,8 +210,7 @@ class GooglePhotosWebService:
                 jar.load(ignore_discard=True, ignore_expires=True)
                 saved = {(c.domain.lstrip("."), c.path, c.name): c for c in jar}
                 changed = False
-                # curl_cffi iterates cookie names, its jar holds the Cookie objects.
-                for cookie in getattr(cookies, "jar", cookies):
+                for cookie in cookies:
                     domain = cookie.domain.casefold().lstrip(".")
                     if domain != "google.com" and not domain.endswith(".google.com"):
                         continue
@@ -263,9 +251,8 @@ class GooglePhotosWebService:
                     "The window closed before Google sign-in finished. Sign in to Google Photos, then close the window."
                 )
             cookies, account_index = session
-            raw = self._normalize_cookie_export(json.dumps(cookies).encode("utf-8"))
             try:
-                wrapper = self._verified_session(raw, account_index)
+                wrapper = self._verified_session(self._cookie_file(cookies), account_index)
             except GooglePhotosWebError as exc:
                 raise GoogleSignInError("Signed in, but Google Photos did not accept the session. Try again.") from exc
             with self._signin_lock:
@@ -283,13 +270,6 @@ class GooglePhotosWebService:
                 if not cancelled.is_set():
                     self._signin_state = {"status": "failed", "error": message}
 
-    def check(self) -> None:
-        """Verify the stored cookie JSON can be decrypted and used."""
-        if not self.session_path.exists():
-            raise GooglePhotosWebError("Sign in to Google Photos to connect album and Archive automation.")
-        with self._client():
-            pass
-
     def _session_readable(self) -> bool:
         if not self.session_path.exists():
             return False
@@ -299,49 +279,22 @@ class GooglePhotosWebService:
         except GooglePhotosWebError:
             return False
 
-    def import_session(self, cookies_path: Path, account_index: int = 0) -> dict:
-        self.cancel_sign_in()
-        try:
-            source = cookies_path.expanduser().resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise GooglePhotosWebError("Cookie file not found") from exc
-        if not source.is_file():
-            raise GooglePhotosWebError("Cookie path is not a file")
-        if account_index < 0 or account_index > 99:
-            raise GooglePhotosWebError("Google account index must be between 0 and 99")
-        try:
-            if source.stat().st_size > self.MAX_COOKIE_BYTES:
-                raise GooglePhotosWebError("Cookie file is too large")
-            raw = source.read_bytes()
-        except GooglePhotosWebError:
-            raise
-        except OSError as exc:
-            raise GooglePhotosWebError(f"Could not read cookie file: {exc}") from exc
-        normalized = self._normalize_cookie_export(raw)
-        if b"google.com" not in normalized.lower():
-            raise GooglePhotosWebError("Cookie file does not contain a Google browser session")
-
-        wrapper = self._verified_session(normalized, account_index)
-        with self._signin_lock:
-            self._write_session(wrapper)
-        return self.status()
-
-    def _verified_session(self, normalized: bytes, account_index: int) -> dict:
+    def _verified_session(self, cookies: bytes, account_index: int) -> dict:
         account = ""
         client_factory, _ = self._dependency()
-        with self._temporary_cookie_file(normalized) as temporary:
+        with self._temporary_cookie_file(cookies) as temporary:
             client = None
             try:
                 client = client_factory(temporary, account_index=account_index)
                 account = str(getattr(client, "global_data", {}).get("oPEP7c", "")).strip()
             except IndexError as exc:
-                raise GooglePhotosWebError("Google Photos cookie export is expired or not signed in") from exc
+                raise GooglePhotosWebError("Google Photos did not accept the sign-in") from exc
             except Exception as exc:
                 raise GooglePhotosWebError(f"Google Photos web session could not be verified: {exc}") from exc
             finally:
                 self._close_client(client)
 
-        protected = _windows_protect(normalized) if os.name == "nt" else normalized
+        protected = _windows_protect(cookies) if os.name == "nt" else cookies
         return {
             "version": 1,
             "encrypted": os.name == "nt",
@@ -351,49 +304,29 @@ class GooglePhotosWebService:
         }
 
     @staticmethod
-    def _normalize_cookie_export(raw: bytes) -> bytes:
-        stripped = raw.lstrip()
-        if not stripped.startswith((b"{", b"[")):
-            return raw
-
-        try:
-            parsed = json.loads(raw.decode("utf-8-sig"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise GooglePhotosWebError("Cookie JSON export is unreadable") from exc
-        entries = parsed.get("cookies") if isinstance(parsed, dict) else parsed
-        if not isinstance(entries, list):
-            raise GooglePhotosWebError("Cookie JSON export must contain a cookies list")
-
-        lines = ["# Netscape HTTP Cookie File", "# Converted privately by Kira; do not edit."]
-        google_entries = 0
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            domain = str(entry.get("domain") or entry.get("host") or "").strip()
-            normalized_domain = domain.casefold().lstrip(".")
-            if normalized_domain != "google.com" and not normalized_domain.endswith(".google.com"):
-                continue
-            name = str(entry.get("name") or "")
-            value = str(entry.get("value") or "")
-            path = str(entry.get("path") or "/")
-            if not name:
-                continue
-            if any(character in field for field in (domain, name, value, path) for character in "\t\r\n"):
-                raise GooglePhotosWebError("Cookie JSON export contains an unsupported field")
-            host_only = bool(entry.get("hostOnly", not domain.startswith(".")))
-            include_subdomains = "FALSE" if host_only else "TRUE"
-            secure = "TRUE" if bool(entry.get("secure")) else "FALSE"
-            expiration = 0
-            if not bool(entry.get("session")) and entry.get("expirationDate") is not None:
-                try:
-                    expiration = max(0, int(float(entry["expirationDate"])))
-                except (TypeError, ValueError, OverflowError) as exc:
-                    raise GooglePhotosWebError("Cookie JSON export has an invalid expiration") from exc
-            stored_domain = f"#HttpOnly_{domain}" if bool(entry.get("httpOnly")) else domain
-            lines.append("\t".join((stored_domain, include_subdomains, path, secure, str(expiration), name, value)))
-            google_entries += 1
-        if not google_entries:
-            raise GooglePhotosWebError("Cookie JSON export contains no Google cookies")
+    def _cookie_file(cookies: list[dict]) -> bytes:
+        """The browser's cookies as a Netscape cookie file, which is what gpwc and MozillaCookieJar read."""
+        lines = ["# Netscape HTTP Cookie File"]
+        for cookie in cookies:
+            if not cookie["name"]:
+                continue  # the file format would read the value as the name
+            domain, path = cookie["domain"], cookie.get("path") or "/"
+            fields = (domain, path, cookie["name"], cookie["value"])
+            if any(character in field for field in fields for character in "\t\r\n"):
+                raise GooglePhotosWebError("A Google cookie contains an unsupported character")
+            lines.append(
+                "\t".join(
+                    (
+                        f"#HttpOnly_{domain}" if cookie.get("httpOnly") else domain,
+                        "TRUE" if domain.startswith(".") else "FALSE",
+                        path,
+                        "TRUE" if cookie.get("secure") else "FALSE",
+                        str(0 if cookie.get("session") else max(0, int(cookie.get("expires") or 0))),
+                        cookie["name"],
+                        cookie["value"],
+                    )
+                )
+            )
         return ("\n".join(lines) + "\n").encode("utf-8")
 
     def disconnect(self) -> dict:
@@ -401,34 +334,6 @@ class GooglePhotosWebService:
             self.cancel_sign_in()
             self.session_path.unlink(missing_ok=True)
         return self.status()
-
-    def list_albums(self) -> list[dict]:
-        with self._client() as (client, payloads):
-            albums = self._list_albums(client, payloads)
-        return sorted(albums, key=lambda album: (album["title"].casefold(), album["media_key"]))
-
-    def find_remote_matches(self, hashes: list[str]) -> list[dict]:
-        requested = list(dict.fromkeys(str(value).strip() for value in hashes if str(value).strip()))
-        if not requested:
-            return []
-        if len(requested) > self.MAX_HASHES:
-            raise GooglePhotosWebError(f"Match at most {self.MAX_HASHES} local files at once")
-        matches: dict[tuple[str, str], dict] = {}
-        with self._client() as (client, payloads):
-            for start in range(0, len(requested), self.HASH_BATCH_SIZE):
-                batch = requested[start : start + self.HASH_BATCH_SIZE]
-                try:
-                    response = client.send_api_request(payloads.GetRemoteMatchesByHash(batch))
-                    items = getattr(response, "data", None) or []
-                except Exception as exc:
-                    raise GooglePhotosWebError(f"Could not match local files in Google Photos: {exc}") from exc
-                for item in items:
-                    content_hash = str(getattr(item, "hash", "") or "")
-                    media_key = str(getattr(item, "media_key", "") or "")
-                    dedup_key = str(getattr(item, "dedup_key", "") or "")
-                    if content_hash in batch and media_key and dedup_key:
-                        matches[(content_hash, media_key)] = {"content_hash": content_hash, "media_key": media_key}
-        return list(matches.values())
 
     def _read_batches(self, keys, size, request, progress=None, cancelled=None):
         """Bound parallel metadata RPCs. Each worker reuses one independent web session."""
@@ -512,18 +417,13 @@ class GooglePhotosWebService:
             return []
         with self._client() as (client, payloads):
             if client.global_data.get("oPEP7c") != account:
-                raise GooglePhotosWebError("Google Photos account changed. Check the mobile archive setting.")
-            requests = {
-                item["media_key"]: payloads.GetItemInfo(item["media_key"])
-                for pair in pairs
-                for item in (pair["old"], pair["new"])
-            }
-            responses = client.send_api_request(list(requests.values()))
-            by_id = {r.response_id: r.data for r in responses}
+                raise GooglePhotosWebError("Google Photos account changed. Check the setting for smaller mobile edits.")
+            keys = dict.fromkeys(item["media_key"] for pair in pairs for item in (pair["old"], pair["new"]))
+            details = dict(self._item_details(client, payloads.GetItemInfo, list(keys)))
 
             def visible(item):
                 key = item["media_key"]
-                info = by_id.get(requests[key].payload_id)
+                info = details[key]
                 if (
                     info
                     and info.media_key == key
@@ -914,12 +814,6 @@ class GooglePhotosWebService:
             return session
         return cached[1]
 
-    def ensure_album(self, album_title: str) -> dict:
-        """Resolve one exact album once, creating it when it does not exist."""
-        title = self._validated_album_title(album_title)
-        with self._client() as (client, payloads):
-            return self._ensure_album(client, payloads, title)
-
     @staticmethod
     def _final_members(client, payloads, album: dict) -> dict[str, str]:
         """Map content identities to album-specific item IDs, never library media IDs."""
@@ -957,7 +851,7 @@ class GooglePhotosWebService:
                     )
                 album = matches[0]
             else:
-                album = self._ensure_album(client, payloads, title, private_only=True)
+                album = self._ensure_private_album(client, payloads, title)
             managed = set(previous.get("keys", []))
             members = self._final_members(client, payloads, album)
             if not previous and members.keys() - desired.keys():
@@ -991,64 +885,32 @@ class GooglePhotosWebService:
                 "removed": len(stale),
             }
 
-    def organize(
-        self, media_keys: list[str], album_title: str, archive: bool = False, resolved_album: dict | None = None
-    ) -> dict:
-        keys = list(dict.fromkeys(str(key).strip() for key in media_keys if str(key).strip()))
+    def organize(self, media_keys: list[str], album_title: str) -> None:
+        """Add items to a private album, creating it when needed, then archive them."""
         title = self._validated_album_title(album_title)
-        if not keys:
-            raise GooglePhotosWebError("At least one Google media ID is required")
-        if len(keys) > self.MAX_MEDIA_ITEMS:
-            raise GooglePhotosWebError(f"Organize at most {self.MAX_MEDIA_ITEMS} items at once")
-
+        keys = list(dict.fromkeys(media_keys))
         with self._client() as (client, payloads):
-            album = (
-                dict(resolved_album)
-                if resolved_album
-                else self._ensure_album(client, payloads, title, private_only=archive)
-            )
-            return self._organize_with_client(client, payloads, keys, title, archive, album)
-
-    def _organize_with_client(
-        self, client: object, payloads: object, keys: list[str], title: str, archive: bool, album: dict
-    ) -> dict:
-        if not str(album.get("media_key", "")).strip():
-            raise GooglePhotosWebError("Google Photos album ID is missing")
-        if str(album.get("title", "")).strip().casefold() != title.casefold():
-            raise GooglePhotosWebError("Resolved Google Photos album does not match the requested name")
-        info = self._item_info(client, payloads, keys)
-
-        try:
-            if album.get("shared"):
-                client.send_api_request(payloads.AddItemsToExistingSharedAlbum(keys, album["media_key"]))
-            else:
-                client.send_api_request(payloads.AddItemsToExistingAlbum(keys, album["media_key"]))
-        except Exception as exc:
-            raise GooglePhotosWebError(f"Could not add media to the Google Photos album: {exc}") from exc
-
-        verified_items = self._verify_album(client, payloads, keys, album["media_key"])
-        if archive:
+            album = self._ensure_private_album(client, payloads, title)
+            items = dict(self._item_details(client, payloads.GetItemInfo, keys))
+            for key, info in items.items():
+                if not getattr(info, "dedup_key", None):
+                    raise GooglePhotosWebError(f"Google media ID is unavailable: {key}")
             try:
-                client.send_api_request(payloads.SetArchive([info[key]["dedup_key"] for key in keys]))
+                client.send_api_request(payloads.AddItemsToExistingAlbum(keys, album["media_key"]))
+            except Exception as exc:
+                raise GooglePhotosWebError(f"Could not add media to the Google Photos album: {exc}") from exc
+            self._wait_for(
+                client,
+                payloads.GetItemInfoExt,
+                keys,
+                lambda info: any(a.media_key == album["media_key"] for a in getattr(info, "albums", None) or []),
+                "Google did not confirm album membership",
+            )
+            try:
+                client.send_api_request(payloads.SetArchive([items[key].dedup_key for key in keys]))
             except Exception as exc:
                 raise GooglePhotosWebError(f"Media was added to the album, but Archive failed: {exc}") from exc
             self._verify_archive(client, payloads, keys)
-
-        return {
-            "album": {"title": title, "media_key": album["media_key"]},
-            "archived": archive,
-            "items": [
-                {
-                    "google_media_key": key,
-                    "google_dedup_key": info[key]["dedup_key"],
-                    "album_media_key": verified_items[index]["album_media_key"],
-                    "album_added": True,
-                    "archived": archive,
-                    "status": "complete",
-                }
-                for index, key in enumerate(keys)
-            ],
-        }
 
     @staticmethod
     def _validated_album_title(album_title: str) -> str:
@@ -1059,12 +921,12 @@ class GooglePhotosWebService:
             raise GooglePhotosWebError("Album name must be 500 characters or fewer")
         return title
 
-    def _ensure_album(self, client: object, payloads: object, title: str, *, private_only: bool = False) -> dict:
+    def _ensure_private_album(self, client: object, payloads: object, title: str) -> dict:
         def matching_albums():
             matches = [
                 album for album in self._list_albums(client, payloads) if album["title"].casefold() == title.casefold()
             ]
-            if private_only and matches and (len(matches) != 1 or matches[0].get("shared")):
+            if matches and (len(matches) != 1 or matches[0]["shared"]):
                 raise GooglePhotosWebError("The album name is shared or ambiguous. No items were added or archived.")
             return matches
 
@@ -1094,14 +956,11 @@ class GooglePhotosWebService:
             raise GooglePhotosWebError("Google Photos web client is not installed") from exc
         return gpwc.Client, gpwc.payloads
 
-    def _session_metadata(self) -> dict:
-        if not self.session_path.exists():
-            return {}
+    def _session_account(self) -> str | None:
         try:
-            wrapper = json.loads(self.session_path.read_text(encoding="utf-8"))
-            return {"account": wrapper.get("account"), "account_index": int(wrapper.get("account_index", 0))}
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            return {}
+            return json.loads(self.session_path.read_text(encoding="utf-8")).get("account")
+        except (OSError, ValueError, AttributeError):
+            return None
 
     def _write_session(self, wrapper: dict) -> None:
         try:
@@ -1120,11 +979,6 @@ class GooglePhotosWebService:
             raise GooglePhotosWebError("Sign in to Google Photos first")
         try:
             wrapper = json.loads(self.session_path.read_text(encoding="utf-8"))
-            if isinstance(wrapper, dict) and "data" not in wrapper and ("cookies" in wrapper or "url" in wrapper):
-                raise GooglePhotosWebError(
-                    "google-web-session.json is a cookie export, not an imported Kira session. "
-                    "Paste that file's path into Cookie export path and click Import session."
-                )
             raw = base64.b64decode(wrapper["data"])
             if wrapper.get("encrypted"):
                 if os.name != "nt":
@@ -1134,12 +988,14 @@ class GooglePhotosWebService:
         except GooglePhotosWebError:
             raise
         except Exception as exc:
-            raise GooglePhotosWebError("Stored Google Photos web session is unreadable; import it again") from exc
+            raise GooglePhotosWebError(
+                "The saved Google Photos sign-in is unreadable; click Sign in to Photos web"
+            ) from exc
 
     @staticmethod
     def _unique_cookies(raw: bytes) -> bytes:
-        # curl can round-trip a host as .photos.google.com. requests sends both
-        # spellings from older jars, which Google rejects with CookieMismatch.
+        # A sign-in saved through curl, up to 1.0.0, can also hold a host as .photos.google.com.
+        # requests sends both spellings, which Google rejects with CookieMismatch.
         lines = raw.splitlines(keepends=True)
         seen = set()
         for index in reversed(range(len(lines))):
@@ -1230,14 +1086,7 @@ class GooglePhotosWebService:
             for album in page.items:
                 title = str(album.title or "").strip()
                 if title and album.media_key:
-                    albums.append(
-                        {
-                            "media_key": str(album.media_key),
-                            "title": title,
-                            "item_count": int(album.item_count or 0),
-                            "shared": bool(album.is_shared),
-                        }
-                    )
+                    albums.append({"media_key": str(album.media_key), "title": title, "shared": bool(album.is_shared)})
             next_page = str(page.next_page_id or "")
             if not next_page:
                 return albums
@@ -1246,62 +1095,28 @@ class GooglePhotosWebService:
             seen_pages.add(next_page)
             page_id = next_page
 
-    def _item_info(self, client: object, payloads: object, media_keys: list[str]) -> dict[str, dict]:
-        result: dict[str, dict] = {}
+    def _item_details(self, client: object, payload: Callable, media_keys: list[str]) -> Iterator[tuple[str, object]]:
+        """What Google says about each item, asked in batches. None for one it left out."""
         for start in range(0, len(media_keys), self.INFO_BATCH_SIZE):
-            batch = media_keys[start : start + self.INFO_BATCH_SIZE]
-            requests = [(key, payloads.GetItemInfo(key)) for key in batch]
-            responses = client.send_api_request([payload for _, payload in requests])
-            by_id = {response.response_id: response for response in responses}
-            for key, payload in requests:
-                data = getattr(by_id.get(payload.payload_id), "data", None)
-                dedup_key = str(getattr(data, "dedup_key", "") or "")
-                if not dedup_key:
-                    raise GooglePhotosWebError(f"Google media ID is unavailable: {key}")
-                result[key] = {"dedup_key": dedup_key}
-        return result
+            requests = {key: payload(key) for key in media_keys[start : start + self.INFO_BATCH_SIZE]}
+            answers = {r.response_id: r.data for r in client.send_api_request(list(requests.values()))}
+            yield from ((key, answers.get(request.payload_id)) for key, request in requests.items())
 
-    def _verify_album(
-        self, client: object, payloads: object, media_keys: list[str], album_media_key: str
-    ) -> list[dict]:
-        remaining = list(media_keys)
+    def _wait_for(self, client: object, payload: Callable, keys: list[str], confirmed: Callable, failure: str) -> None:
+        """Google shows a change a moment after accepting it. Ask again about items it has not confirmed."""
         for attempt in range(self.VERIFY_ATTEMPTS):
-            unconfirmed: list[str] = []
-            for start in range(0, len(remaining), self.INFO_BATCH_SIZE):
-                batch = remaining[start : start + self.INFO_BATCH_SIZE]
-                requests = [(key, payloads.GetItemInfoExt(key)) for key in batch]
-                responses = client.send_api_request([payload for _, payload in requests])
-                by_id = {response.response_id: response for response in responses}
-                for key, payload in requests:
-                    data = getattr(by_id.get(payload.payload_id), "data", None)
-                    if not any(
-                        str(getattr(album, "media_key", "")) == album_media_key
-                        for album in getattr(data, "albums", []) or []
-                    ):
-                        unconfirmed.append(key)
-            if not unconfirmed:
-                return [{"album_media_key": album_media_key} for _key in media_keys]
-            remaining = unconfirmed
-            if attempt < self.VERIFY_ATTEMPTS - 1:
+            if attempt:
                 time.sleep(self.VERIFY_INTERVAL_SECONDS)
-        raise GooglePhotosWebError(f"Google did not confirm album membership: {remaining[0]}")
+            keys = [key for key, info in self._item_details(client, payload, keys) if not confirmed(info)]
+            if not keys:
+                return
+        raise GooglePhotosWebError(f"{failure}: {keys[0]}")
 
     def _verify_archive(self, client: object, payloads: object, media_keys: list[str]) -> None:
-        remaining = list(media_keys)
-        for attempt in range(self.VERIFY_ATTEMPTS):
-            unconfirmed: list[str] = []
-            for start in range(0, len(remaining), self.INFO_BATCH_SIZE):
-                batch = remaining[start : start + self.INFO_BATCH_SIZE]
-                requests = [(key, payloads.GetItemInfo(key)) for key in batch]
-                responses = client.send_api_request([payload for _, payload in requests])
-                by_id = {response.response_id: response for response in responses}
-                for key, payload in requests:
-                    data = getattr(by_id.get(payload.payload_id), "data", None)
-                    if not bool(getattr(data, "is_archived", False)):
-                        unconfirmed.append(key)
-            if not unconfirmed:
-                return
-            remaining = unconfirmed
-            if attempt < self.VERIFY_ATTEMPTS - 1:
-                time.sleep(self.VERIFY_INTERVAL_SECONDS)
-        raise GooglePhotosWebError(f"Google did not confirm Archive: {remaining[0]}")
+        self._wait_for(
+            client,
+            payloads.GetItemInfo,
+            media_keys,
+            lambda info: getattr(info, "is_archived", False),
+            "Google did not confirm Archive",
+        )

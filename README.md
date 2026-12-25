@@ -108,7 +108,7 @@ G:\Kira Library\2026\2026-07 NYC\
 ```
 
 - **Versions are never overwritten.** Each distinct edit becomes the next `_editN` file.
-- **One Final per photo.** The newest edit is the **Final** unless you pin another.
+- **One Final per photo.** The newest edit is the **Final** unless you pin another. A small Lightroom export (2048 px) never replaces a full-size edit on its own; Kira marks it **Small**.
 - **Repeat exports don't clutter the shoot.** The same export again is skipped, even with a different filename. Crops, color, and resolution changes still create a new version.
 - **Works offline.** A local cache keeps thumbnails browsable if the library drive is unplugged.
 
@@ -148,10 +148,11 @@ Edits found in shoot folders are filed first, so the same run backs them up and 
 
 On the **Mobile** page, click **Turn on mobile access**, then pair once by scanning the QR code or entering the 6-digit code. Pairing uses Apple Shortcuts, so this is an iPhone or iPad. If Windows asks about Python, that is Kira: choose **Allow** (both network kinds if it lists two). **Send to mobile** skips photos already sent unless you confirm a resend.
 
-Download Shortcuts from the **Mobile** page in Safari (open each from Downloads and tap **Add Shortcut**):
+On the **Mobile** page in Safari, get **Kira Installer** once (Downloads → **Add Shortcut**), then tap the shortcuts you need. The installer replaces older copies.
 
 | Shortcut | When | What it does |
 | --- | --- | --- |
+| **Kira Installer** | Adding and updating the others | Puts the shortcut you tapped in place of every older copy. |
 | **Kira Import** | Starting in **Lightroom** | Imports queued originals (including RAWs) into Lightroom and saves `Kira-Return.txt`. |
 | **Kira Photos** | Starting in **Apple Photos** | Saves queued camera JPEGs into Apple Photos (RAW-only items stay queued for Lightroom). |
 | **Send to Kira** | Sending finished edits back | Uploads exports from Lightroom or Apple Photos into the right shoot. Check **Recently received**. |
@@ -172,7 +173,7 @@ If the PC's Wi-Fi IP changes, run an import again or tap **Connect for uploads**
 3. **Edit transfer:** **Exact file** (required when the device's Google Photos auto-backup is on) or **Fast full-res** (re-encodes large JPEGs, keeps resolution/EXIF/ICC).
 4. Favorites, hidden photos, known Live Photos, and ambiguous matches are skipped.
 5. The shortcut previews **only the originals** before moving them to **Recently Deleted**.
-6. **Recheck previous batch results** retries skipped or cancelled items.
+6. **Retry skipped** retries skipped or cancelled items.
 
 </details>
 
@@ -207,8 +208,8 @@ Both live on the **Cloud** page and run independently.
 - **Sync Finals** adds each eligible Final to **★ All Finals** and a private **Finals · Shoot** album. Reuses exact copies already in Photos; removes superseded or rejected entries from those albums. Other albums and the timeline are left alone.
 - **Check for exact copies** matches local files against Photos by hash.
 - **Clean up** lists older edits, unedited originals that have a Final, recompressed copies, and rejected stills. **Hide selected in Google Photos** Archives them.
-- **Let the device handle Google Photos backup for mobile edits:** Save finished exports to Apple Photos with Google Photos backup on. Kira skips uploading those edits and adds them to Finals albums once exact matches appear. **Update Photos** then transfers exact JPEGs and holds unpinned exports ≤ 2048 px when the original is larger (pin a smaller crop to use it).
-- **Automatically archive smaller mobile edits:** While Kira is running and signed in to Photos web, every 10 minutes it Archives an earlier ≤ 2048 px Kira upload once the larger Final from **Update Photos** is in Google Photos.
+- **Let mobile devices upload their own edits:** Save finished exports to Apple Photos with Google Photos backup on. Kira skips uploading those edits and adds them to Finals albums once exact matches appear. **Update Photos** then transfers exact JPEGs and holds unpinned exports ≤ 2048 px when the original is larger (pin a smaller crop to use it).
+- **Hide smaller copies of mobile edits:** While Kira is running and signed in to Photos web, every 10 minutes it Archives an earlier ≤ 2048 px Kira upload once the larger Final from **Update Photos** is in Google Photos.
 
 <details>
 <summary>Google setup (<code>google-oauth-client.json</code>)</summary>

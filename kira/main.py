@@ -65,7 +65,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Kira — connects your camera, phone, PC and cloud into one photo workflow"
     )
-    parser.add_argument("--host", help="Listen on this address only, instead of turning mobile access on and off in Kira")
+    parser.add_argument(
+        "--host", help="Listen on this address only, instead of turning mobile access on and off in Kira"
+    )
     parser.add_argument("--port", type=int, default=8787, help="TCP port")
     folder = parser.add_mutually_exclusive_group()
     folder.add_argument(
@@ -107,7 +109,7 @@ def start_server(args: argparse.Namespace) -> KiraHTTPServer:
         try:
             server.set_network(True)
         except OSError as exc:
-            log.warning("A phone or tablet cannot connect: another program uses port %s (%s)", args.port, exc)
+            log.warning("Mobile devices cannot connect: another program uses port %s (%s)", args.port, exc)
     return server
 
 
