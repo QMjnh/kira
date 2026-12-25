@@ -1014,7 +1014,7 @@ class Library:
                 preview = self._raw_preview(path)
                 return visual.version_signature(preview) if preview else None
             return visual.version_signature(path)
-        except Exception:  # noqa: BLE001 - an undecodable image simply cannot be compared
+        except Exception:  # an undecodable image simply cannot be compared
             return None
 
     def _photo_signature(self, shoot: dict, photo: dict) -> tuple[int, int] | None:
@@ -2429,7 +2429,7 @@ class Library:
                     os.replace(temporary, destination)
                 except KiraError:
                     raise
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     raise KiraError(HTTPStatus.NOT_FOUND, f"No preview for {source.name}") from exc
                 finally:
                     temporary.unlink(missing_ok=True)
@@ -2474,7 +2474,7 @@ class Library:
                 os.replace(temporary, destination)
             except KiraError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - undecodable formats have no preview
+            except Exception as exc:  # undecodable formats have no preview
                 raise KiraError(HTTPStatus.NOT_FOUND, f"No preview for {source.name}") from exc
             finally:
                 temporary.unlink(missing_ok=True)

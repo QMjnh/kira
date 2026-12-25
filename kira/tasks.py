@@ -46,14 +46,14 @@ def ordered_parallel(
                 item, future = pending.pop(0)
                 try:
                     yield item, future.result(), None
-                except Exception as exc:  # noqa: BLE001 - handed to the caller to report per item
+                except Exception as exc:  # handed to the caller to report per item
                     yield item, None, exc
         finally:
             for _, future in pending:
                 if not future.cancel() and discard:
                     try:
                         discard(future.result())
-                    except Exception:  # noqa: BLE001 - the item already failed; nothing to clean up
+                    except Exception:  # the item already failed; nothing to clean up
                         pass
 
 
@@ -130,7 +130,7 @@ class TaskRunner:
             task.state = "cancelled" if task.cancelled.is_set() else "done"
         except KiraError as exc:
             task.state, task.error = "failed", exc.message
-        except Exception as exc:  # noqa: BLE001 - surfaced to the user as the task error
+        except Exception as exc:  # surfaced to the user as the task error
             task.state, task.error = "failed", str(exc) or exc.__class__.__name__
             log.exception("%s failed", task.title)
         finally:
