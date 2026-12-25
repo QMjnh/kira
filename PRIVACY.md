@@ -1,8 +1,8 @@
 # Kira Privacy Policy
 
-*Last updated: 24 December 2026*
+*Last updated: 25 December 2026*
 
-Kira is a photo workflow app that runs on your own PC. There is no Kira account and no Kira server. The developer does not receive your photos, your files, your Google data or any usage statistics.
+Kira is a photo workflow app that runs on your own PC. There is no Kira account and no Kira server. The developer does not receive your photos, your files or your Google data.
 
 ## What stays on your PC
 
@@ -12,7 +12,7 @@ Kira is a photo workflow app that runs on your own PC. There is no Kira account 
 
 ## What Kira does with Google, if you connect it
 
-Google is optional. You connect Google Drive and Google Photos separately, and Kira talks to Google directly from your PC.
+Google is optional. You connect Google Drive and Google Photos separately, and Kira talks to Google directly from your PC. Google shows the developer totals for all copies of Kira together, such as the number of requests and connected accounts. They do not show who you are or what your files contain.
 
 - **Google Drive** (`drive.file`): Kira creates and updates backup files in a folder named "Kira Library", and reads them again when you restore. It can only reach files that Kira itself created.
 - **Google Photos** (`photoslibrary.appendonly`): Kira uploads the finished photos you choose to sync. This permission does not let it see or change photos that are already there.
