@@ -129,7 +129,7 @@ G:\Kira Library\2026\2026-07 NYC\
 ```
 
 - **Versions are never overwritten.** Each distinct edit becomes the next `_editN` file.
-- **One Final per photo.** By default, the newest edit is the **Final**; you can pin any version (or unpin it) in the viewer.
+- **One Final per photo.** By default, the newest edit is the **Final**; you can pin any version (or unpin it) in the viewer. A small Lightroom export (2048 px) never replaces a full-size edit on its own. Kira marks it **Small**, and **Send to Kira** says so.
 - **Repeat exports don't clutter the shoot.** Sending the same Lightroom export again — even with a different filename or export metadata — is recognized by full-image pixel + ICC color profile comparison and skipped. Crops, color changes, and resolution changes still create a new version.
 - **Works offline.** A local cache lets you browse thumbnails even while your external library drive is unplugged.
 

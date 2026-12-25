@@ -108,6 +108,7 @@ LARGE_STREAM_CHUNK = 8 * 1024 * 1024
 MAX_VISUAL_POOL = 4000
 LOOSE_NAME_MATCH = 20
 LIVE_PAIR_SECONDS = 5
+SMALL_EXPORT = 2048  # long side of what Lightroom's plain Share sends
 
 
 def format_group(name: str) -> str:
@@ -146,6 +147,19 @@ def apple_variant(name: str) -> str:
     """'E', 'O' or 'A' for an iPhone export's edit, adjustments or archive name, else ''."""
     found = APPLE_VARIANT.match(base_stem(name))
     return found.group(2).upper() if found else ""
+
+
+def is_small_export(photo: dict, record: dict) -> bool:
+    """An edit at exactly Lightroom's small size, of a photo that has more to give. A tight crop is not one."""
+
+    def side(item: dict) -> int:
+        return max(item.get("width") or 0, item.get("height") or 0)
+
+    return (
+        record["role"] == "edit"
+        and side(record) == SMALL_EXPORT
+        and any(side(item) > SMALL_EXPORT for item in photo["files"] if item["role"] == "original")
+    )
 
 
 def _capture_seconds(value: str) -> float | None:
@@ -347,16 +361,20 @@ class Library:
 
     @staticmethod
     def effective_final(photo: dict) -> str | None:
-        """The pinned Final, otherwise the newest edit; unedited photos have none."""
+        """The pinned Final, otherwise the newest edit; unedited photos have none.
+
+        A small export never takes over from a full-size edit.
+        """
         pinned = photo.get("final")
-        latest = None
+        edits = []
         for record in photo["files"]:
             if pinned and record["name"] == pinned and record["role"] in {"original", "edit"}:
                 return pinned
             if record["role"] == "edit" and not record.get("missing"):
-                if latest is None or record.get("edit", 0) > latest.get("edit", 0):
-                    latest = record
-        return latest["name"] if latest else None
+                edits.append(record)
+        if len(edits) > 1:
+            edits.sort(key=lambda record: (not is_small_export(photo, record), record.get("edit", 0)))
+        return edits[-1]["name"] if edits else None
 
     def _edit_identity(self, path: Path, record: dict) -> str | None:
         """Cache by file content so renames, moves and offline browsing retain the comparison."""
@@ -684,6 +702,7 @@ class Library:
             "cover": self._cover(photo),
             "quick_edit": qe,
             "quick_edit_hash": quick_edit.quick_edit_hash(qe),
+            "small": [record["name"] for record in photo["files"] if is_small_export(photo, record)],
             "files": [
                 {
                     key: record.get(key)
@@ -1369,6 +1388,7 @@ class Library:
         return {
             "name": name,
             "status": status,
+            "small": is_small_export(photo, record),
             "role": role,
             "shoot_id": owner["id"],
             "photo_id": photo["id"],
