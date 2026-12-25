@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import tempfile
 import threading
 import unittest
@@ -190,10 +189,6 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.service = GooglePhotosWebService(self.root, FakeClient, FakePayloads)
-        self.cookies = self.root / "cookies.txt"
-        self.cookies.write_text(
-            "# Netscape HTTP Cookie File\n.google.com\tTRUE\t/\tTRUE\t0\tSID\tsecret-session\n", encoding="utf-8"
-        )
         FakeClient.instances.clear()
         FakeClient.include_existing_album = True
         FakeClient.duplicate_existing_album = False
@@ -204,6 +199,10 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.service.close()
         self.temp.cleanup()
+
+    def sign_in(self, account_index: int = 0) -> None:
+        cookies = self.service._cookie_file([{"domain": ".google.com", "name": "SID", "value": "secret-session"}])
+        self.service._write_session(self.service._verified_session(cookies, account_index))
 
     def test_original_download_checks_identity_type_size_and_quality(self) -> None:
         payload = b"original"
@@ -356,7 +355,7 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
             self.service._signin_thread.join(timeout=3)
         self.assertEqual(self.service.sign_in_status(), {"status": "completed"})
         self.assertTrue(self.service.status()["connected"])
-        self.assertEqual(self.service.status()["account_index"], 2)
+        self.assertEqual(self.service._load_session()[1], 2)
         self.assertNotIn("automatic-session", self.service.session_path.read_text(encoding="utf-8"))
         self.assertEqual(list(self.root.glob(".kira-google-web-*.txt")), [])
 
@@ -366,7 +365,7 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         def cookie(domain: str, name: str, value: str) -> Cookie:
             return Cookie(0, name, value, None, False, domain, True, True, "/", True, True, None, False, None, None, {})
 
-        self.service.import_session(self.cookies)
+        self.sign_in()
         before = self.service.session_path.read_text(encoding="utf-8")
         self.assertFalse(self.service._save_cookies([cookie(".google.com", "SID", "secret-session")]))
         self.assertEqual(self.service.session_path.read_text(encoding="utf-8"), before)
@@ -377,7 +376,6 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.assertIn(b"__Secure-1PSIDTS	fresh", raw)
         self.assertIn(b"SID	secret-session", raw)
         self.assertNotIn(b"foreign", raw)
-        self.assertEqual(self.service.status()["account_index"], 0)
         self.assertFalse(self.service.refresh_session(force=True))  # an injected client never calls Google
 
     def test_host_and_dotted_cookie_are_sent_only_once_per_path(self) -> None:
@@ -486,7 +484,7 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.assertFalse(self.service.session_path.exists())
 
     def test_browser_failure_leaves_existing_connection_intact(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
         stored = self.service.session_path.read_bytes()
         with (
             patch("kira.google_photos_web.find_browser", return_value="chrome.exe"),
@@ -503,71 +501,50 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(GooglePhotosWebError, "Install Google Chrome or Microsoft Edge"):
                 self.service.start_sign_in()
 
-    def test_session_import_is_verified_and_stored_without_plaintext_cookie(self) -> None:
-        status = self.service.import_session(self.cookies, account_index=1)
+    def test_session_is_verified_and_stored_without_plaintext_cookie(self) -> None:
+        self.sign_in(account_index=1)
+        status = self.service.status()
 
         self.assertTrue(status["connected"])
         self.assertEqual(status["account"], "photographer@example.com")
-        self.assertEqual(status["account_index"], 1)
         stored = self.service.session_path.read_text(encoding="utf-8")
         self.assertNotIn("secret-session", stored)
-        self.assertNotIn(str(self.cookies), stored)
         self.assertTrue(FakeClient.instances[0].session.closed)
         self.assertEqual(list(self.root.glob(".kira-google-web-*.txt")), [])
 
-    def test_json_cookie_export_is_normalized_without_persisting_plaintext(self) -> None:
-        json_export = self.root / "photos.google.com.json"
-        json_export.write_text(
-            json.dumps(
-                {
-                    "cookies": [
-                        {
-                            "domain": ".google.com",
-                            "expirationDate": 2_000_000_000,
-                            "hostOnly": False,
-                            "httpOnly": True,
-                            "name": "SID",
-                            "path": "/",
-                            "secure": True,
-                            "session": False,
-                            "value": "json-secret-session",
-                        },
-                        {"domain": ".example.com", "name": "unrelated", "path": "/", "value": "excluded-secret"},
-                    ]
-                }
-            ),
-            encoding="utf-8",
+    def test_browser_cookies_become_a_netscape_cookie_file(self) -> None:
+        cookie = {"domain": ".google.com", "name": "SID", "path": "/", "value": "x", "expires": 2_000_000_000.5}
+        raw = self.service._cookie_file(
+            [
+                {**cookie, "httpOnly": True, "secure": True, "session": False},
+                {**cookie, "domain": "photos.google.com", "session": True, "expires": -1},
+                {**cookie, "name": ""},
+            ]
         )
-
-        status = self.service.import_session(json_export)
-
-        self.assertTrue(status["connected"])
-        temporary_cookie_text = FakeClient.instances[0].cookies
-        self.assertTrue(temporary_cookie_text.startswith("# Netscape HTTP Cookie File"))
-        self.assertIn("#HttpOnly_.google.com\tTRUE\t/\tTRUE\t2000000000", temporary_cookie_text)
-        self.assertNotIn("excluded-secret", temporary_cookie_text)
-        stored = self.service.session_path.read_text(encoding="utf-8")
-        self.assertNotIn("json-secret-session", stored)
-        self.assertEqual(list(self.root.glob(".kira-google-web-*.txt")), [])
-
-    def test_list_albums_uses_encrypted_session(self) -> None:
-        self.service.import_session(self.cookies)
-        albums = self.service.list_albums()
-
-        self.assertEqual(albums, [{"media_key": "album-1", "title": "Trips", "item_count": 4, "shared": False}])
+        self.assertEqual(
+            raw.decode().splitlines(),
+            [
+                "# Netscape HTTP Cookie File",
+                "#HttpOnly_.google.com\tTRUE\t/\tTRUE\t2000000000\tSID\tx",
+                "photos.google.com\tFALSE\t/\tFALSE\t0\tSID\tx",
+            ],
+        )
+        with self.assertRaisesRegex(GooglePhotosWebError, "unsupported character"):
+            self.service._cookie_file([{**cookie, "value": "x\ty"}])
 
     def test_remote_hash_matching_is_content_based_and_batched(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
         self.service.HASH_BATCH_SIZE = 2
 
-        matches = self.service.find_remote_matches(["hash-a", "missing-b", "hash-c", "hash-a"])
+        matches = self.service.lookup_hashes(["hash-a", "missing-b", "hash-c", "hash-a"])
 
-        self.assertEqual([item["content_hash"] for item in matches], ["hash-a", "hash-c"])
-        calls = [call for call in FakeClient.instances[-1].calls if call.kind == "remote_matches"]
-        self.assertEqual([call.hashes for call in calls], [["hash-a", "missing-b"], ["hash-c"]])
+        self.assertEqual(matches["hash-a"], {"media_key": "media:hash-a", "dedup_key": "dedup:hash-a"})
+        self.assertEqual(matches.keys(), {"hash-a", "hash-c"})
+        calls = [call.hashes for client in FakeClient.instances for call in client.calls]
+        self.assertEqual(sorted(calls), [["hash-a", "missing-b"], ["hash-c"]])
 
     def test_organize_adds_to_album_then_archives_and_verifies(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
         result = self.service.organize(["media-1", "media-2", "media-1"], "Trips", archive=True)
 
         self.assertEqual(result["album"], {"title": "Trips", "media_key": "album-1"})
@@ -584,7 +561,7 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         )
 
     def test_organize_batches_metadata_reads_but_mutates_once(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
         keys = [f"media-{index}" for index in range(205)]
 
         self.service.organize(keys, "Trips", archive=True)
@@ -598,7 +575,7 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.assertEqual(sum(call.kind == "archive" for call in client.calls), 1)
 
     def test_organize_waits_for_google_read_visibility_without_repeating_mutations(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
         self.service.VERIFY_INTERVAL_SECONDS = 0
         FakeClient.membership_visibility_delay = 1
         FakeClient.archive_visibility_delay = 1
@@ -612,7 +589,7 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.assertEqual(sum(call.kind == "info_ext" for call in client.calls), 2)
 
     def test_organize_creates_missing_album_with_first_add(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
         FakeClient.include_existing_album = False
         result = self.service.organize(["media-1"], "New album", archive=False)
 
@@ -623,7 +600,7 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.assertIn("add_existing", calls)
 
     def test_import_skips_shared_or_ambiguous_albums(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
         for option in ("duplicate_existing_album", "existing_album_shared"):
             with self.subTest(option=option), patch.object(FakeClient, option, True):
                 with self.assertRaisesRegex(GooglePhotosWebError, "shared or ambiguous"):
@@ -632,16 +609,8 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
                     {"add_shared", "add_existing", "archive"} & {call.kind for call in FakeClient.instances[-1].calls}
                 )
 
-    def test_duplicate_album_titles_use_existing_album(self) -> None:
-        self.service.import_session(self.cookies)
-        FakeClient.duplicate_existing_album = True
-
-        album = self.service.ensure_album("Trips")
-
-        self.assertEqual(album["media_key"], "album-1")
-
     def test_final_album_verifies_before_pruning_only_managed_album_items(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
         previous = {"album": "album-1", "keys": ["old"]}
         result = self.service.sync_final_album("Trips", {"new": "new"}, previous, prune=True)
         client = FakeClient.instances[-1]
@@ -659,7 +628,7 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.assertFalse(any(c.kind == "remove" for c in FakeClient.instances[-1].calls))
 
     def test_final_album_refuses_shared_ambiguous_or_unrelated_album(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
         for option in ("duplicate_existing_album", "existing_album_shared"):
             with patch.object(FakeClient, option, True), self.assertRaises(GooglePhotosWebError):
                 self.service.sync_final_album("Trips", {"new": "new"}, {}, prune=True)
@@ -667,7 +636,7 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
             self.service.sync_final_album("Trips", {"new": "new"}, {}, prune=True)
 
     def test_shared_existing_album_uses_shared_add_call(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
         FakeClient.existing_album_shared = True
 
         self.service.organize(["media-1"], "Trips", archive=False)
@@ -675,19 +644,14 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.assertIn("add_shared", [call.kind for call in FakeClient.instances[-1].calls])
 
     def test_disconnect_removes_stored_session(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
         status = self.service.disconnect()
 
         self.assertFalse(status["connected"])
         self.assertFalse(self.service.session_path.exists())
 
-    def test_stored_session_metadata_contains_no_cookie_source_path(self) -> None:
-        self.service.import_session(self.cookies)
-        wrapper = json.loads(self.service.session_path.read_text(encoding="utf-8"))
-        self.assertNotIn("cookies_path", wrapper)
-
     def test_expired_session_has_clear_error(self) -> None:
-        self.service.import_session(self.cookies)
+        self.sign_in()
 
         class ExpiredClient:
             def __init__(self, *_args, **_kwargs):
@@ -695,11 +659,11 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
 
         self.service._client_factory = ExpiredClient
         with self.assertRaisesRegex(GooglePhotosWebError, "session expired"):
-            self.service.list_albums()
+            self.service.lookup_hashes(["hash"])
         # A saved but rejected session no longer counts as connected until the next sign-in.
         self.assertEqual((self.service.status()["connected"], self.service.status()["expired"]), (False, True))
         self.service._client_factory = FakeClient
-        self.service.import_session(self.cookies)
+        self.sign_in()
         self.assertEqual((self.service.status()["connected"], self.service.status()["expired"]), (True, False))
 
     def test_a_failed_regular_check_is_logged_and_does_not_stop_the_next_one(self) -> None:
@@ -721,31 +685,13 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
                 self.service._keepalive_thread.join(10)
         self.assertIn("archive check broke", logs.output[0])
 
-    def test_check_verifies_imported_cookie_json(self) -> None:
-        self.service.import_session(self.cookies)
-        self.service.check()
-
-    def test_check_reports_missing_and_unreadable_cookie_json(self) -> None:
+    def test_missing_and_unreadable_sessions_ask_for_a_new_sign_in(self) -> None:
         with self.assertRaisesRegex(GooglePhotosWebError, "Sign in to Google Photos"):
-            self.service.check()
+            self.service.lookup_hashes(["hash"])
         self.service.session_path.write_text("{broken", encoding="utf-8")
         self.assertFalse(self.service.status()["connected"])
         with self.assertRaisesRegex(GooglePhotosWebError, "unreadable"):
-            self.service.check()
-
-    def test_check_rejects_raw_cookie_export_saved_as_session(self) -> None:
-        self.service.session_path.write_text(
-            json.dumps(
-                {
-                    "url": "https://photos.google.com",
-                    "cookies": [{"domain": ".google.com", "name": "SID", "value": "x"}],
-                }
-            ),
-            encoding="utf-8",
-        )
-        self.assertFalse(self.service.status()["connected"])
-        with self.assertRaisesRegex(GooglePhotosWebError, "cookie export"):
-            self.service.check()
+            self.service.lookup_hashes(["hash"])
 
 
 class PhotosPageParsingTests(unittest.TestCase):

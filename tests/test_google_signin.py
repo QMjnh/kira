@@ -65,7 +65,7 @@ class GoogleSignInBrowserTests(unittest.TestCase):
         )
         self.assertEqual(account, 0)
         self.assertEqual(len(cookies), 1)
-        self.assertEqual(cookies[0]["expirationDate"], 2_000_000_000)
+        self.assertEqual(cookies[0]["expires"], 2_000_000_000)
 
     def test_signed_out_profile_has_no_session(self) -> None:
         self.assertIsNone(GoogleSignInBrowser.google_session([{"domain": ".google.com", "name": "CONSENT"}]))
