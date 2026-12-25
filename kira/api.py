@@ -438,7 +438,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 )
             else:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
-        except (ValueError, TypeError, json.JSONDecodeError):
+        except (ValueError, TypeError):  # bad input, or a mistake of Kira's own that only the log can show
+            log.warning("Invalid request: %s %s", method, path, exc_info=True)
             self._send_json({"error": "Invalid request"}, status=HTTPStatus.BAD_REQUEST)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True

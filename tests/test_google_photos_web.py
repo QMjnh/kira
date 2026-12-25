@@ -702,6 +702,25 @@ class GooglePhotosWebServiceTests(unittest.TestCase):
         self.service.import_session(self.cookies)
         self.assertEqual((self.service.status()["connected"], self.service.status()["expired"]), (True, False))
 
+    def test_a_failed_regular_check_is_logged_and_does_not_stop_the_next_one(self) -> None:
+        tried = threading.Event()
+        attempts = []
+
+        def fail() -> None:
+            attempts.append(1)
+            if len(attempts) == 2:
+                tried.set()
+            raise RuntimeError("archive check broke")
+
+        self.service.ROTATE_EVERY_SECONDS = 0.01
+        with patch.object(self.service, "verify_session", return_value=True):
+            with self.assertLogs("kira", "ERROR") as logs:
+                self.service.start_keepalive(fail)
+                self.assertTrue(tried.wait(10))
+                self.service._keepalive_stop.set()
+                self.service._keepalive_thread.join(10)
+        self.assertIn("archive check broke", logs.output[0])
+
     def test_check_verifies_imported_cookie_json(self) -> None:
         self.service.import_session(self.cookies)
         self.service.check()

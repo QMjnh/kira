@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from . import http_pool
 from .google_auth import GoogleError, _windows_protect, _windows_unprotect
 from .google_signin import GoogleSignInBrowser, GoogleSignInError, find_browser
+from .logs import log
 from .media import CHUNK_COPY_SIZE, atomic_json_write
 from .metadata import is_complete_video
 
@@ -133,7 +134,7 @@ class GooglePhotosWebService:
                     if self.verify_session() and on_connected and not self._keepalive_stop.is_set():
                         on_connected()
                 except Exception:
-                    pass
+                    log.exception("The regular Google Photos check failed")
                 if self._keepalive_stop.wait(self.ROTATE_EVERY_SECONDS):
                     return
 
