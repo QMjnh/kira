@@ -60,10 +60,10 @@ Kira looks for a newer version on GitHub when it starts and offers to install it
 #### 1. Install prerequisites
 
 - **[Python 3.11+](https://www.python.org/downloads/windows/)** (check **Add Python to PATH** on Windows)
-- **Pillow** (required for thumbnails, previews, Quick Edit, and visual/pixel matching):
+- Clone or download this repository, open a terminal in the folder, and install the packages Kira needs:
 
 ```powershell
-pip install pillow
+pip install -r requirements.txt
 ```
 
 *Optional extras:*
@@ -72,7 +72,7 @@ pip install pillow
 
 #### 2. Run Kira
 
-Clone or download this repository, open a terminal in the folder, and run:
+In the same folder, run:
 
 ```powershell
 .\start-kira.ps1

@@ -3,10 +3,5 @@ Source: https://github.com/xob0t/google_photos_web_client
 Commit: 651aa268d50529cb6128c8a42c9cd4ce668f2189
 Package version: 0.1
 License: MIT (see gpwc-0.1.dist-info/licenses/LICENCE)
-Runtime dependencies:
-- requests==2.32.5
-- certifi==2026.7.22
-- charset-normalizer==3.5.1
-- idna==3.18
-- urllib3==2.7.0
+Runtime dependencies: requests (see requirements.txt)
 Local change: client.parse_main_page reads the page data with re instead of lxml, so no compiled modules are needed.

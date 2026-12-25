@@ -10,8 +10,9 @@ This document is for contributors and anyone working on the code. For usage and 
 
 ### Requirements
 
-- **Python 3.11+** and **Pillow** (`pip install pillow`) — required for thumbnails, previews, Quick Edit rendering, and visual/pixel-identity matching.
-- **Vendored dependencies** live in `vendor/`, including `requests`, `urllib3`, `certifi`, `qrcode`, pinned `gpwc`, and pinned `websocket-client` (see `vendor/*-PINNED.txt`).
+- **Python 3.11+** and `pip install -r requirements.txt`: `pillow` for thumbnails, previews, Quick Edit rendering and visual/pixel-identity matching, `requests` for Google, `websocket-client` for the Photos web sign-in, and `qrcode` for pairing the iPad.
+- **`gpwc`** is vendored in `vendor/`, because it is not on PyPI and carries a local change (see `vendor/gpwc-PINNED.txt`).
+- `desktop/build.py` pins every package that ships by version and SHA-256.
 - **Optional runtime packages:**
   - `pi_heif` (or `pillow_heif`) — opens HEIC photos. Prefer `pi_heif` for anything distributed: it is decode-only, while `pillow_heif` ships the GPL x265 encoder.
   - `av` (PyAV) — extracts video frames for thumbnails and verifies recompressed Google Photos videos. Its wheels bundle GPL encoders and about 80 MB of FFmpeg, so the desktop app goes without: Windows supplies the frame (`kira/winshell.py`) and `is_complete_video` checks the file's structure.
@@ -22,6 +23,7 @@ This document is for contributors and anyone working on the code. For usage and 
 ```powershell
 git clone git@github.com:QMjnh/kira.git
 cd kira
+pip install -r requirements.txt
 .\start-kira.ps1
 ```
 
@@ -93,7 +95,7 @@ ruff format .
 | Path | Responsibility |
 | --- | --- |
 | `server.py` | Entry-point shim running `kira.main.main()`. |
-| `kira/__init__.py` | Prepends `vendor/` to `sys.path`; defines `APP_NAME` and `APP_VERSION`. |
+| `kira/__init__.py` | Prepends `vendor/` (`gpwc`) to `sys.path`; defines `APP_NAME` and `APP_VERSION`. |
 | `kira/main.py` | CLI flags, already-running check, `WriterLease` acquisition, server lifecycle, and restart on an adopted working folder. |
 | `kira/paths.py` | Program folder, the installed app's working folder, and adopting an older copy's. |
 | `kira/logs.py` | `log`, written to the console and a rotating `kira.log` (problems and milestones only). |
@@ -115,8 +117,8 @@ ruff format .
 | `kira/sources.py` | Finding memory cards; Local drives browser: parallel hashing of external folders/cards, cross-drive duplicate detection, `_trash` duplicate shortcuts on cards, moving library-duplicate files on the library drive into library trash. |
 | `kira/google_auth.py` | OAuth for Drive (`drive.file`) and Photos (append-only), consented to one at a time and kept in one DPAPI-encrypted token; retry helpers. |
 | `kira/google_photos_web.py` | Unofficial Google Photos web client wrapper (`gpwc`): library listing, item details, hash lookups, album reconciliation, and Archive. |
-| `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
-| `kira/http_pool.py` | Shared HTTP sessions (vendored `requests`) and a bounded-RAM multi-stream `Range` downloader. |
+| `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
+| `kira/http_pool.py` | Shared HTTP sessions (`requests`) and a bounded-RAM multi-stream `Range` downloader. |
 | `kira/winshell.py` | Windows calls through `ctypes`: COM helpers for shortcuts, File Explorer's video frames, listing drives, and keeping the PC awake during tasks and iPad transfers. |
 | `kira/tasks.py` | Background task runner with progress, cancellation, and `ordered_parallel` worker helper. |
 
@@ -201,7 +203,7 @@ All Shortcut endpoints use path-scoped HMAC tokens derived from the paired devic
 
 ### HTTP transport (`kira/http_pool.py`)
 
-- Each thread keeps one vendored `requests` session, so its HTTP/1.1 connections stay open between requests.
+- Each thread keeps one `requests` session, so its HTTP/1.1 connections stay open between requests.
 - Large downloads (> 6 MB) use a bounded-RAM, sequential-write 6-stream HTTP `Range` downloader.
 
 ---
@@ -222,7 +224,7 @@ Everything that needs the web session is an experimental extra: `photos_web` in 
 
 `POST /api/google/web-signin` starts a background sign-in (`GET` polls status, `DELETE` cancels); all three require desktop loopback auth. Kira launches installed Chrome or Edge with a fresh temporary profile. The user completes Google's login/MFA directly and closes the window, which has no DevTools port. Kira then opens the profile headless on an ephemeral loopback DevTools port, extracts only Google-domain cookies via CDP, verifies them with `gpwc`, encrypts and saves the session, and closes/deletes the temporary browser profile. Failed or cancelled sign-ins never overwrite an existing session; sign-in expires after 15 minutes.
 
-*Why this approach:* Google's [Library API changes](https://developers.google.com/photos/support/updates) restrict official API access to app-created items, Windows Chrome [App-Bound Encryption](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html) prevents reading the default profile's cookie DB, and Chrome [requires a separate profile for remote debugging](https://developer.chrome.com/blog/remote-debugging-port). Following the browser-login pattern from [gphotohandler](https://github.com/hensenx/gphotohandler) with vendored `websocket-client` avoids bundling Playwright/Chromium while keeping the everyday profile untouched.
+*Why this approach:* Google's [Library API changes](https://developers.google.com/photos/support/updates) restrict official API access to app-created items, Windows Chrome [App-Bound Encryption](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html) prevents reading the default profile's cookie DB, and Chrome [requires a separate profile for remote debugging](https://developer.chrome.com/blog/remote-debugging-port). Following the browser-login pattern from [gphotohandler](https://github.com/hensenx/gphotohandler) with `websocket-client` avoids bundling Playwright/Chromium while keeping the everyday profile untouched.
 
 ---
 

@@ -1,0 +1,5 @@
+# What Kira needs to run from source. The versions that ship are pinned in desktop/build.py.
+pillow
+requests>=2.32
+qrcode>=8
+websocket-client>=1.5

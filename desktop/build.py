@@ -29,10 +29,17 @@ PYTHON = (
     "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
     "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964",
 )
-# Pillow reads and writes images; pi-heif opens iPhone photos.
+# requirements.txt and what those packages need, plus pi-heif, which opens iPhone photos.
 WHEELS = {
     "pillow-13.0.0-cp314-cp314-win_amd64.whl": "f7cbb7a64e7ec664775195e4f81923bc8a93d9451b963f844e59118f63147a7a",
     "pi_heif-1.4.0-cp314-cp314-win_amd64.whl": "743b971b9c0d35be8435702443596e3e9280084e68fc8d5c4de4b31fb12a1417",
+    "requests-2.32.5-py3-none-any.whl": "2462f94637a34fd532264295e186976db0f5d453d1cdd31473c85a6a161affb6",
+    "certifi-2026.7.22-py3-none-any.whl": "62f22742b58a1a33014a2b6b706588a8d7e2a88ae7bd1a6ebe8c992928483775",
+    "charset_normalizer-3.5.1-py3-none-any.whl": "6df0ec430f9a831772c23ca5a224cba36517a58a84bb32c32bb59a9fa67c47f6",
+    "idna-3.18-py3-none-any.whl": "7f952cbe720b688055e3f87de14f5c3e5fdaa8bc3928985c4077ca689de849a2",
+    "urllib3-2.7.0-py3-none-any.whl": "9fb4c81ebbb1ce9531cce37674bbc6f1360472bc18ca9a553ede278ef7276897",
+    "qrcode-8.2-py3-none-any.whl": "16e64e0716c14960108e85d853062c9e8bba5ca8252c0b4d0231b9df4060ff4f",
+    "websocket_client-1.9.2-py3-none-any.whl": "e1a673830a9c7bfa47b1cd3d5e4178f4c9651d80a4eab02c9c23a1c3ec6250ce",
 }
 INNO_SETUP = (
     "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe",
@@ -62,6 +69,7 @@ UNUSED_STDLIB = (
 ).split()
 UNUSED_PACKAGES = (
     "PIL/_avif.* PIL/_imagingft.* PIL/_imagingmorph.* PIL/_imagingtk.* PIL/ImageFont.py PIL/ImageTk.py PIL/*.pyi"
+    " qrcode/tests/*.py websocket/tests/*.py websocket/tests/data/*"
 ).split()
 
 
@@ -86,11 +94,11 @@ def download_wheel(name: str, sha256: str) -> Path:
     """PyPI's file addresses contain a hash of their own, so pip looks them up."""
     if not (DOWNLOADS / name).exists():
         print(f"Downloading {name}")
-        project, version, _, abi, platform = name.removesuffix(".whl").split("-")
+        project, version, python, abi, platform = name.removesuffix(".whl").split("-")
         run(
             [sys.executable, "-m", "pip", "download", f"{project}=={version}", "--no-deps", "--quiet"]
-            + ["--disable-pip-version-check", "--only-binary=:all:", "--implementation=cp", f"--abi={abi}"]
-            + [f"--python-version={abi[2:]}", f"--platform={platform}", f"--dest={DOWNLOADS}"]
+            + ["--disable-pip-version-check", "--only-binary=:all:", f"--implementation={python[:2]}", f"--abi={abi}"]
+            + ["--python-version=314", f"--platform={platform}", f"--dest={DOWNLOADS}"]
         )
     return verified(DOWNLOADS / name, sha256)
 
@@ -104,8 +112,7 @@ def add_app() -> None:
         source, target = REPO / name, FILES / "app" / name
         target.parent.mkdir(parents=True, exist_ok=True)
         if source.is_dir():
-            # vendor/ has a few modules compiled for another Python, which has their plain versions too.
-            shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyd"))
+            shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
         else:
             shutil.copyfile(source, target)
 
