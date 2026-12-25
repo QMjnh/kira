@@ -1245,14 +1245,14 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._start("photos-cleanup-plan", "Find copies to hide in Google Photos", self.app.photos.cleanup_plan)
 
     def _h_cleanup_get(self, params: dict, query: dict) -> None:
-        self._send_json(json.loads(self.app.library.state.get("gphotos_cleanup_plan") or '{"items": []}'))
+        self._send_json(self.app.photos.cleanup_saved())
 
     def _h_cleanup_apply(self, params: dict, query: dict) -> None:
         keys = _string_list(self._read_json(), "media_keys")
         photos = self.app.photos
         self._send_json(
             self.app.tasks.start(
-                "photos-cleanup", "Hide copies in Google Photos", lambda task: photos.cleanup_apply(keys, task)
+                "photos-cleanup", "Tidy up Google Photos", lambda task: photos.cleanup_apply(keys, task)
             ),
             status=HTTPStatus.ACCEPTED,
         )

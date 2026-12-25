@@ -110,7 +110,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 | **iPad editing over Wi-Fi** | Pair via QR code or 6-digit code. Send keepers to **Lightroom** or **Apple Photos** with ready-made Shortcuts, upload finished edits straight back, and use **Kira Cleanup** to swap Photos originals for finished edits in one batch. |
 | **Local drives browser** | Inspect SD cards or folders without importing. Hash files to find duplicates across a drive, write `_trash` duplicate shortcuts on cards, or move library-duplicate files on the library drive into library trash. |
 | **Google Drive backup** | Verified per-shoot ZIPs containing each **Final** and its matching unedited JPEG, updated in place, with one-click **Restore missing files** and optional **SD card ZIP backup**. |
-| **Google Photos sync & clean-up** | Publish Finals to **★ All Finals** and private **Finals · Shoot** albums, reuse exact copies already in Photos, and review/Archive old edits, superseded originals, and rejects. |
+| **Google Photos sync & clean-up** | Publish Finals to **★ All Finals** and private **Finals · Shoot** albums, reuse exact copies already in Photos, and tidy away old edits, superseded originals, and rejects. |
 
 ---
 
@@ -224,7 +224,10 @@ Without **More with Google Photos**, Kira only uploads your Finals to your timel
 
 - **Sync Finals:** Adds each eligible photo's Final to **★ All Finals** and a private **Finals · Shoot** album. Skips rejects, RAWs, videos, and phone originals. Reuses exact copies already in Google Photos (zero duplicate uploads) and removes superseded or rejected entries from managed Finals albums on the next sync. Ordinary albums and your main timeline are never modified by sync.
 - **Check for exact copies:** Matches phone photos, edits, and Google Photos imports against Google Photos by hash (independent of Drive ZIP selection).
-- **Clean up:** Lists older edits, unedited originals that have a Final, recompressed copies, and rejected stills that exist in Google Photos. Review, tick what you want, and click **Hide selected in Google Photos** to **Archive** them (nothing is ever trashed).
+- **Clean up:** Leaves the Final as the only version in your timeline. **Find copies** lists what else is there and where it goes; untick what you want to keep, then click **Tidy up**. Kira checks everything again first and skips favorites and photos whose Final isn't visible in Google Photos.
+  - **Trash:** older edits that Kira uploaded from this PC. You can restore them in Google Photos for 30 days, and Kira keeps its own copy.
+  - **Archive:** originals, recompressed copies, anything saved to your iPad with **Update Photos**, and anything a phone backed up. Google also deletes a trashed photo from the phone it came from, so Kira never trashes these.
+  - **Rejects album:** photos you rejected, archived as well.
 - **Let mobile devices upload their own edits *(optional)*:** Keeps a single uploader for iPad edits in the current library. Save finished exports to Apple Photos with Google Photos backup enabled; Kira skips uploading iPad edits itself (including pinned ones) and adds them to private Finals albums once exact matches appear in Google Photos. In this mode, **Update Photos** transfers exact JPEGs and holds unpinned exports ≤ 2048 px when the original is larger than 2048 px (pin a smaller crop if you want to use it).
 - **Hide smaller copies of mobile edits *(optional)*:** While Kira is running and signed in to Photos web, checks every 10 minutes for larger matching Finals saved via **Update Photos**. Once both versions appear in Google Photos, Kira archives the earlier ≤ 2048 px Kira upload while leaving originals, favorites, and different edits untouched.
 

@@ -73,15 +73,30 @@ class FakeWeb:
 
     def __init__(self) -> None:
         self.held: dict[str, dict] = {}
+        self.states: dict[str, dict] = {}
         self.archived: list[str] = []
+        self.trashed: list[str] = []
         self.albums: dict[str, list[str]] = {}
 
-    def hold(self, path: Path) -> None:
+    def hold(self, path: Path, **state: bool) -> str:
         value = google_hash_of(path)
         self.held[value] = {"media_key": f"m-{len(self.held)}", "dedup_key": f"d-{len(self.held)}"}
+        self.states[self.held[value]["media_key"]] = state
+        return self.held[value]["media_key"]
 
     def lookup_hashes(self, hashes: list[str]) -> dict[str, dict]:
         return {value: self.held[value] for value in hashes if value in self.held}
+
+    def cleanup_states(self, items: list[dict]) -> dict[str, dict]:
+        usual = {"favorite": False, "original_quality": True, "app_upload": False, "shared": False}
+        return {
+            key: {**usual, **self.states.get(key, {}), "archived": key in self.archived}
+            for key in (item["media_key"] for item in items)
+            if key not in self.trashed
+        }
+
+    def trash(self, items: list[dict]) -> None:
+        self.trashed += [item["media_key"] for item in items]
 
     def archive(self, items: list[dict]) -> list[str]:
         self.archived += [item["media_key"] for item in items]
@@ -828,16 +843,86 @@ class LibraryWorkflowTest(unittest.TestCase):
         # A list from before a newer edit arrived must not hide them either.
         third = edit(60)
         keys = [item["media_key"] for item in items]
-        with self.assertRaisesRegex(KiraError, "not in Google Photos yet"):
+        with self.assertRaisesRegex(KiraError, "Find copies again"):
             photos.cleanup_apply(keys)
         self.assertEqual(fake.archived, [])
         fake.hold(third)
-        self.assertEqual(photos.cleanup_apply(keys)["archived"], 2)
+        self.assertEqual(photos.cleanup_apply(keys), {"trash": 0, "archive": 2, "reject": 0})
 
         # A rejected photo has no Final to wait for.
         photo_id = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]["id"]
         self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [photo_id], "rejected": True})
         self.assertTrue(photos.cleanup_plan()["items"])
+
+    def test_tidy_up_only_trashes_what_no_phone_holds(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Shot.JPG", taken=taken)
+        make_photo(self.card / "Miss.JPG", taken="2026:07:01 11:00:00", seed=3)
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        library, photos, fake = self.app.library, self.app.photos, FakeWeb()
+        photos.web = fake
+        state = library.state
+        folder = self.library_root / "2026" / "Trip"
+        by_stem = {photo["stem"]: photo for photo in library.shoots[shoot_id]["photos"].values()}
+
+        def edit(tint: int, *, uploaded: bool = True, **google: bool) -> str:
+            export = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", tint=tint)
+            name = self.request("POST", "/api/ipad/receive?name=x.jpg", raw=export.read_bytes())["file"]
+            digest = hashlib.sha256((folder / name).read_bytes()).hexdigest()
+            if uploaded:
+                state.execute("INSERT INTO gphotos_uploads VALUES (?,'id',NULL,'now')", (digest,))
+            return fake.hold(folder / name, app_upload=uploaded, **google), digest
+
+        ours, ours_sha = edit(10)
+        on_ipad, on_ipad_sha = edit(20)
+        state.execute("INSERT INTO ipad_replacements VALUES ('item',?,'verified',1)", (on_ipad_sha,))
+        shared, _ = edit(30, shared=True)
+        favorite, _ = edit(40, favorite=True)
+        from_phone, _ = edit(50, uploaded=False)
+        final, _ = edit(60, uploaded=False)
+        self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [by_stem["Miss"]["id"]], "rejected": True})
+        miss = fake.hold(folder / "_rejects" / "Miss.JPG")
+
+        # Google's file search never returns a photo it compressed. The last scan still lists it.
+        original = google_hash_of(folder / "Shot.JPG")
+        state.execute(
+            """INSERT INTO gp_items (media_key, dedup_key, thumbnail_url, width, height, video, archived, owned, seen_at)
+               VALUES ('m-small',?,'',640,480,0,0,1,'now')""",
+            (dedup_key_of(original),),
+        )
+
+        def actions() -> dict[str, str]:
+            return {item["media_key"]: item["action"] for item in photos.cleanup_plan()["items"]}
+
+        # With the Final itself archived, every other version is all the timeline has.
+        fake.archived = [final]
+        self.assertEqual(actions(), {miss: "reject"})
+        fake.archived = []
+        # A compressed Final is no reason to give up a better file.
+        fake.states[final]["original_quality"] = False
+        self.assertEqual(actions()[ours], "archive")
+        fake.states[final]["original_quality"] = True
+        expected = {ours: "trash", on_ipad: "archive", shared: "archive", from_phone: "archive", "m-small": "archive"}
+        self.assertEqual(actions(), {**expected, miss: "reject"})
+
+        # Saved to the iPad after the list was made: the trash would reach the iPad too.
+        state.execute("INSERT INTO ipad_replacements VALUES ('item',?,'verified',1)", (ours_sha,))
+        with self.assertRaisesRegex(KiraError, "Find copies again"):
+            photos.cleanup_apply([ours])
+        self.assertEqual((fake.trashed, fake.archived), ([], []))
+        state.execute("DELETE FROM ipad_replacements WHERE edit_sha=?", (ours_sha,))
+
+        everything = [item["media_key"] for item in self.request("GET", "/api/photos/cleanup")["items"]]
+        done = self.wait(self.request("POST", "/api/photos/cleanup/apply", {"media_keys": everything}))
+        self.assertEqual(done["result"], {"trash": 1, "archive": 4, "reject": 1})
+        self.assertEqual((fake.trashed, fake.albums), ([ours], {"Rejects": [miss]}))
+        self.assertEqual(set(fake.archived), {on_ipad, shared, from_phone, "m-small", miss})
+        self.assertEqual(self.request("GET", "/api/photos/cleanup")["items"], [])
+        self.assertEqual(actions(), {})
+        self.assertNotIn(favorite, fake.archived)
+        # Chosen as the Final again later, the trashed edit has to be uploaded again.
+        self.assertFalse(state.execute("SELECT 1 FROM gphotos_uploads WHERE sha256=?", (ours_sha,)))
 
     def test_ipad_auto_backup_keeps_one_uploader_in_both_orders(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
