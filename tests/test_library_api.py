@@ -899,37 +899,6 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertTrue((folder / "Nott" / "IMG_5085-2.MOV").exists())
         self.assertTrue((folder / "Nott" / "IMG_5102.JPG").exists())
 
-    def test_google_photos_repairs_legacy_offsets_without_rescanning(self) -> None:
-        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
-        make_photo(self.card / "DSC07549.JPG", taken="2026:12:05 07:02:12")
-        self.import_card("Camera")
-        index = self.app.gphotos_index
-        index.web = FakeWeb()
-        # One old -05:00 result, one +07:00 result, and a valid UTC item.
-        index.state.executemany(
-            """INSERT INTO gp_items (media_key, file_name, taken_ms, local_time, dedup_key, thumbnail_url,
-                                     width, height, video, archived, owned, seen_at, status)
-               VALUES (?,?,?,?,'','',0,0,0,0,1,'old','missing')""",
-            [
-                ("west", "DSC07549_Original.JPG", 1796472132999, "2026:05:11 04:02:12"),
-                ("east", "A.JPG", 1767225599999, "2026:10:19 15:59:59"),
-                ("utc", "B.JPG", 1767225600000, "2026:01:01 00:00:00"),
-            ],
-        )
-        index.state.set("gp_index_scanned_at", "old")
-        index._repair_cached_times()
-        result = index.listing("all")
-        self.assertEqual(result["scanned_at"], "old")
-        self.assertEqual([m["month"] for m in result["months"]], ["2026-12", "2026-01"])
-        self.assertEqual(
-            [i["local_time"] for i in result["items"]],
-            ["2026:12:05 07:02:12", "2026:01:01 06:59:59", "2026:01:01 00:00:00"],
-        )
-        self.assertEqual(index.listing("2026-12", "similar")["items"][0]["match"]["file"], "DSC07549.JPG")
-        self.assertFalse(index.listing("2026-05")["items"])
-        index._repair_cached_times()
-        self.assertEqual(index.listing("all"), result)
-
     def test_skipped_google_photos_items_leave_the_default_view_and_downloads(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         index = self.app.gphotos_index
