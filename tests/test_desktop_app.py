@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import http.client
+import importlib.util
 import json
 import os
 import shutil
@@ -201,6 +202,46 @@ class WorkingFolderTest(TempFolderTest):
             self.assertEqual(GoogleAuth(data, program)._client()["client_id"], "data")
             (data / paths.CLIENT_FILE).unlink()
             self.assertEqual(GoogleAuth(data, program)._client()["client_id"], "program")
+
+
+class BuiltInGoogleClientTest(TempFolderTest):
+    """The installer brings Kira's own Google client, so nobody has to make one."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        spec = importlib.util.spec_from_file_location("kira_build", APP_ROOT / "desktop" / "build.py")
+        self.build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.build)
+        self.program = self.temp / "Kira" / "app"
+        self.program.mkdir(parents=True)
+        for change in (
+            patch.object(self.build, "FILES", self.temp / "Kira"),
+            patch.object(self.build, "REPO", self.temp),
+            patch.dict(os.environ, {"GOOGLE_OAUTH_CLIENT": "", "KIRA_GOOGLE_CLIENT_ID": ""}),
+        ):
+            change.start()
+            self.addCleanup(change.stop)
+
+    def test_people_can_connect_without_a_file_of_their_own(self) -> None:
+        google = {"client_id": "kira", "client_secret": "public", "project_id": "private-name"}
+        os.environ["GOOGLE_OAUTH_CLIENT"] = json.dumps({"installed": google})
+        self.build.add_google_client(required=True)
+        auth = GoogleAuth(self.temp / "data", self.program)
+        self.assertEqual(auth._client(), {"client_id": "kira", "client_secret": "public"})
+        self.assertIn("client_id=kira&", auth.start("http://127.0.0.1:8787/", "drive"))
+        self.assertNotIn("private-name", (self.program / paths.CLIENT_FILE).read_text(encoding="utf-8"))
+
+    def test_a_release_is_never_built_without_it(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "needs Kira's Google client"):
+            self.build.add_google_client(required=True)
+        self.build.add_google_client(required=False)
+        self.assertEqual(list(self.program.iterdir()), [])
+
+    def test_refuses_anything_but_a_desktop_client(self) -> None:
+        for wrong in ("not json", "[]", '{"web": {"client_id": "a", "client_secret": "b"}}', '{"installed": {}}'):
+            os.environ["GOOGLE_OAUTH_CLIENT"] = wrong
+            with self.assertRaisesRegex(SystemExit, "Desktop app client"):
+                self.build.add_google_client(required=False)
 
 
 @unittest.skipUnless(os.name == "nt", "one port cannot be open to this PC and the network separately elsewhere")
