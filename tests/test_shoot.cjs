@@ -1,7 +1,7 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  filterPhotos, adjacentPhoto, triageChange, viewablePhotoFiles, defaultPhotoVersion, canQuickEditFile, finalButtonState,
+  driveGroups, filterPhotos, adjacentPhoto, triageChange, viewablePhotoFiles, defaultPhotoVersion, canQuickEditFile, finalButtonState,
   shootNameFor,
 } = require('../web/shoot.js');
 
@@ -64,4 +64,29 @@ test('a new shoot is named after the days it was taken', () => {
   assert.equal(shootNameFor('2026-12-20', '2026-12-24'), '2026-12');
   assert.equal(shootNameFor('2025-12-31', '2026-01-02'), '2025-12 to 2026-01');
   assert.equal(shootNameFor(null, null), '');
+});
+
+test('a drive shows one card per capture, not one per folder', () => {
+  const file = (folder, name, kind, extra = {}) => ({folder, name, kind, size: 10, checked: true, library: null, ...extra});
+  const library = {shoot_name: 'Trip'};
+  const groups = driveGroups([
+    file('DCIM', 'IMG_1.HEIC', 'photo', {library}),
+    file('DCIM', 'IMG_1.MOV', 'video', {library}),
+    file('DCIM', 'IMG_1.AAE', 'sidecar'),
+    file('DCIM', 'IMG_2.CR3', 'photo'),
+    file('DCIM', 'img_2.JPG', 'photo'),
+    file('DCIM', 'CLIP.MP4', 'video'),
+    file('Backup', 'IMG_1.HEIC', 'photo', {duplicate_of: 'DCIM/IMG_1.HEIC'}),
+    file(undefined, 'IMG_1.HEIC', 'photo'),
+  ]);
+  assert.deepEqual(groups.map((group) => [group.folder, group.stem, group.files.length]), [
+    ['DCIM', 'IMG_1', 3], ['DCIM', 'IMG_2', 2], ['DCIM', 'CLIP', 1], ['Backup', 'IMG_1', 1], ['', 'IMG_1', 1],
+  ]);
+  const [live, both, clip, copy] = groups;
+  assert.equal(live.cover.name, 'IMG_1.HEIC');
+  assert.deepEqual([live.missing.length, live.inLibrary.length, live.size], [0, 2, 30]);
+  assert.equal(both.cover.name, 'img_2.JPG');
+  assert.equal(both.missing.length, 2);
+  assert.equal(clip.video, true);
+  assert.equal(copy.duplicates.length, 1);
 });
