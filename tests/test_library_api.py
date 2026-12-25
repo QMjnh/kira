@@ -801,6 +801,42 @@ class LibraryWorkflowTest(unittest.TestCase):
         edit = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", size=(2048, 1365), tint=20)
         self.assertFalse(self.request("POST", "/api/ipad/receive?name=x.jpg", raw=edit.read_bytes())["small"])
 
+    def test_clean_up_waits_until_google_photos_has_the_final(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Shot.JPG", taken=taken)
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        photos, fake = self.app.photos, FakeWeb()
+        photos.web = fake
+        folder = self.library_root / "2026" / "Trip"
+
+        def edit(tint: int) -> Path:
+            export = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", tint=tint)
+            return folder / self.request("POST", "/api/ipad/receive?name=x.jpg", raw=export.read_bytes())["file"]
+
+        fake.hold(folder / "Shot.JPG")
+        fake.hold(edit(20))
+        second = edit(40)
+        # The first edit is the only one Google Photos shows, so hiding it would leave the photo without any.
+        self.assertEqual(photos.cleanup_plan()["items"], [])
+        fake.hold(second)
+        items = photos.cleanup_plan()["items"]
+        self.assertEqual({item["name"] for item in items}, {"Shot.JPG", "Shot_edit1.jpg"})
+
+        # A list from before a newer edit arrived must not hide them either.
+        third = edit(60)
+        keys = [item["media_key"] for item in items]
+        with self.assertRaisesRegex(KiraError, "not in Google Photos yet"):
+            photos.cleanup_apply(keys)
+        self.assertEqual(fake.archived, [])
+        fake.hold(third)
+        self.assertEqual(photos.cleanup_apply(keys)["archived"], 2)
+
+        # A rejected photo has no Final to wait for.
+        photo_id = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]["id"]
+        self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [photo_id], "rejected": True})
+        self.assertTrue(photos.cleanup_plan()["items"])
+
     def test_ipad_auto_backup_keeps_one_uploader_in_both_orders(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         taken = "2026:07:01 10:00:00"
