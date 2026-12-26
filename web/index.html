@@ -96,6 +96,7 @@
           </div>
           <div class="row desktop-only">
             <button id="empty-trash" class="quiet-button hidden" type="button">Empty trash</button>
+            <button id="open-previews" class="quiet-button" type="button">Saved previews</button>
             <button id="new-shoot" class="quiet-button" type="button">New shoot</button>
             <a class="quiet-button link-button" href="#sync/check" title="Check your shoot folders, cards, mobile, Google Drive and Google Photos">Check everything</a>
             <a class="primary-button link-button" href="#import">Import photos</a>
@@ -109,7 +110,7 @@
             <li data-step="cloud"><a href="#cloud">Back up to Google</a> <span class="muted small-text">Optional</span></li>
           </ol>
         </div>
-        <p id="library-offline" class="notice warn hidden">The library drive is not connected. You can only browse previews.</p>
+        <p id="library-offline" class="notice warn hidden">The library drive is not connected. Connect it to see previews.</p>
         <div id="shoot-grid" class="shoot-grid"></div>
         <p id="library-empty" class="empty hidden">No shoots yet. <a href="#import">Import photos</a> from a memory card or any folder to start.</p>
       </section>
@@ -623,6 +624,16 @@
         </div>
         <button id="move-confirm" class="primary-button" type="submit">Move</button>
       </form>
+    </dialog>
+
+    <!-- Preview caches on the library drive -->
+    <dialog id="previews-dialog" class="browse-dialog" aria-labelledby="previews-title">
+      <div class="stack">
+        <div class="row spread"><h2 id="previews-title">Saved previews</h2><button class="quiet-button small" type="button" data-close>Close</button></div>
+        <code id="previews-path"></code>
+        <p id="previews-offline" class="notice warn hidden">The library drive is not connected.</p>
+        <ul id="previews-list" class="previews-list"></ul>
+      </div>
     </dialog>
 
     <!-- Folder browser -->

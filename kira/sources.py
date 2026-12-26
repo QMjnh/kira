@@ -17,6 +17,7 @@ import json
 import os
 import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime
 from http import HTTPStatus
@@ -35,6 +36,7 @@ LINKS_DIR = "_trash"
 LINKS_NOTE = "DUPLICATES.txt"
 OUTSIDE_DIR = "Outside the library"
 WHY_NOTE = "WHY.txt"
+TILES_IN_MEMORY = 1000  # some 30 MB
 
 
 def camera_cards() -> list[dict]:
@@ -116,6 +118,7 @@ class SourceBrowser:
         self.state = library.state
         self.lock = threading.RLock()
         self._groups: dict[str, list[dict]] = {}
+        self._tiles: OrderedDict[str, bytes] = OrderedDict()
 
     # -- Hashes ---------------------------------------------------------------------
 
@@ -361,7 +364,8 @@ class SourceBrowser:
             },
         }
 
-    def preview(self, value: str, requested_size: int) -> Path:
+    def preview(self, value: str, requested_size: int) -> bytes:
+        """A JPEG preview of any file. Nothing is saved: most of a card is looked at once, before its import."""
         path = Path(value)
         if not path.is_file():
             raise KiraError(HTTPStatus.NOT_FOUND, "File not found")
@@ -370,9 +374,17 @@ class SourceBrowser:
         row = rows.get(str(path))
         if row and (row["size"], row["mtime_ns"]) == (info.st_size, info.st_mtime_ns):
             digest = row["sha256"]
-        else:  # not hashed yet: key the cached preview by name, size and time instead
+        else:  # not hashed yet: tell the previews apart by name, size and time instead
             digest = uuid.uuid5(uuid.NAMESPACE_URL, f"{path}|{info.st_size}|{info.st_mtime_ns}").hex
-        return self.library._preview_of(path, digest, requested_size)
+        if requested_size > 640:
+            return self.library._preview_of(path, digest, requested_size, keep=False)
+        tile = self._tiles.get(digest) or self.library._preview_of(path, digest, requested_size, keep=False)
+        with self.lock:
+            self._tiles[digest] = tile
+            self._tiles.move_to_end(digest)
+            if len(self._tiles) > TILES_IN_MEMORY:
+                self._tiles.popitem(last=False)
+        return tile
 
     # -- Clean-up: shortcuts on another drive ------------------------------------------
 

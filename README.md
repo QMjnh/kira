@@ -110,7 +110,8 @@ G:\Kira Library\2026\2026-07 NYC\
 - **Versions are never overwritten.** Each distinct edit becomes the next `_editN` file.
 - **One Final per photo.** The newest edit is the **Final** unless you pin another. A small Lightroom export (2048 px) never replaces a full-size edit on its own; Kira marks it **Small**.
 - **Repeat exports don't clutter the shoot.** The same export again is skipped, even with a different filename. Crops, color, and resolution changes still create a new version.
-- **Works offline.** A local cache keeps thumbnails browsable if the library drive is unplugged.
+- **Unplugged drives.** Kira still lists every shoot and photo while the library drive is unplugged. Previews are on that drive and come back with it.
+- **Previews stay next to the library**, for `G:\photos` in `G:\Kira Cache`. Kira makes missing grid tiles while the drive is idle. **Library → Saved previews** shows how much space they take and lets you clear, rebuild or stop saving each kind.
 
 ---
 
