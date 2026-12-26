@@ -1629,6 +1629,20 @@ class Library:
     def _source_files(self, source: Path) -> list[Path]:
         return sorted(map(Path, self._source_entries(source)), key=self._source_order)
 
+    def _remembered(self, source: Path, files: dict[str, tuple[int, int]]) -> dict[str, str]:
+        """The digests an earlier scan or import found, for the files that still have the same size and time."""
+        receipts = self.state.import_receipts(source)
+        scans = self.state.scanned_hashes(source)
+        found = {}
+        for path, (size, mtime) in files.items():
+            scan = scans.get(path)
+            digest = receipts.get(self.state.receipt_key(path, size, mtime))
+            if not digest and scan and scan[:2] == (size, mtime):
+                digest = scan[2]
+            if digest:
+                found[path] = digest
+        return found
+
     def _recognise(
         self,
         source: Path,
@@ -1637,8 +1651,7 @@ class Library:
         cancelled: threading.Event | None = None,
     ) -> dict[str, tuple[str, str, str]]:
         """Match a previous scan or import by path, size and time, then look up the digest in this library."""
-        receipts = self.state.import_receipts(source)
-        scans = self.state.scanned_hashes(source)
+        remembered = self._remembered(source, files)
         found = {}
         unknown = []
         components = {}
@@ -1665,12 +1678,8 @@ class Library:
                 return True
             return False
 
-        for path, (size, mtime) in files.items():
-            scan = scans.get(path)
-            digest = receipts.get(self.state.receipt_key(path, size, mtime))
-            if not digest and scan and scan[:2] == (size, mtime):
-                digest = scan[2]
-            if digest:
+        for path in files:
+            if digest := remembered.get(path):
                 match(path, digest)
             else:
                 unknown.append(path)
@@ -1821,16 +1830,17 @@ class Library:
     def source_summary(self, source: Path) -> dict:
         """What a card or folder holds, and when the new part was taken, without opening any file."""
         source = resolve_directory(str(source))
-        receipts = self.state.import_receipts(source)
-        total, new = 0, []
         try:
-            for path, (size, mtime) in self._source_entries(source).items():
-                if file_kind(path) in {"photo", "video"}:
-                    total += 1
-                    if receipts.get(self.state.receipt_key(path, size, mtime)) not in self.by_sha:
-                        new.append(mtime)
+            files = self._source_entries(source)
         except OSError as exc:
             raise KiraError(HTTPStatus.CONFLICT, f"Could not read {source}: {exc.strerror or exc}") from exc
+        remembered = self._remembered(source, files)
+        total, new = 0, []
+        for path, (_, mtime) in files.items():
+            if file_kind(path) in {"photo", "video"}:
+                total += 1
+                if remembered.get(path) not in self.by_sha:
+                    new.append(mtime)
         # Cameras write a file as they take it, so its date stands in for the capture time here.
         days = [str(datetime.fromtimestamp(mtime / 1e9).date()) for mtime in new if mtime > 0]
         return {"total": total, "new": len(new), "first": min(days, default=None), "last": max(days, default=None)}
