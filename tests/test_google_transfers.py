@@ -22,6 +22,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "vendor"))
 
+import requests  # noqa: E402
+from requests.cookies import RequestsCookieJar, create_cookie, get_cookie_header  # noqa: E402
+
 from kira import archives, google_auth, http_pool  # noqa: E402
 from kira import drive as drive_mod  # noqa: E402
 from kira import gphotos as gphotos_mod  # noqa: E402
@@ -478,6 +481,21 @@ class GoogleTransferOptimizationTests(unittest.TestCase):
         self.assertNotEqual(sha0, sha1)
         self.assertEqual(hashlib.sha256(p0.read_bytes()).hexdigest(), sha0)
         self.assertEqual(hashlib.sha256(p1.read_bytes()).hexdigest(), sha1)
+
+    def test_a_renewed_cookie_replaces_the_saved_one_whatever_the_dot(self) -> None:
+        def cookie(value: str, domain: str, **extra):
+            return create_cookie("OSID", value, domain=domain, **extra)
+
+        host = "photos.fife.usercontent.google.com"
+        for saved, renewed in ((f".{host}", host), (host, f".{host}")):
+            jar = RequestsCookieJar()
+            for item in (cookie("old", saved), cookie("other", "photos.google.com"), cookie("path", saved, path="/u")):
+                jar.set_cookie(item)
+            session = http_pool.new_session(jar)
+            session.cookies.set_cookie(cookie("new", renewed))
+            sent = get_cookie_header(session.cookies, requests.Request("GET", f"https://{host}/pw/1").prepare())
+            self.assertEqual(sent, "OSID=new")
+            self.assertEqual(sorted(item.value for item in session.cookies), ["new", "other", "path"])
 
 
 if __name__ == "__main__":

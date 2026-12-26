@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import threading
 import time
 import unittest
@@ -120,6 +121,19 @@ class CardTest(FirstRunTest):
             self.assertEqual(library.create_shoot(name)["year"], str(datetime.now().year))
         self.assertEqual(library.import_folder(self.card, shoot["id"])["failed"], [])
         self.assertEqual(self.ask("GET", describe)[1], {"total": 2, "new": 0, "first": None, "last": None})
+
+    def test_a_scanned_card_has_nothing_new_when_its_photos_came_another_way(self) -> None:
+        self.ask("POST", "/api/library/root", {"path": str(self.temp / "Library")})
+        library = self.app.library
+        copied = shutil.copytree(self.card, self.temp / "copied by hand")
+        library.import_folder(copied, library.create_shoot("2025-12 to 2026-01")["id"])
+        self.assertEqual(library.source_summary(self.card)["new"], 2)  # nobody looked inside the files yet
+
+        self.app.sources.scan(self.card)
+        self.assertEqual(library.source_summary(self.card), {"total": 2, "new": 0, "first": None, "last": None})
+        changed = next(path for path in self.card.rglob("*") if path.is_file())
+        changed.write_bytes(b"another photo under the same name")
+        self.assertEqual(library.source_summary(self.card)["new"], 1)
 
 
 class GoogleConsentTest(FirstRunTest):
