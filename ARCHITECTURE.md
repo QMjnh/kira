@@ -25,7 +25,7 @@ cd kira
 .\start-kira.ps1
 ```
 
-`start-kira.ps1` runs `python server.py --port 8787 --data-dir kira-data`. Working data (SQLite state, manifest cache, thumbnails, encrypted tokens, settings) lives in `kira-data/` (override with `-DataDir`); the photo library folder itself is chosen in the UI. A `WriterLease` (`.writer.lock`) prevents two Kira processes from sharing one data directory simultaneously, and Kira refuses to start while another one answers on its port.
+`start-kira.ps1` runs `python server.py --port 8787 --data-dir kira-data`. Working data (SQLite state, manifest cache, encrypted tokens, settings) lives in `kira-data/` (override with `-DataDir`); the photo library folder itself is chosen in the UI. A `WriterLease` (`.writer.lock`) prevents two Kira processes from sharing one data directory simultaneously, and Kira refuses to start while another one answers on its port.
 
 | Flag | Effect |
 | --- | --- |
@@ -102,6 +102,7 @@ ruff format .
 | `kira/errors.py` | `KiraError` HTTP-status exception type. |
 | `kira/writer.py` | Cross-platform OS file lock (`WriterLease`) ensuring a single writer per data dir with graceful in-flight request draining. |
 | `kira/library.py` | Core library: shoot folders, `_kira.json` manifests, `ingest_file` classification, Review queue, rescans, Finals, `to-edit` tags, move between shoots, rejects, trash, previews. |
+| `kira/preview_cache.py` | Previews on the library drive, in `Kira Cache` next to the photo folder: large ones as JPEG files, grid tiles appended to one `.tiles` file per shoot or Google Photos month. The `tiles` table in the SQLite state says where in it each tile is. |
 | `kira/quick_edit.py` | Non-destructive Quick Edit normalization, affine geometry/inscribed crop math, Pillow preview/export pipeline (`render_quick_edit_jpeg` with EXIF preservation). |
 | `kira/metadata.py` | Header-only capture metadata parsing (JPEG, TIFF-based RAW, HEIC, QuickTime, XMP capture times) without decoding pixels; RAW embedded preview extraction. |
 | `kira/visual.py` | Visual signatures and perceptual distances used to separate edits from copies and resolve burst captures. |
@@ -119,7 +120,7 @@ ruff format .
 | `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using vendored `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
 | `kira/http_pool.py` | Shared HTTP sessions (vendored `requests`) and a bounded-RAM multi-stream `Range` downloader. |
 | `kira/winshell.py` | Windows calls through `ctypes`: COM helpers for shortcuts, File Explorer's video frames, listing drives, how busy a drive is, and keeping the PC awake during tasks and iPad transfers. |
-| `kira/tiles.py` | `TileMaker`: makes missing grid tiles in the background, one at a time. It pauses while a Kira task runs or any program uses the library drive, and goes on after the drive has rested for 3 seconds. |
+| `kira/tiles.py` | `TileMaker`: makes missing grid tiles in the background, one at a time. It pauses while a Kira task runs or any program uses the library drive, and goes on after the drive has rested for 3 seconds. It first moves the previews Kira 1.0.0 kept in the working folder. |
 | `kira/tasks.py` | Background task runner with progress, cancellation, and `ordered_parallel` worker helper. |
 
 ### Frontend (`web/`) & Scripts (`scripts/`)
@@ -130,7 +131,7 @@ Keep text on the page short. Buttons and labels explain themselves. Use at most 
 | --- | --- |
 | `web/index.html`, `web/styles.css` | Single-page desktop + mobile UI layout and styling. |
 | `web/app.js` | Application state, routing, views (Library, Sync, Shoot, Import, Local drives, Review, Recently received, Mobile, Cloud), viewers, and keyboard handling. |
-| `web/shoot.js` | Pure shoot filtering, sorting, and navigation helpers; formatting of counts and sizes. |
+| `web/shoot.js` | Shoot filtering, sorting and navigation, the large previews held around the photo on screen, and formatting of counts and sizes. |
 | `web/sync.js` | Pure wording of the Sync page: turns the facts of a check into rows, steps, and a headline. |
 | `web/compare.js` | Pure side-by-side comparison layout, zoom/pan clamping, and 2-up slot helpers. |
 | `web/quick_edit.js` | Pure Quick Edit canvas geometry, aspect-ratio crop, and tone math mirrored from `kira/quick_edit.py`. |
@@ -168,7 +169,7 @@ Every ingest path (card/folder import, browser drag-and-drop, iPad upload, Googl
 
 - **Read-only media:** Originals, edits, copies, and Live Photo clips are marked read-only on disk. If an external editor overwrites a tracked file in place, **Rescan folder** preserves it as a new edit.
 - **Sidecars & projects:** `.xmp` and project files retain their exact names; replaced versions move to the library trash.
-- **Manifest as source of truth:** Each shoot's `_kira.json` stores photo records, Finals, `to-edit` tags, and non-destructive `quick_edit` parameters. A cache under `kira-data/` enables offline browsing when the library drive is disconnected.
+- **Manifest as source of truth:** Each shoot's `_kira.json` stores photo records, Finals, `to-edit` tags, and non-destructive `quick_edit` parameters. A copy under `kira-data/` keeps the shoots listed when the library drive is disconnected.
 - **Repeat-edit deduplication:** Before allocating a new `_editN` for an iPad or browser upload, single-frame JPEG, 8-bit PNG, and WebP edits are checked by full-resolution, orientation-corrected pixel + ICC profile digest (cached in SQLite by file SHA-256). Existing identical edits group once in shoot and **Recently received** views (preferring the Final, then latest edit) while manifests and backups still track each physical file.
 
 ---

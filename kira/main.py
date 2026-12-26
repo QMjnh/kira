@@ -74,7 +74,7 @@ def parse_args() -> argparse.Namespace:
         "--data-dir",
         type=Path,
         default=APP_ROOT / "kira-data",
-        help="Folder for Kira's catalog cache, thumbnails and settings (not the photos)",
+        help="Folder for Kira's catalog and settings (the photos and their previews are on the library drive)",
     )
     folder.add_argument(
         "--installed", action="store_true", help="Keep that folder in the Windows profile, outside the program folder"

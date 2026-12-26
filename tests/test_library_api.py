@@ -25,7 +25,7 @@ import av
 from PIL import Image, ImageDraw
 
 from kira import archives
-from kira.api import APP_ROOT, KiraHTTPServer
+from kira.api import APP_ROOT, KiraHTTPServer, KiraRequestHandler
 from kira.app import KiraApp
 from kira.errors import KiraError
 from kira.google_photos_web import GooglePhotosWebError
@@ -175,6 +175,99 @@ class LibraryWorkflowTest(unittest.TestCase):
         done = self.wait(task)
         self.assertEqual(done["state"], "done", done.get("error"))
         return done["result"]
+
+    def test_preview_cache_separates_tiles_large_images_and_speculative_reads(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        source = make_photo(self.card / "IMG_001.JPG", taken="2026:07:01 09:00:00", make="Apple", model="iPhone")
+        shoot_id = self.import_card()["shoot_id"]
+        photo = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]
+        url = f"/api/shoots/{shoot_id}/photos/{photo['id']}/{photo['cover']}/preview"
+        settings = "/api/preview-cache"
+
+        def action(bucket, operation):
+            return self.request("POST", settings, {"bucket": bucket, "action": operation})["buckets"]
+
+        self.assertTrue(self.request("GET", url + "?size=1600&prefetch=1"))
+        self.assertEqual(self.request("GET", settings)["buckets"]["large"]["count"], 0)
+        tile = self.request("GET", url + "?size=480")
+        request = urllib.request.Request(
+            self.base + url + "?size=480", headers={"X-Kira-Token": self.token}, method="HEAD"
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(int(response.headers["Content-Length"]), len(tile))
+            self.assertEqual(response.read(), b"")
+        large = self.request("GET", url + "?size=1600")
+        stats = self.request("GET", settings)
+        self.assertTrue(stats["online"])
+        self.assertTrue(Path(stats["path"]).is_relative_to(self.library_root.parent))
+        self.assertFalse(Path(stats["path"]).is_relative_to(self.data))
+        self.assertFalse((self.data / "thumbnails").exists())
+        self.assertEqual(stats["buckets"]["grid"]["count"], 1)
+        self.assertEqual(stats["buckets"]["large"]["count"], 1)
+        self.assertGreaterEqual(stats["buckets"]["large"]["bytes"], len(large))
+
+        with patch.object(self.app.library.preview_cache, "clear", side_effect=KiraError(409, "Drive is busy")):
+            with self.assertRaises(urllib.error.HTTPError) as failed:
+                action("large", "clear")
+            self.assertEqual(failed.exception.code, 409)
+        self.assertTrue(self.request("GET", settings)["buckets"]["large"]["enabled"])
+        buckets = action("large", "clear")
+        self.assertFalse(buckets["large"]["enabled"])
+        self.assertEqual(buckets["large"]["count"], 0)
+        self.assertEqual(buckets["grid"]["count"], 1)
+        self.assertEqual(self.request("GET", url + "?size=1600"), large)
+        self.assertEqual(action("large", "enable")["large"]["count"], 0)
+        self.request("GET", url + "?size=1600")
+        self.assertEqual(action("grid", "disable")["grid"]["count"], 1)
+        with patch.object(self.app.tiles, "invalidate") as invalidate:
+            buckets = action("grid", "rebuild")
+            invalidate.assert_called_once()
+        self.assertTrue(buckets["grid"]["enabled"])
+        self.assertEqual(buckets["grid"]["count"], 0)
+        self.assertEqual(buckets["large"]["count"], 1)
+        self.assertTrue(source.is_file())
+        self.assertEqual(self.request("GET", url + "?size=480"), tile)
+
+    def test_preview_cache_controls_validate_requests_without_creating_missing_drive(self) -> None:
+        settings = "/api/preview-cache"
+        self.assertFalse(self.request("GET", settings)["online"])
+        with patch.object(KiraRequestHandler, "_is_loopback", return_value=False):
+            for method in ("GET", "POST"):
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    self.request(method, settings)
+                self.assertEqual(denied.exception.code, 403)
+        for action, bucket, expected in (("clear", "../", 400), ("drop", "grid", 400), ("clear", "large", 409)):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request("POST", settings, {"bucket": bucket, "action": action})
+            self.assertEqual(error.exception.code, expected)
+        self.assertFalse(self.library_root.exists())
+
+    def test_google_preview_rejects_broken_response_and_recovers_on_reconnect(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        self.app.library.state.execute(
+            """INSERT INTO gp_items (media_key, dedup_key, thumbnail_url, width, height, video, archived, owned, seen_at)
+               VALUES ('k', 'd', 'https://example.invalid/preview', 32, 20, 0, 0, 1, '')"""
+        )
+        url = "/api/gphotos/thumbnail?key=k&size=400"
+        folder = self.temp / "away"
+        buf = BytesIO()
+        Image.new("RGB", (32, 20), "red").save(buf, "JPEG")
+        with patch.object(self.app.gphotos_index.web, "thumbnail", return_value=b"invalid") as fetch:
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request("GET", url)
+            self.assertEqual(error.exception.code, 502)
+            fetch.return_value = buf.getvalue()
+            self.library_root.rename(folder)
+            try:
+                self.assertTrue(self.request("GET", url))
+                self.assertFalse(self.library_root.exists())
+                self.assertFalse((self.data / "gphotos-thumbnails").exists())
+            finally:
+                folder.rename(self.library_root)
+            expected = self.request("GET", url)
+            self.assertEqual(self.request("GET", url), expected)
+            self.assertEqual(fetch.call_count, 3)
 
     def test_import_recognises_files_already_in_library_without_copying(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
@@ -1248,10 +1341,22 @@ class LibraryWorkflowTest(unittest.TestCase):
 
         # Thumbnails come through Kira's session, once, and only for scanned items.
         fetched = []
-        fake.thumbnail = lambda url, size: fetched.append((url, size)) or b"thumb-jpeg"
+        source = BytesIO()
+        Image.new("RGB", (400, 400), "teal").save(source, "PNG")
+        fake.thumbnail = lambda url, size: fetched.append((url, size)) or source.getvalue()
         for _ in range(2):
-            self.assertEqual(self.request("GET", "/api/gphotos/thumbnail?key=g1&size=400"), b"thumb-jpeg")
+            tile = self.request("GET", "/api/gphotos/thumbnail?key=g1&size=400")
+            with Image.open(BytesIO(tile)) as image:
+                self.assertEqual((image.format, image.size), ("JPEG", (400, 400)))
         self.assertEqual(fetched, [("https://lh3.example/g1", 400)])
+        self.request("GET", "/api/gphotos/thumbnail?key=g1&size=1600")
+        self.assertEqual(fetched[-1], ("https://lh3.example/g1", 1600))
+        cleared = self.request("POST", "/api/preview-cache", {"action": "clear", "bucket": "google_grid"})
+        self.assertEqual(cleared["buckets"]["google_grid"]["count"], 0)
+        self.assertEqual(cleared["buckets"]["google_large"]["count"], 1)
+        self.request("GET", "/api/gphotos/thumbnail?key=g1&size=400")
+        self.assertEqual(self.request("GET", "/api/preview-cache")["buckets"]["google_grid"]["count"], 0)
+        self.assertFalse((self.data / "gphotos-thumbnails").exists())
         with self.assertRaises(urllib.error.HTTPError) as unknown:
             self.request("GET", "/api/gphotos/thumbnail?key=..%5C..%5Cconfig&size=400")
         self.assertEqual(unknown.exception.code, 404)

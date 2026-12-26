@@ -37,6 +37,7 @@ from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
 from .paths import APP_ROOT, adopt_data_dir
+from .preview_cache import BUCKETS
 from .sources import camera_cards
 from .winshell import keep_awake
 
@@ -49,6 +50,7 @@ NETWORK_ADDRESS = "0.0.0.0"
 # Routes that are not desktop-only are the ones the iPad and its Shortcuts use.
 AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "network"), ("POST",), "_h_network", True),
+    (("api", "preview-cache"), ("GET", "POST"), "_h_preview_cache", True),
     (("api", "data-folder"), ("POST",), "_h_data_folder", True),
     (("api", "library"), ("GET",), "_h_library", False),
     (("api", "library", "root"), ("POST",), "_h_library_root", True),
@@ -500,6 +502,24 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     # -- Library --------------------------------------------------------------------
 
+    def _h_preview_cache(self, params: dict, query: dict) -> None:
+        library = self.app.library
+        if self.command == "POST":
+            body = self._read_json()
+            bucket, action = body.get("bucket"), body.get("action")
+            if bucket not in BUCKETS or action not in ("clear", "rebuild", "enable", "disable"):
+                raise KiraError(HTTPStatus.BAD_REQUEST, "Unknown preview cache or action")
+            if action in ("clear", "rebuild"):
+                library.preview_cache.clear(bucket)
+            # Clearing makes room until the user chooses to save previews again.
+            library.state.set(f"preview_enabled:{bucket}", "0" if action in ("clear", "disable") else "1")
+            if bucket == "grid":
+                self.app.tiles.invalidate()
+        result = library.preview_cache.stats()
+        for bucket, info in result["buckets"].items():
+            info["enabled"] = library.preview_enabled(bucket)
+        self._send_json(result)
+
     def _h_library(self, params: dict, query: dict) -> None:
         overview = self.app.library.overview()
         overview["outbox_waiting"] = len(self.app.outbox.items("waiting"))
@@ -613,15 +633,10 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_preview(self, params: dict, query: dict) -> None:
         size = int(_query(query, "size", "480") or 480)
         qe = _query(query, "qe")
-        path = self.app.library.preview(params["shoot_id"], params["photo_id"], params["name"], size, qe=qe)
-        self._serve_file(
-            path,
-            f"{Path(params['name']).stem}.jpg",
-            self.command == "HEAD",
-            "image/jpeg",
-            "inline",
-            "private, max-age=86400",
-        )
+        prefetch = _query(query, "prefetch") == "1"
+        library = self.app.library
+        data = library.preview(params["shoot_id"], params["photo_id"], params["name"], size, qe=qe, prefetch=prefetch)
+        self._send_bytes(data, "image/jpeg")
 
     def _h_file(self, params: dict, query: dict) -> None:
         shoot, photo = self.app.library.photo(params["shoot_id"], params["photo_id"])
@@ -685,10 +700,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def _h_source_preview(self, params: dict, query: dict) -> None:
         size = int(_query(query, "size", "480") or 480)
-        path = self.app.sources.preview(_query(query, "path"), size)
-        self._serve_file(
-            path, f"{Path(_query(query, 'path')).stem}.jpg", self.command == "HEAD", "image/jpeg", "inline"
-        )
+        self._send_bytes(self.app.sources.preview(_query(query, "path"), size), "image/jpeg")
 
     def _h_source_file(self, params: dict, query: dict) -> None:
         path = Path(_query(query, "path"))
@@ -719,8 +731,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def _h_review_preview(self, params: dict, query: dict) -> None:
         size = int(_query(query, "size", "480") or 480)
-        path = self.app.library.review_preview(params["review_id"], size)
-        self._serve_file(path, "preview.jpg", self.command == "HEAD", "image/jpeg", "inline")
+        self._send_bytes(self.app.library.review_preview(params["review_id"], size), "image/jpeg")
 
     def _h_review_resolve(self, params: dict, query: dict) -> None:
         body = self._read_json()
@@ -1141,8 +1152,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def _h_gphotos_thumbnail(self, params: dict, query: dict) -> None:
         size = int(_query(query, "size", "400") or 400)
-        path = self.app.gphotos_index.thumbnail(_query(query, "key"), size)
-        self._serve_file(path, path.name, self.command == "HEAD", "image/jpeg", "inline", "private, max-age=86400")
+        self._send_bytes(self.app.gphotos_index.thumbnail(_query(query, "key"), size), "image/jpeg")
 
     def _h_gphotos_video(self, params: dict, query: dict) -> None:
         # Google serves these as sequential streams and may ignore byte-range requests.

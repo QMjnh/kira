@@ -314,7 +314,7 @@
     el('empty-trash').classList.toggle('hidden', !lib.trash_count);
     el('empty-trash').textContent = `Empty trash (${plural(lib.trash_count || 0, 'file')})`;
     el('shoot-grid').innerHTML = lib.shoots.map((shoot) => {
-      const cover = shoot.cover ? `<img loading="lazy" src="${previewUrl(shoot.id, shoot.cover.photo_id, shoot.cover.file)}" alt="">` : '<div class="no-cover"></div>';
+      const cover = shoot.cover ? `<img loading="lazy" src="${previewUrl(shoot.id, shoot.cover.photo_id, shoot.cover.file, 480, shoot.cover.quick_edit_hash)}" alt="">` : '<div class="no-cover"></div>';
       const dates = shoot.first_capture ? `${day(shoot.first_capture)}${day(shoot.last_capture) !== day(shoot.first_capture) ? ` – ${day(shoot.last_capture)}` : ''}` : shoot.year;
       return `<a class="shoot-card" href="#shoot/${shoot.id}">${cover}<div class="shoot-card-body"><b>${escapeHtml(shoot.name)}</b><span class="muted">${escapeHtml(dates)}</span><span class="muted">${plural(shoot.photo_count, 'photo')}${shoot.to_edit_count ? ` · ${shoot.to_edit_count} to edit` : ''} · ${shoot.edited_count} edited</span></div></a>`;
     }).join('');
@@ -343,6 +343,50 @@
     await loadLibrary();
     renderLibrary();
   }));
+
+  // Saved previews: four caches on the library drive, each managed on its own.
+  const PREVIEW_BUCKETS = {
+    grid: ['Grid tiles', 'Refills while the drive is idle'],
+    large: ['Large previews', 'Refills as you open photos'],
+    google_grid: ['Google Photos grid', 'Refills as you browse'],
+    google_large: ['Google Photos large previews', 'Refills as you open photos'],
+  };
+
+  function renderPreviewCache(cache) {
+    el('previews-path').textContent = cache.path;
+    el('previews-offline').classList.toggle('hidden', cache.online);
+    el('previews-list').innerHTML = Object.entries(PREVIEW_BUCKETS).map(([bucket, [name, refill]]) => {
+      const {count, bytes: size, enabled} = cache.buckets[bucket];
+      const off = cache.online ? '' : 'disabled';
+      return `<li data-bucket="${bucket}">
+        <div><b>${name}</b><span>${cache.online ? `${plural(count, 'preview')} · ${bytes(size)}` : 'Not available'}</span><span class="muted small-text">${enabled ? refill : 'Not saving new ones'}</span></div>
+        <label class="row gp-organize"><input type="checkbox" role="switch" aria-label="Save ${name}" ${enabled ? 'checked' : ''}> Save</label>
+        <button type="button" class="quiet-button small" data-preview-action="rebuild" aria-label="Rebuild ${name}" ${off}>Rebuild</button>
+        <button type="button" class="danger-button small" data-preview-action="clear" aria-label="Clear ${name}" ${off}>Clear</button>
+      </li>`;
+    }).join('');
+  }
+
+  const changePreviewCache = (control, action) => guarded(control, async () => {
+    const {bucket} = control.closest('li').dataset;
+    renderPreviewCache(await post('/api/preview-cache', {bucket, action}));
+    el('previews-list').querySelector(`[data-bucket="${bucket}"] input`).focus();
+  });
+
+  el('open-previews').addEventListener('click', (event) => guarded(event.currentTarget, async () => {
+    renderPreviewCache(await api('/api/preview-cache'));
+    el('previews-dialog').showModal();
+  }));
+  el('previews-list').addEventListener('change', ({target}) => changePreviewCache(target, target.checked ? 'enable' : 'disable'));
+  el('previews-list').addEventListener('click', ({target}) => {
+    const action = target.dataset.previewAction;
+    if (!action) return;
+    const [name, refill] = PREVIEW_BUCKETS[target.closest('li').dataset.bucket];
+    const question = action === 'clear'
+      ? `Clear “${name}” and stop saving them? Your photos stay as they are.`
+      : `Clear “${name}” and save them again? ${refill}. Your photos stay as they are.`;
+    if (confirm(question)) changePreviewCache(target, action);
+  });
 
   el('new-shoot').addEventListener('click', async () => {
     const name = prompt('Name the shoot, for example "2026-07 NYC"');
