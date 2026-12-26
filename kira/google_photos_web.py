@@ -44,6 +44,7 @@ class GooglePhotosWebService:
     ZIP_SPOOL_BYTES = 64 * 1024 * 1024  # larger exports spill to a temporary file
     VERIFY_ATTEMPTS = 10
     VERIFY_INTERVAL_SECONDS = 0.5
+    DETAIL_ATTEMPTS = 4
     # Google retires the __Secure-*PSIDTS cookies every few hours; a browser swaps in fresh ones
     # through RotateCookies. Kira does the same while it runs and saves whatever Google sends back.
     ROTATE_URL = "https://accounts.google.com/RotateCookies"
@@ -411,13 +412,80 @@ class GooglePhotosWebService:
             self._verify_archive(client, payloads, keys)
             return keys
 
+    def cleanup_states(self, items: list[dict]) -> dict[str, dict]:
+        """What tidying needs to know about each item, by media key. Leaves out items in the trash."""
+        dedup_keys = {item["media_key"]: item["dedup_key"] for item in items}
+        if not dedup_keys:
+            return {}
+        with self._client() as (client, payloads):
+            trashed = self._trashed(client, payloads)
+            states = {}
+            for key, info in self._all_details(client, payloads.GetItemInfo, list(dedup_keys)).items():
+                if info.dedup_key == dedup_keys[key] and info.dedup_key not in trashed:
+                    states[key] = {
+                        "archived": bool(info.is_archived),
+                        "favorite": bool(info.is_favorite),
+                        "original_quality": bool(info.is_original_quality) and not info.is_partial_upload,
+                        # One Google never describes further is treated as a phone's.
+                        "app_upload": False,
+                        "shared": True,
+                    }
+            for key, info in self._all_details(client, payloads.GetItemInfoExt, list(states)).items():
+                states[key]["app_upload"] = not any(info.source)
+                states[key]["shared"] = any(album.is_shared for album in info.albums)
+            return states
+
+    def _all_details(self, client: object, payload: Callable, media_keys: list[str]) -> dict[str, object]:
+        """``_item_details``, asked again about items Google left out, as it does at random in large answers."""
+        found: dict[str, object] = {}
+        for attempt in range(self.DETAIL_ATTEMPTS):
+            left = [key for key in media_keys if key not in found]
+            if not left:
+                break
+            if attempt:
+                time.sleep(self.VERIFY_INTERVAL_SECONDS)
+            found.update((key, info) for key, info in self._item_details(client, payload, left) if info)
+        return found
+
+    def _trashed(self, client: object, payloads: object) -> set[str]:
+        """The dedup keys in the trash. An item's own details do not say reliably that it is there."""
+        keys: set[str] = set()
+        page_id, seen_pages = None, set()
+        while True:
+            try:
+                page = client.send_api_request(payloads.GetTrashPage(page_id=page_id)).data
+            except Exception as exc:
+                raise GooglePhotosWebError(f"Could not read the Google Photos trash: {exc}") from exc
+            keys.update(item.dedup_key for item in page.items if item.dedup_key)
+            page_id = page.next_page_id
+            if not page_id:
+                return keys
+            if page_id in seen_pages:
+                raise GooglePhotosWebError("Google Photos returned a repeated trash page.")
+            seen_pages.add(page_id)
+
+    def trash(self, items: list[dict]) -> None:
+        """Move items to the Google Photos trash and wait until Google lists them there."""
+        dedup_keys = [item["dedup_key"] for item in items]
+        with self._client() as (client, payloads):
+            try:
+                client.send_api_request(payloads.MoveToTrash(dedup_keys))
+            except Exception as exc:
+                raise GooglePhotosWebError(f"Google Photos could not move items to the trash: {exc}") from exc
+            for attempt in range(self.VERIFY_ATTEMPTS):
+                if attempt:
+                    time.sleep(self.VERIFY_INTERVAL_SECONDS)
+                if self._trashed(client, payloads).issuperset(dedup_keys):
+                    return
+        raise GooglePhotosWebError("Google did not confirm the trash. Find copies again.")
+
     def archive_ipad_previews(self, pairs: list[dict], account: str, still_valid) -> list[str]:
         """Recheck both items and archive only the old upload in the same signed-in session."""
         if not pairs or not account:
             return []
         with self._client() as (client, payloads):
             if client.global_data.get("oPEP7c") != account:
-                raise GooglePhotosWebError("Google Photos account changed. Check the iPad archive setting.")
+                raise GooglePhotosWebError("Google Photos account changed. Check the setting for smaller mobile edits.")
             keys = dict.fromkeys(item["media_key"] for pair in pairs for item in (pair["old"], pair["new"]))
             details = dict(self._item_details(client, payloads.GetItemInfo, list(keys)))
 

@@ -22,7 +22,7 @@ sealed class BackendException : Exception
 /// <summary>Runs Kira's Python backend without a console and answers questions about it.</summary>
 sealed class Backend : IDisposable
 {
-    /// <summary>The iPad's Shortcuts remember this port, so it stays the same.</summary>
+    /// <summary>The device's Shortcuts remember this port, so it stays the same.</summary>
     public const string Address = "http://127.0.0.1:8787/";
 
     /// <summary>What the backend writes before the reason when it cannot start; see kira/main.py.</summary>

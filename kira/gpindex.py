@@ -15,28 +15,30 @@ as ``skipped`` instead of ``missing`` or ``similar``, and the mark survives resc
 
 Only library files whose size equals some Google item's size are ever read, so a scan
 costs a few hashes rather than a pass over the whole library. Thumbnails are Google's own
-small previews, fetched with the signed-in session only when the page shows them and cached in
-Kira's working folder. Only an explicit selection downloads originals.
+small previews, fetched with the signed-in session only when the page shows them and kept with
+the library's own previews. Only an explicit selection downloads originals.
 """
 
 from __future__ import annotations
 
-import base64
 import json
-import os
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http import HTTPStatus
+from io import BytesIO
 from pathlib import Path
+
+from PIL import Image, ImageOps
 
 from .errors import KiraError
 from .google_photos_web import GooglePhotosWebError, GooglePhotosWebService
-from .gphotos import PhotosSync
+from .gphotos import PhotosSync, dedup_key_of
 from .library import Library, _capture_seconds
 from .media import PHOTO_EXTENSIONS, VIDEO_EXTENSIONS, match_key, safe_filename, utc_now
 from .metadata import read_metadata
+from .preview_cache import encode_preview
 from .tasks import Task, ordered_parallel
 
 PHOTO_DOWNLOAD_WORKERS = 16
@@ -44,11 +46,6 @@ SAME_SHOT_SECONDS = 2
 STATUSES = ("library", "similar", "missing")
 VIEW_STATUSES = (*STATUSES, "skipped")
 LINKABLE_ROLES = {"original", "edit", "copy", "live"}
-
-
-def dedup_key_of(google_hash: str) -> str:
-    """Google's dedup key for a file whose standard base64 SHA-1 is ``google_hash``."""
-    return base64.urlsafe_b64encode(base64.b64decode(google_hash)).decode("ascii").rstrip("=")
 
 
 def _subsec_ms(value: object) -> int | None:
@@ -66,7 +63,6 @@ class GooglePhotosIndex:
         self.photos = photos
         self.web = photos.web
         self.state = library.state
-        self.thumbnails_root = library.data_root / "gphotos-thumbnails"
         self.thumbnail_slots = threading.Semaphore(6)
 
     # -- Scan ---------------------------------------------------------------------------
@@ -325,6 +321,28 @@ class GooglePhotosIndex:
 
     def _skipped(self) -> set[str]:
         return {row["media_key"] for row in self.state.execute("SELECT media_key FROM gp_skipped")}
+
+    def known(self) -> set[str]:
+        """Every item the last scan found."""
+        return {row["media_key"] for row in self.state.execute("SELECT media_key FROM gp_items")}
+
+    def missing(self) -> set[str]:
+        """Scanned items that nothing in the library corresponds to, apart from skipped ones."""
+        rows = self.state.execute("SELECT media_key FROM gp_items WHERE status='missing'")
+        return {row["media_key"] for row in rows} - self._skipped()
+
+    def phone_without_copy(self) -> int:
+        """Phone photos no scanned item belongs to, not even as another version. Reads no photo files."""
+        rows = self.state.execute(
+            "SELECT json_extract(match, '$.photo_id') AS id FROM gp_items WHERE match IS NOT NULL"
+        )
+        matched = {row["id"] for row in rows}
+        with self.library.lock:
+            return sum(
+                photo.get("origin") == "phone" and not photo.get("rejected") and photo["id"] not in matched
+                for shoot in self.library.shoots.values()
+                for photo in shoot["photos"].values()
+            )
 
     def skip(self, keys: list[str], skipped: bool) -> dict:
         """Set scanned items aside as never meant for the library, or bring them back."""
@@ -710,25 +728,28 @@ class GooglePhotosIndex:
             raise KiraError(HTTPStatus.NOT_FOUND, "No video preview available")
         return self.web.video_preview(rows[0]["thumbnail_url"])
 
-    def thumbnail(self, media_key: str, requested_size: int) -> Path:
-        """A cached copy of Google's thumbnail for one scanned item, fetched on first view."""
-        size = 1600 if requested_size > 480 else 400
+    def thumbnail(self, media_key: str, requested_size: int) -> bytes:
+        """Google's thumbnail for one scanned item, fetched on first view."""
+        size, bucket = (1600, "google_large") if requested_size > 480 else (400, "google_grid")
         # Only keys of scanned items reach the file name.
-        rows = self.state.execute("SELECT thumbnail_url FROM gp_items WHERE media_key=?", (media_key,))
+        rows = self.state.execute("SELECT thumbnail_url, local_time FROM gp_items WHERE media_key=?", (media_key,))
         if not rows or not rows[0]["thumbnail_url"]:
             raise KiraError(HTTPStatus.NOT_FOUND, "No thumbnail for this item")
-        destination = self.thumbnails_root / f"{media_key}-{size}.jpg"
-        if destination.exists():
-            return destination
+        cache = self.library.preview_cache
+        if saved := cache.get(bucket, media_key):
+            return saved
         with self.thumbnail_slots:
-            if destination.exists():
-                return destination
-            data = self.web.thumbnail(rows[0]["thumbnail_url"], size)
-            self.thumbnails_root.mkdir(parents=True, exist_ok=True)
-            temporary = destination.with_name(f"{destination.stem}-{threading.get_ident()}.tmp")
-            temporary.write_bytes(data)
-            os.replace(temporary, destination)
-        return destination
+            if saved := cache.get(bucket, media_key):
+                return saved
+            fetched = self.web.thumbnail(rows[0]["thumbnail_url"], size)
+        try:
+            with Image.open(BytesIO(fetched)) as image:
+                data = encode_preview(ImageOps.exif_transpose(image), size)  # a third of the size of Google's
+        except (OSError, ValueError) as exc:
+            raise KiraError(HTTPStatus.BAD_GATEWAY, "Google returned an unreadable preview") from exc
+        if self.library.preview_enabled(bucket):
+            cache.put(bucket, {media_key: data}, self._month(dict(rows[0])))
+        return data
 
     @staticmethod
     def _view(row: dict) -> dict:

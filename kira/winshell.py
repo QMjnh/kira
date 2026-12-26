@@ -16,6 +16,8 @@ THUMBNAIL_ONLY = 0x8  # SIIGBF_THUMBNAILONLY: fail rather than return the file t
 KEEP_STATE, SYSTEM_BUSY = 0x80000000, 0x1  # ES_CONTINUOUS, ES_SYSTEM_REQUIRED
 REMOVABLE_DRIVE, FIXED_DRIVE = 2, 3  # DRIVE_REMOVABLE, DRIVE_FIXED
 NO_DISK_PROMPTS = 0x1  # SEM_FAILCRITICALERRORS
+SHARE_ALL, OPEN_EXISTING = 0x7, 3
+DISK_PERFORMANCE = 0x70020  # IOCTL_DISK_PERFORMANCE
 
 
 @contextmanager
@@ -50,6 +52,40 @@ def drives(kind: int) -> dict[str, str]:
         return found
     finally:
         kernel32.SetThreadErrorMode(previous, None)
+
+
+class _DiskPerformance(ctypes.Structure):
+    _fields_ = [
+        *((name, ctypes.c_int64) for name in ("read_bytes", "written_bytes", "read_time", "write_time", "idle_time")),
+        *((name, wintypes.DWORD) for name in ("reads", "writes", "queue_depth", "splits")),
+        ("query_time", ctypes.c_int64),
+        ("device", wintypes.DWORD),
+        ("manager", wintypes.WCHAR * 8),
+    ]
+
+
+def drive_idle_time(path: Path) -> tuple[int, int] | None:
+    """How long the drive holding ``path`` has rested so far, and the time now, both in 100 ns.
+
+    Every program's use of the drive counts. None where Windows does not measure it, as on a network drive.
+    """
+    if os.name != "nt" or not path.drive.endswith(":"):
+        return None
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    # Asking for no access at all is what makes this work without administrator rights.
+    volume = wintypes.HANDLE(kernel32.CreateFileW(rf"\\.\{path.drive}", 0, SHARE_ALL, None, OPEN_EXISTING, 0, None))
+    if volume.value == wintypes.HANDLE(-1).value:
+        return None
+    try:
+        counted, length = _DiskPerformance(), wintypes.DWORD()
+        if not kernel32.DeviceIoControl(
+            volume, DISK_PERFORMANCE, None, 0, ctypes.byref(counted), ctypes.sizeof(counted), ctypes.byref(length), None
+        ):
+            return None
+        return counted.idle_time, counted.query_time
+    finally:
+        kernel32.CloseHandle(volume)
 
 
 class Guid(ctypes.Structure):

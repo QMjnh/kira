@@ -26,12 +26,14 @@ from .google_auth import (
 )
 from .library import Library
 from .media import sha256_file, utc_now
+from .tasks import ordered_parallel
 
 DRIVE_API = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 ROOT_FOLDER_NAME = "Kira Library"
 DRIVE_DOWNLOAD_WORKERS = 12
+CHECK_WORKERS = 8
 MULTIPART_MAX_BYTES = 5 * 1024 * 1024
 RESUMABLE_CHUNK_SIZE = 16 * 1024 * 1024
 UPLOAD_FIELDS = "id,sha256Checksum,size"
@@ -52,11 +54,15 @@ class DriveBackup:
 
     # -- Planning -------------------------------------------------------------------
 
+    def _plan(self) -> list[archives.Archive]:
+        """One ZIP per shoot: the Final of each edited photo and its original, RAW as well as JPEG."""
+        return archives.plan(self.library, raws=True)
+
     def _stored(self) -> dict[str, dict]:
         return {row["shoot_id"]: dict(row) for row in self.state.execute("SELECT * FROM drive_archives")}
 
     def status(self) -> dict:
-        plans = archives.plan(self.library)
+        plans = self._plan()
         stored = self._stored()
         pending = [a for a in plans if stored.get(a.shoot_id, {}).get("fingerprint") != a.fingerprint]
         return {
@@ -161,7 +167,7 @@ class DriveBackup:
         return self._verify_uploaded(json.loads(reply), name, digest)
 
     def _upload_resumable(
-        self, path: Path, size: int, name: str, parent: str, digest: str, previous: dict | None = None
+        self, path: Path, size: int, name: str, parent: str, digest: str, previous: dict | None = None, task=None
     ) -> str:
         """Start a new Drive file or update the existing ZIP in place."""
         fields = {"name": name, "mimeType": "application/zip"}
@@ -195,6 +201,10 @@ class DriveBackup:
         offset = 0
         with path.open("rb") as source:
             while chunk := source.read(RESUMABLE_CHUNK_SIZE):
+                if task:
+                    if task.cancelled.is_set():
+                        raise InterruptedError("Backup cancelled")  # Drive keeps the previous ZIP
+                    task.current = f"{name}: {offset / 1e6:.0f} of {size / 1e6:.0f} MB"
                 running.update(chunk)
                 end = offset + len(chunk) - 1
                 last = end + 1 >= size
@@ -215,11 +225,11 @@ class DriveBackup:
                 offset = end + 1
         raise _changed_locally()  # the file shrank since it was planned
 
-    def _upload(self, path: Path, name: str, parent: str, digest: str) -> str:
+    def _upload(self, path: Path, name: str, parent: str, digest: str, task=None) -> str:
         """Upload ``path`` as a new Drive file, verifying both the local bytes and Drive's copy against ``digest``."""
         size = path.stat().st_size
         if size > MULTIPART_MAX_BYTES:
-            return self._upload_resumable(path, size, name, parent, digest)
+            return self._upload_resumable(path, size, name, parent, digest, task=task)
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             raise _changed_locally()
@@ -247,6 +257,21 @@ class DriveBackup:
             db.execute("DELETE FROM drive_archives WHERE shoot_id=?", (previous["shoot_id"],))
         return False
 
+    def check(self, task=None) -> dict:
+        """Ask Drive whether it still holds every ZIP as Kira left it. One that is gone counts as pending again."""
+        self._verify_root()
+        stored = list(self._stored().values())
+        gone = 0
+        for index, (previous, kept, error) in enumerate(
+            ordered_parallel(stored, self._check_remote, CHECK_WORKERS, task.cancelled if task else None), 1
+        ):
+            if error:
+                raise error
+            gone += not kept
+            if task:
+                task.progress(index, len(stored), previous["relative_path"])
+        return {"checked": len(stored), "gone": gone}
+
     def _save_archive(self, archive: archives.Archive, file_id: str, digest: str) -> None:
         with self.state.lock, self.state.connection as db:
             db.execute("DELETE FROM drive_members WHERE shoot_id=?", (archive.shoot_id,))
@@ -263,7 +288,7 @@ class DriveBackup:
         self.library._require_online()
         self.library.flush()
         self._verify_root()
-        plans = archives.plan(self.library)
+        plans = self._plan()
         stored = self._stored()
         report = {"uploaded": 0, "updated": 0, "unchanged": 0, "failed": []}
         self.state.set("drive_last_error", "")
@@ -295,9 +320,10 @@ class DriveBackup:
                 parent = self._folder(_parent(archive.relative))
                 name = PurePosixPath(archive.relative).name
                 if previous:
-                    file_id = self._upload_resumable(staged, staged.stat().st_size, name, parent, digest, previous)
+                    size = staged.stat().st_size
+                    file_id = self._upload_resumable(staged, size, name, parent, digest, previous, task)
                 else:
-                    file_id = self._upload(staged, name, parent, digest)
+                    file_id = self._upload(staged, name, parent, digest, task)
                 self._save_archive(archive, file_id, digest)
                 report["updated" if previous else "uploaded"] += 1
             except (GoogleError, KiraError, OSError, zipfile.BadZipFile) as exc:

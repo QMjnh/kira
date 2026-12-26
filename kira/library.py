@@ -28,11 +28,12 @@ import os
 import re
 import shutil
 import stat
+import struct
 import threading
 import time
 import uuid
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import partial
@@ -49,6 +50,7 @@ from .media import (
     APPLE_VARIANT,
     EDIT_SUFFIX,
     INVALID_FILENAME,
+    JPEG_EXTENSIONS,
     MEDIA_EXTENSIONS,
     RAW_EXTENSIONS,
     VIDEO_EXTENSIONS,
@@ -64,6 +66,7 @@ from .media import (
     utc_now,
 )
 from .metadata import embedded_preview, file_kind, origin_of, read_metadata
+from .preview_cache import CACHE_DIR, PreviewCache, encode_preview
 from .statedb import StateDB
 from .tasks import ordered_parallel
 
@@ -87,6 +90,7 @@ READ_ONLY_ROLES = {"original", "edit", "copy", "live"}
 TO_EDIT_TAG = "to-edit"
 REJECT_SOURCE_DIRS = {"unselect", "unselected", "unselected_jpeg", "rejects", "_rejects"}
 SKIPPED_SOURCE_DIRS = {
+    CACHE_DIR.casefold(),
     "$recycle.bin",
     "system volume information",
     ".kira-staging",
@@ -108,6 +112,11 @@ LARGE_STREAM_CHUNK = 8 * 1024 * 1024
 MAX_VISUAL_POOL = 4000
 LOOSE_NAME_MATCH = 20
 LIVE_PAIR_SECONDS = 5
+SMALL_EXPORT = 2048  # long side of what Lightroom's plain Share sends
+GRID_SIZE = 480
+LARGE_SIZE = 1600
+CAMERA_PREVIEW_SIDE = 2560  # long side of a camera's own preview, up to which it can stand in for the photo
+CAMERA_PREVIEW_BYTES = 4 * 1024 * 1024  # larger ones are the full photo, too slow to send for one view
 
 
 def format_group(name: str) -> str:
@@ -148,6 +157,19 @@ def apple_variant(name: str) -> str:
     return found.group(2).upper() if found else ""
 
 
+def is_small_export(photo: dict, record: dict) -> bool:
+    """An edit at exactly Lightroom's small size, of a photo that has more to give. A tight crop is not one."""
+
+    def side(item: dict) -> int:
+        return max(item.get("width") or 0, item.get("height") or 0)
+
+    return (
+        record["role"] == "edit"
+        and side(record) == SMALL_EXPORT
+        and any(side(item) > SMALL_EXPORT for item in photo["files"] if item["role"] == "original")
+    )
+
+
 def _capture_seconds(value: str) -> float | None:
     try:
         # Camera times are wall-clock values. The desktop's DST rules do not apply.
@@ -163,18 +185,22 @@ def _set_read_only(path: Path, read_only: bool) -> None:
         pass
 
 
+def is_to_edit(photo: dict) -> bool:
+    return any(tag.casefold() == TO_EDIT_TAG for tag in photo.get("tags", []))
+
+
 class Library:
     def __init__(self, data_root: Path, root: Path | None = None) -> None:
         self.data_root = data_root.resolve()
-        self.thumbnails_root = self.data_root / "thumbnails"
         self.cache_root = self.data_root / "manifest-cache"
-        self.thumbnails_root.mkdir(parents=True, exist_ok=True)
         self.cache_root.mkdir(parents=True, exist_ok=True)
         self.state = StateDB(self.data_root / "kira.sqlite3")
         self.lock = threading.RLock()
         self._stage_write_lock = threading.Lock()
         self.thumbnail_slots = threading.Semaphore(2)
+        self.preview_cache = PreviewCache(self.state)
         self.root: Path | None = None
+        self.changes = 0  # a different number means that shoots were loaded or changed since
         self.shoots: dict[str, dict] = {}
         self._summaries: dict[str, dict] = {}
         self._last_view: tuple[str, bytes] | None = None
@@ -194,12 +220,14 @@ class Library:
         """Load every shoot manifest, or the cached copies when the drive is unplugged."""
         with self.lock:
             self.root = Path(root)
+            self.changes += 1
             self.shoots.clear()
             self._summaries.clear()
             self._last_view = None
             self.by_sha.clear()
             self.by_time.clear()
             self.online = self.root.is_dir()
+            self.preview_cache.set_root(self.root)
             if self.online:
                 for name in (TRASH_DIR, UNMATCHED_DIR, STAGING_DIR):
                     (self.root / name).mkdir(exist_ok=True)
@@ -269,6 +297,7 @@ class Library:
         return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
     def _invalidate_views(self, shoot_id: str) -> None:
+        self.changes += 1
         self._summaries.pop(shoot_id, None)
         if self._last_view and self._last_view[0] == shoot_id:
             self._last_view = None
@@ -347,16 +376,20 @@ class Library:
 
     @staticmethod
     def effective_final(photo: dict) -> str | None:
-        """The pinned Final, otherwise the newest edit; unedited photos have none."""
+        """The pinned Final, otherwise the newest edit; unedited photos have none.
+
+        A small export never takes over from a full-size edit.
+        """
         pinned = photo.get("final")
-        latest = None
+        edits = []
         for record in photo["files"]:
             if pinned and record["name"] == pinned and record["role"] in {"original", "edit"}:
                 return pinned
             if record["role"] == "edit" and not record.get("missing"):
-                if latest is None or record.get("edit", 0) > latest.get("edit", 0):
-                    latest = record
-        return latest["name"] if latest else None
+                edits.append(record)
+        if len(edits) > 1:
+            edits.sort(key=lambda record: (not is_small_export(photo, record), record.get("edit", 0)))
+        return edits[-1]["name"] if edits else None
 
     def _edit_identity(self, path: Path, record: dict) -> str | None:
         """Cache by file content so renames, moves and offline browsing retain the comparison."""
@@ -622,9 +655,7 @@ class Library:
             "photo_count": len(kept),
             "rejected_count": len(photos) - len(kept),
             "edited_count": sum(1 for photo in kept if self.effective_final(photo)),
-            "to_edit_count": sum(
-                1 for photo in kept if any(tag.casefold() == TO_EDIT_TAG for tag in photo.get("tags", []))
-            ),
+            "to_edit_count": sum(map(is_to_edit, kept)),
             "first_capture": min(times, default=""),
             "last_capture": max(times, default=""),
             "cover": self._shoot_cover(kept, has_times=bool(times)),
@@ -647,7 +678,7 @@ class Library:
         for group in groups:
             for photo in sorted(group, key=lambda item: natural_key(item["stem"])):
                 if name := self._cover(photo):
-                    return {"photo_id": photo["id"], "file": name}
+                    return {"photo_id": photo["id"], "file": name, "quick_edit_hash": self._shown_edit(photo)[1]}
         return None
 
     def _cover(self, photo: dict) -> str | None:
@@ -684,6 +715,7 @@ class Library:
             "cover": self._cover(photo),
             "quick_edit": qe,
             "quick_edit_hash": quick_edit.quick_edit_hash(qe),
+            "small": [record["name"] for record in photo["files"] if is_small_export(photo, record)],
             "files": [
                 {
                     key: record.get(key)
@@ -993,6 +1025,62 @@ class Library:
         return image.rotate(turn, expand=True) if turn else image
 
     @staticmethod
+    def _stored_jpegs(path: Path, ranges: list[tuple[int, int]]) -> Iterator[bytes]:
+        """The JPEGs a camera stored inside its photo, smallest first. ``ranges`` lists those of a RAW file.
+
+        Phones store HDR gain maps in the same place, so in a JPEG only an image marked as a thumbnail counts.
+        """
+        with path.open("rb") as handle:
+            if path.suffix.casefold() in JPEG_EXTENSIONS:
+                with Image.open(handle) as photo:
+                    for index, entry in enumerate(getattr(photo, "mpinfo", {}).get(0xB002, ())):
+                        if index and entry["Attribute"]["MPType"].startswith("Large Thumbnail"):
+                            photo.seek(index)
+                            ranges.append((photo.offset, entry["Size"]))
+            for start, length in sorted(ranges, key=lambda item: item[1]):
+                if length <= CAMERA_PREVIEW_BYTES:
+                    handle.seek(start)
+                    yield handle.read(length)
+
+    def _camera_preview(self, path: Path, size: int) -> bytes | None:
+        """The camera's own preview of its photo as an upright JPEG, at least ``size`` a side, if it can stand in.
+
+        Reading a few hundred KB instead of the whole file is what keeps Kira quick on a USB drive.
+        """
+        ranges = []
+        metadata = read_metadata(path, raw_previews=ranges)
+        if metadata.get("edited") or metadata.get("shared"):
+            return None  # an editor can change the photo and leave the camera's preview of it behind
+        width, height = metadata["width"], metadata["height"]
+        if metadata["orientation"] in {5, 6, 7, 8}:
+            width, height = height, width  # stored previews lie the way the sensor does
+        try:
+            for data in self._stored_jpegs(path, ranges):
+                with Image.open(BytesIO(data)) as preview:
+                    # Black bars pad a preview whose shape differs from the photo's.
+                    same_shape = abs(preview.width * height / (preview.height * width) - 1) < 0.01
+                    if not same_shape or not size <= max(preview.size) <= CAMERA_PREVIEW_SIDE:
+                        continue
+                    orientation = preview.getexif().get(0x0112, 1)
+                return self._turned_jpeg(data, orientation if orientation != 1 else metadata["orientation"])
+        except (OSError, SyntaxError, ValueError, ZeroDivisionError, struct.error):  # an editor dropped or damaged it
+            pass
+        return None
+
+    @staticmethod
+    def _turned_jpeg(data: bytes, orientation: int) -> bytes:
+        """The same compressed picture, with its orientation in place of the EXIF it starts with."""
+        if not data.rstrip(b"\0").endswith(b"\xff\xd9"):
+            raise ValueError("The picture has no end")  # zeros in its place would decode without an error
+        start = 2
+        while data[start : start + 2] == b"\xff\xe1":
+            start += 2 + int.from_bytes(data[start + 2 : start + 4], "big")
+        exif = Image.Exif()
+        exif[0x0112] = orientation
+        block = exif.tobytes()
+        return b"\xff\xd8\xff\xe1" + struct.pack(">H", len(block) + 2) + block + data[start:]
+
+    @staticmethod
     def _video_frame(path: Path) -> Image.Image | None:
         """A keyframe about a second in (past any fade from black), turned upright."""
         if av is None:
@@ -1196,7 +1284,7 @@ class Library:
                 runner_up is None or runner_up[0] - best[0][0] >= visual.EDIT_MARGIN
             ):
                 if source_kind == "ipad":
-                    return self._attach(best[1:], "edit", "closest match among the photos sent to the iPad")
+                    return self._attach(best[1:], "edit", "closest match among the photos sent to mobile")
                 return self._review([best[1:]], "Looks like an edit of an existing photo")
         if source_kind == "ipad":
             return self._review([row[1:] for row in ranked[:3]], "Could not match this return to a photo")
@@ -1369,6 +1457,7 @@ class Library:
         return {
             "name": name,
             "status": status,
+            "small": is_small_export(photo, record),
             "role": role,
             "shoot_id": owner["id"],
             "photo_id": photo["id"],
@@ -1607,12 +1696,29 @@ class Library:
     def _source_files(self, source: Path) -> list[Path]:
         return sorted(map(Path, self._source_entries(source)), key=self._source_order)
 
-    def _recognise(
-        self, source: Path, files: dict[str, tuple[int, int]], progress: Callable | None = None
-    ) -> dict[str, tuple[str, str, str]]:
-        """Match a previous scan or import by path, size and time, then look up the digest in this library."""
+    def _remembered(self, source: Path, files: dict[str, tuple[int, int]]) -> dict[str, str]:
+        """The digests an earlier scan or import found, for the files that still have the same size and time."""
         receipts = self.state.import_receipts(source)
         scans = self.state.scanned_hashes(source)
+        found = {}
+        for path, (size, mtime) in files.items():
+            scan = scans.get(path)
+            digest = receipts.get(self.state.receipt_key(path, size, mtime))
+            if not digest and scan and scan[:2] == (size, mtime):
+                digest = scan[2]
+            if digest:
+                found[path] = digest
+        return found
+
+    def _recognise(
+        self,
+        source: Path,
+        files: dict[str, tuple[int, int]],
+        progress: Callable | None = None,
+        cancelled: threading.Event | None = None,
+    ) -> dict[str, tuple[str, str, str]]:
+        """Match a previous scan or import by path, size and time, then look up the digest in this library."""
+        remembered = self._remembered(source, files)
         found = {}
         unknown = []
         components = {}
@@ -1639,12 +1745,8 @@ class Library:
                 return True
             return False
 
-        for path, (size, mtime) in files.items():
-            scan = scans.get(path)
-            digest = receipts.get(self.state.receipt_key(path, size, mtime))
-            if not digest and scan and scan[:2] == (size, mtime):
-                digest = scan[2]
-            if digest:
+        for path in files:
+            if digest := remembered.get(path):
                 match(path, digest)
             else:
                 unknown.append(path)
@@ -1663,7 +1765,7 @@ class Library:
         candidates = [p for p in unknown if (os.path.basename(p).casefold(), files[p][0]) in names]
         matched = []
         for index, (path, digest, error) in enumerate(
-            ordered_parallel(candidates, lambda p: sha256_file(Path(p)), HASH_WORKERS), 1
+            ordered_parallel(candidates, lambda p: sha256_file(Path(p)), HASH_WORKERS, cancelled), 1
         ):
             if error is None and match(path, digest):
                 size, mtime = files[path]
@@ -1678,7 +1780,13 @@ class Library:
         return found
 
     def import_folder(
-        self, source: Path, shoot_id: str, *, source_kind: str = "folder", progress: Callable | None = None
+        self,
+        source: Path,
+        shoot_id: str,
+        *,
+        source_kind: str = "folder",
+        progress: Callable | None = None,
+        cancelled: threading.Event | None = None,
     ) -> dict:
         """Copy everything new from a card or folder into a shoot. The source is never changed.
 
@@ -1696,7 +1804,7 @@ class Library:
         files = self._source_entries(source)
         if progress:
             progress(0, len(files), "Looking for files the library already has")
-        known = self._recognise(source, files, progress)
+        known = self._recognise(source, files, progress, cancelled)
         report = {
             "total": len(files),
             "counts": {"duplicate": len(known)} if known else {},
@@ -1730,6 +1838,7 @@ class Library:
                 todo,
                 lambda path: self._stage(path, path.name),
                 STAGE_WORKERS,
+                cancelled,
                 discard=lambda staged: staged[0].unlink(missing_ok=True),
             ),
             start=1,
@@ -1788,21 +1897,86 @@ class Library:
     def source_summary(self, source: Path) -> dict:
         """What a card or folder holds, and when the new part was taken, without opening any file."""
         source = resolve_directory(str(source))
-        receipts = self.state.import_receipts(source)
-        total, new = 0, []
         try:
-            for path, (size, mtime) in self._source_entries(source).items():
-                if file_kind(path) in {"photo", "video"}:
-                    total += 1
-                    if receipts.get(self.state.receipt_key(path, size, mtime)) not in self.by_sha:
-                        new.append(mtime)
+            files = self._source_entries(source)
         except OSError as exc:
             raise KiraError(HTTPStatus.CONFLICT, f"Could not read {source}: {exc.strerror or exc}") from exc
+        remembered = self._remembered(source, files)
+        total, new = 0, []
+        for path, (_, mtime) in files.items():
+            if file_kind(path) in {"photo", "video"}:
+                total += 1
+                if remembered.get(path) not in self.by_sha:
+                    new.append(mtime)
         # Cameras write a file as they take it, so its date stands in for the capture time here.
         days = [str(datetime.fromtimestamp(mtime / 1e9).date()) for mtime in new if mtime > 0]
         return {"total": total, "new": len(new), "first": min(days, default=None), "last": max(days, default=None)}
 
     # -- Rescanning a shoot folder ----------------------------------------------------
+
+    def _shoot_files(self, shoot: dict) -> tuple[dict[Path, tuple[dict | None, dict]], dict[Path, os.stat_result]]:
+        """The files a shoot's manifest lists, and the files that are in its folders."""
+        tracked: dict[Path, tuple[dict | None, dict]] = {}
+        for photo in shoot["photos"].values():
+            for record in photo["files"]:
+                tracked[self.file_path(shoot, photo, record)] = (photo, record)
+        for record in shoot.get("loose", []):
+            tracked[shoot["path"] / record["name"]] = (None, record)
+
+        # Windows directory listings include file size and write time. Snapshot each
+        # folder once, before an overwritten original can be renamed into a new edit.
+        listed = {}
+        for folder in (shoot["path"], shoot["path"] / REJECTS_DIR, shoot["path"] / COPIES_DIR):
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if entry.is_file():
+                            listed[Path(entry.path)] = entry.stat()
+            except FileNotFoundError:
+                if folder == shoot["path"] or folder.exists():
+                    raise
+        return tracked, listed
+
+    @staticmethod
+    def _untracked(tracked: dict, listed: dict) -> list[Path]:
+        return [
+            path
+            for path in listed
+            if path not in tracked
+            and path.parent.name != COPIES_DIR
+            and path.name != MANIFEST_NAME
+            and not path.name.startswith((".", "~"))
+            and path.suffix.casefold() not in TEMPORARY_SUFFIXES
+            and file_kind(path) != "other"
+        ]
+
+    def folder_changes(self) -> list[dict]:
+        """Shoots whose folder no longer matches the manifest, from listings alone. ``rescan`` files the changes."""
+        self._require_online()
+        found = []
+        for shoot in list(self.shoots.values()):
+            change = {"shoot_id": shoot["id"], "name": shoot["name"], "added": 0, "changed": 0, "missing": []}
+            with self.lock:
+                if shoot["id"] not in self.shoots:
+                    continue
+                try:
+                    tracked, listed = self._shoot_files(shoot)
+                except OSError:
+                    self._require_online()  # an unplugged drive is not a deleted folder
+                    found.append({**change, "gone": True})
+                    continue
+                change["added"] = len(self._untracked(tracked, listed))
+                for path, (_, record) in tracked.items():
+                    info = listed.get(path)
+                    if record.get("missing"):
+                        change["added"] += bool(info and info.st_size == record["size"])  # it came back
+                    elif info is None:
+                        change["missing"].append(record["sha256"])
+                    elif (info.st_size, info.st_mtime_ns) != (record["size"], record["mtime_ns"]):
+                        change["changed"] += 1
+            if change["added"] or change["changed"] or change["missing"]:
+                found.append({**change, "gone": False})
+        return found
 
     def rescan(self, shoot_id: str) -> dict:
         """Notice files saved into the shoot folder by an editor, and files that changed or vanished."""
@@ -1811,26 +1985,7 @@ class Library:
         with self.lock:
             shoot = self.shoot(shoot_id)
             report["regrouped"] = self._regroup_legacy(shoot)
-            tracked: dict[Path, tuple[dict | None, dict]] = {}
-            for photo in shoot["photos"].values():
-                for record in photo["files"]:
-                    tracked[self.file_path(shoot, photo, record)] = (photo, record)
-            for record in shoot.get("loose", []):
-                tracked[shoot["path"] / record["name"]] = (None, record)
-
-            # Windows directory listings include file size and write time. Snapshot each
-            # folder once, before an overwritten original can be renamed into a new edit.
-            listed = {}
-            for folder in (shoot["path"], shoot["path"] / REJECTS_DIR, shoot["path"] / COPIES_DIR):
-                try:
-                    with os.scandir(folder) as entries:
-                        for entry in entries:
-                            if entry.is_file():
-                                listed[Path(entry.path)] = entry.stat()
-                except FileNotFoundError:
-                    if folder == shoot["path"] or folder.exists():
-                        raise
-
+            tracked, listed = self._shoot_files(shoot)
             for path, (photo, record) in tracked.items():
                 info = listed.get(path)
                 if info is None:
@@ -1864,16 +2019,7 @@ class Library:
                     record.update(sha256=digest, size=info.st_size, mtime_ns=info.st_mtime_ns)
                 self._touch(shoot)
 
-            untracked = [
-                path
-                for path in listed
-                if path not in tracked
-                and path.parent.name != COPIES_DIR
-                and path.name != MANIFEST_NAME
-                and not path.name.startswith((".", "~"))
-                and path.suffix.casefold() not in TEMPORARY_SUFFIXES
-                and file_kind(path) != "other"
-            ]
+            untracked = self._untracked(tracked, listed)
             order = {"photo": 0, "video": 1, "project": 2, "sidecar": 3}
             untracked.sort(key=lambda path: (order[file_kind(path)], natural_key(path.name)))
         for path in untracked:
@@ -2393,92 +2539,144 @@ class Library:
                     pass
         self.state.execute("DELETE FROM trash")
         self.state.execute("DELETE FROM trash_reasons")
+        with self.lock:
+            # Photos imported again and other copies still need the same previews.
+            waiting = self.state.execute("SELECT payload FROM review WHERE status='open'")
+            needed = {record["sha256"] for _, _, record in self.all_files()}
+            needed.update(json.loads(row["payload"]).get("sha256") for row in waiting)
+        self.preview_cache.discard({row["sha256"] for row in rows} - needed)
         return {"removed": removed, "items": rows}
 
     # -- Previews -------------------------------------------------------------------
 
-    def preview(self, shoot_id: str, photo_id: str, name: str, requested_size: int, *, qe: str = "") -> Path:
-        """A cached JPEG preview. Cached previews keep working while the drive is unplugged."""
+    def preview_enabled(self, bucket: str) -> bool:
+        """Whether new previews of this kind are saved. Saved ones are shown either way."""
+        return self.state.get(f"preview_enabled:{bucket}") != "0"
+
+    @staticmethod
+    def _shown_edit(photo: dict) -> tuple[dict | None, str]:
+        """The quick edit a photo shows, with its hash."""
+        adjustments = photo.get("quick_edit") if photo.get("kind", "photo") != "video" else None
+        return adjustments, quick_edit.quick_edit_hash(adjustments)
+
+    @staticmethod
+    def _preview_key(digest: str, size: int, edit: str = "") -> str:
+        return f"{digest}-{size}{f'-qe-{edit}' if edit else ''}"
+
+    def _tile(self, photo: dict) -> tuple[str, str, str] | None:
+        """The one tile the grid shows for a photo: its file, quick-edit hash and cache key."""
+        name = self._cover(photo)
+        if name is None:
+            return None
+        edit = self._shown_edit(photo)[1]
+        return name, edit, self._preview_key(self.file_record(photo, name)["sha256"], GRID_SIZE, edit)
+
+    def preview(
+        self, shoot_id: str, photo_id: str, name: str, requested_size: int, *, qe: str = "", prefetch: bool = False
+    ) -> bytes:
+        """A JPEG preview. The grid saves one tile per photo; ``prefetch`` leaves a large view unsaved."""
         shoot, photo = self.photo(shoot_id, photo_id)
         record = self.file_record(photo, name)
-        source = self.file_path(shoot, photo, record)
-        digest = record["sha256"]
-        size = 1600 if requested_size > 640 else 480
-        adjustments = photo.get("quick_edit") if qe and photo.get("kind", "photo") != "video" else None
-        qe_hash = quick_edit.quick_edit_hash(adjustments) if adjustments else ""
-        if adjustments and qe_hash and qe in {"1", qe_hash}:
-            destination = self.thumbnails_root / f"{digest}-{size}-qe-{qe_hash}.jpg"
-            if destination.exists():
-                return destination
-            # Prefer the 1600px base when available so tight crops stay sharp in 480px grid tiles.
-            high_res = self.thumbnails_root / f"{digest}-1600.jpg"
-            base = (
-                self._preview_of(source, digest, 1600)
-                if (high_res.exists() or source.is_file())
-                else self._preview_of(source, digest, size)
-            )
-            with self.thumbnail_slots:
-                if destination.exists():
-                    return destination
-                temporary = destination.with_name(f"{destination.stem}-{threading.get_ident()}.tmp")
-                try:
-                    with Image.open(base) as opened:
-                        edited = quick_edit.apply_quick_edit(opened, adjustments)
-                    edited.thumbnail((size, size), Image.Resampling.LANCZOS)
-                    edited.save(temporary, format="JPEG", quality=84)
-                    os.replace(temporary, destination)
-                except KiraError:
-                    raise
-                except Exception as exc:
-                    raise KiraError(HTTPStatus.NOT_FOUND, f"No preview for {source.name}") from exc
-                finally:
-                    temporary.unlink(missing_ok=True)
-            return destination
-        return self._preview_of(source, digest, requested_size)
+        adjustments, edit = self._shown_edit(photo)
+        if not qe or qe not in {"1", edit}:
+            adjustments, edit = None, ""
+        if requested_size > 640:
+            keep = not prefetch
+        else:
+            tile = self._tile(photo)
+            keep = tile is not None and tile[2] == self._preview_key(record["sha256"], GRID_SIZE, edit)
+        return self._preview_of(
+            self.file_path(shoot, photo, record),
+            record["sha256"],
+            requested_size,
+            group=shoot_id,
+            adjustments=adjustments,
+            keep=keep,
+            original=record["role"] == "original",
+        )
 
-    def review_preview(self, review_id: str, requested_size: int) -> Path:
+    def missing_tiles(self) -> list[tuple[str, str, str, str]]:
+        """Photos whose grid tile is not made yet, newest shoot first: what ``preview`` needs to make it."""
+        made = self.preview_cache.keys("grid")
+        missing = []
+        for summary in self.overview()["shoots"]:
+            with self.lock:
+                shoot = self.shoots.get(summary["id"], {"photos": {}})
+                for photo in sorted(shoot["photos"].values(), key=self._photo_order):
+                    tile = self._tile(photo)
+                    if tile and tile[2] not in made:
+                        missing.append((shoot["id"], photo["id"], tile[0], tile[1]))
+        return missing
+
+    def review_preview(self, review_id: str, requested_size: int) -> bytes:
         path = self.review_path(review_id)
         rows = self.state.execute("SELECT payload FROM review WHERE id=?", (review_id,))
-        return self._preview_of(path, json.loads(rows[0]["payload"])["sha256"], requested_size)
+        payload = json.loads(rows[0]["payload"])
+        return self._preview_of(
+            path, payload["sha256"], requested_size, group=payload["shoot_id"], original=not payload.get("edited")
+        )
 
-    def _preview_of(self, source: Path, digest: str, requested_size: int) -> Path:
-        size = 1600 if requested_size > 640 else 480
-        destination = self.thumbnails_root / f"{digest}-{size}.jpg"
-        if destination.exists():
-            return destination
+    def _preview_of(
+        self,
+        source: Path,
+        digest: str,
+        requested_size: int,
+        *,
+        group: str = "",
+        adjustments: dict | None = None,
+        keep: bool = True,
+        original: bool = True,
+    ) -> bytes:
+        """A saved preview, else a new one, which is saved when ``keep`` is set.
+
+        The large view of an ``original`` is the camera's own preview when it has one: already in the
+        file, it needs neither decoding nor a second copy.
+        """
+        size, bucket = (LARGE_SIZE, "large") if requested_size > 640 else (GRID_SIZE, "grid")
+        key = self._preview_key(digest, size, quick_edit.quick_edit_hash(adjustments))
+        if saved := self.preview_cache.get(bucket, key):
+            return saved
         if not source.is_file():
             raise KiraError(HTTPStatus.NOT_FOUND, "Preview is not available while the library drive is unplugged")
-        with self.thumbnail_slots:
-            if destination.exists():
-                return destination
-            temporary = destination.with_name(f"{destination.stem}-{threading.get_ident()}.tmp")
-            try:
-                suffix = source.suffix.casefold()
-                if suffix in VIDEO_EXTENSIONS:
-                    opened = self._video_frame(source)
-                    if opened is None:
-                        raise KiraError(HTTPStatus.NOT_FOUND, "This video has no frame to show")
-                elif suffix in RAW_EXTENSIONS:
-                    opened = self._raw_preview(source)
-                    if opened is None:
-                        raise KiraError(HTTPStatus.NOT_FOUND, "This RAW file has no embedded preview")
-                else:
-                    opened = Image.open(source)
-                    opened.draft("RGB", (size * 2, size * 2))
-                with opened:
-                    image = ImageOps.exif_transpose(opened)
-                    image.thumbnail((size, size), Image.Resampling.LANCZOS)
-                    if image.mode != "RGB":
-                        image = image.convert("RGB")
-                    image.save(temporary, format="JPEG", quality=84)
-                os.replace(temporary, destination)
-            except KiraError:
-                raise
-            except Exception as exc:  # undecodable formats have no preview
-                raise KiraError(HTTPStatus.NOT_FOUND, f"No preview for {source.name}") from exc
-            finally:
-                temporary.unlink(missing_ok=True)
-        return destination
+        try:
+            if original and size == LARGE_SIZE and not adjustments and (stored := self._camera_preview(source, size)):
+                return stored
+            with self.thumbnail_slots:
+                if saved := self.preview_cache.get(bucket, key):
+                    return saved
+                # A tight crop of a tile stays sharp only when it is cut from the large view.
+                image = self._render(source, LARGE_SIZE if adjustments else size)
+                if adjustments:
+                    image = quick_edit.apply_quick_edit(image.convert("RGB"), adjustments)
+                data = encode_preview(image, size)
+        except KiraError:
+            raise
+        except Exception as exc:  # undecodable formats have no preview
+            raise KiraError(HTTPStatus.NOT_FOUND, f"No preview for {source.name}") from exc
+        if keep and self.preview_enabled(bucket):
+            self.preview_cache.put(bucket, {key: data}, group)
+        return data
+
+    def _render(self, source: Path, size: int) -> Image.Image:
+        """The upright picture, at most ``size`` a side. A tile is made from the camera's own preview if it has one."""
+        suffix = source.suffix.casefold()
+        if suffix in VIDEO_EXTENSIONS:
+            opened = self._video_frame(source)
+            if opened is None:
+                raise KiraError(HTTPStatus.NOT_FOUND, "This video has no frame to show")
+        elif size == GRID_SIZE and (stored := self._camera_preview(source, size)):
+            opened = Image.open(BytesIO(stored))
+        elif suffix in RAW_EXTENSIONS:
+            opened = self._raw_preview(source)
+            if opened is None:
+                raise KiraError(HTTPStatus.NOT_FOUND, "This RAW file has no embedded preview")
+        else:
+            opened = Image.open(source)
+        with opened:
+            opened.draft("RGB", (size * 2, size * 2))
+            image = ImageOps.exif_transpose(opened)
+            image.thumbnail((size, size), Image.Resampling.LANCZOS)
+            return image
 
     def close(self) -> None:
         try:

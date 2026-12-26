@@ -95,6 +95,16 @@ def use(kira: dict) -> None:
     check("it has a preview", preview.startswith(b"\xff\xd8\xff"))
 
 
+def connect_google(token: str) -> None:
+    """Only as far as the address of Google's sign-in page, where people use their own account."""
+    if not (program / "app" / "google-oauth-client.json").exists():
+        print("--    built without a Google client", flush=True)
+        return
+    for service in ("drive", "photos"):
+        url = json.loads(ask("/api/google/connect", {"service": service}, token=token))["url"]
+        check(f"Google {service} asks for a sign-in and no file", url.startswith("https://accounts.google.com/"))
+
+
 def main() -> None:
     if bootstrap() or SHORTCUT.exists():
         raise SystemExit("Kira is already on this PC. Quit and remove it first.")
@@ -116,6 +126,7 @@ def main() -> None:
     print(f"      after {time.monotonic() - started:.1f} s", flush=True)
     check("with its data in the Windows profile", Path(kira["data_dir"]).samefile(profile / "Kira" / "data"))
     use(kira)
+    connect_google(kira["token"])
 
     stale = program / "app" / "stale.txt"
     stale.write_text("left over from an older version", encoding="utf-8")
@@ -127,10 +138,17 @@ def main() -> None:
     check("without leaving old files behind", not stale.exists())
     check("the settings are still there", again["token"] == kira["token"] and not again["suggested_library"])
 
-    subprocess.run([program / "unins000.exe", "/VERYSILENT", "/SUPPRESSMSGBOXES"], env=environment, timeout=300)
+    in_use = (profile / "Kira" / "webview" / "in use.txt").open("w", encoding="utf-8")
+    log = temp / "uninstall.log"
+    uninstall = [program / "unins000.exe", "/VERYSILENT", "/SUPPRESSMSGBOXES", f"/LOG={log}"]
+    subprocess.run(uninstall, env=environment, timeout=300)
     wait("removing it closes Kira and deletes it", lambda: not bootstrap() and not program.exists())
+    time.sleep(1)  # the cache comes after the program, and a file in it is still open
+    in_use.close()
+    # It goes on in the background, and what happens to the settings comes last.
+    wait("the uninstaller finishes", lambda: "Log closed." in log.read_text(encoding="utf-8", errors="replace"))
     check("also from the Start menu", not SHORTCUT.exists())
-    check("with its browser cache", not (profile / "Kira" / "webview").exists())
+    check("with its browser cache, even when that is in use for a moment", not (profile / "Kira" / "webview").exists())
     check(
         "but keeps the settings and the photos",
         (profile / "Kira/data/config.json").exists() and (temp / "Library").exists(),

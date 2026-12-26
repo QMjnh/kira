@@ -2,7 +2,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {
   driveGroups, filterPhotos, adjacentPhoto, triageChange, viewablePhotoFiles, defaultPhotoVersion, canQuickEditFile, finalButtonState,
-  shootNameFor,
+  shootNameFor, nearbyPhotos, previewWindow,
 } = require('../web/shoot.js');
 
 const original = {role: 'original', name: 'IMG.JPG'};
@@ -89,4 +89,93 @@ test('a drive shows one card per capture, not one per folder', () => {
   assert.equal(both.missing.length, 2);
   assert.equal(clip.video, true);
   assert.equal(copy.duplicates.length, 1);
+});
+
+test('previews load nearest first, ahead before behind, past videos and never beyond two each way', () => {
+  const photo = (id, kind = 'photo') => ({id, kind});
+  const photos = [photo(0), photo(1), photo(2), photo(3), photo(4, 'video'), photo(5), photo(6)];
+  const ids = (at, step) => nearbyPhotos(photos, photos[at], step).map((item) => item.id);
+  assert.deepEqual(ids(3, 1), [5, 2, 6, 1]);
+  assert.deepEqual(ids(3, -1), [2, 5, 1, 6]);
+  assert.deepEqual(ids(0, 1), [1, 2]);
+  assert.deepEqual(ids(4, 1), [5, 3, 6, 2]);
+  assert.deepEqual(nearbyPhotos(photos, photo(9), 1), []);
+});
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+// A preview window whose images load when the test says so.
+function fakePreviews(mayWarm = () => true) {
+  const images = [];
+  const previews = previewWindow({
+    mayWarm,
+    createImage: () => {
+      const img = {complete: false, decode: () => new Promise((resolve, reject) => Object.assign(img, {resolve, reject}))};
+      img.finish = async (ok = true) => { img.complete = true; (ok ? img.resolve : img.reject)(); await settle(); };
+      images.push(img);
+      return img;
+    },
+  });
+  return {previews, images, urls: () => images.map((img) => img.src)};
+}
+
+test('previews around the photo load one at a time after it, and are reused when shown', async () => {
+  const {previews, images, urls} = fakePreviews();
+  assert.equal(previews.show('b', ['c', 'a']).img, images[0]);
+  await settle();
+  assert.deepEqual(urls(), ['b']);
+  for (const img of [0, 1, 2]) await images[img].finish();
+  assert.deepEqual(urls(), ['b', 'c&prefetch=1', 'a&prefetch=1']);
+
+  const next = previews.show('c', ['d', 'b', 'a']);
+  assert.equal(await next.ready, images[1]);
+  await settle();
+  assert.deepEqual(urls().slice(3), ['d&prefetch=1']);
+  await images[3].finish();
+  assert.equal(previews.show('b', ['a', 'c', 'd']).img, images[0]);
+  await settle();
+  assert.equal(images.length, 4);
+});
+
+test('moving on stops what is no longer needed and lets go of what is out of reach', async () => {
+  const {previews, images, urls} = fakePreviews();
+  const first = previews.show('a', ['b', 'c']);
+  await images[0].finish();
+  previews.show('x', ['y']); // b was on its way
+  assert.equal(images[1].src, '');
+  images[1].reject();
+  await images[2].finish();
+  assert.deepEqual(urls().slice(2), ['x', 'y&prefetch=1']);
+  assert.notEqual(previews.show('a', []), first);
+  assert.equal(urls().at(-1), 'a');
+  previews.clear();
+  assert.equal(urls().at(-1), '');
+});
+
+test('a photo reached while it loads ahead is not asked for twice, unless that failed', async () => {
+  const {previews, images, urls} = fakePreviews();
+  previews.show('a', ['b']);
+  await images[0].finish();
+  assert.equal(previews.show('b', ['a']).img, images[1]);
+  await images[1].finish(false);
+  const again = previews.show('b', ['a']);
+  assert.deepEqual(urls(), ['a', 'b&prefetch=1', 'b']);
+  await images[2].finish(false);
+  await assert.rejects(again.ready);
+});
+
+test('nothing loads ahead while the page is hidden, and a video only loads its neighbours', async () => {
+  let visible = true;
+  const {previews, images, urls} = fakePreviews(() => visible);
+  assert.equal(previews.show('', ['b', 'c']), null);
+  await settle();
+  assert.deepEqual(urls(), ['b&prefetch=1']);
+  visible = false;
+  previews.pause();
+  await images[0].finish();
+  assert.equal(images.length, 1);
+  visible = true;
+  previews.resume();
+  await settle();
+  assert.deepEqual(urls(), ['b&prefetch=1', 'c&prefetch=1']);
 });

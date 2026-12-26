@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import re
 import shutil
 import struct
 import tempfile
@@ -12,6 +13,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from datetime import UTC, datetime, timedelta
@@ -23,12 +25,13 @@ import av
 from PIL import Image, ImageDraw
 
 from kira import archives
-from kira.api import APP_ROOT, KiraHTTPServer
+from kira.api import APP_ROOT, KiraHTTPServer, KiraRequestHandler
 from kira.app import KiraApp
 from kira.errors import KiraError
 from kira.google_photos_web import GooglePhotosWebError
 from kira.gphotos import google_hash_of
 from kira.gpindex import dedup_key_of
+from kira.ipad import SHORTCUT_INSTALLER, SHORTCUT_VERSIONS
 from kira.library import Library
 from kira.main import STATIC_ROOT
 from kira.metadata import read_metadata
@@ -70,15 +73,30 @@ class FakeWeb:
 
     def __init__(self) -> None:
         self.held: dict[str, dict] = {}
+        self.states: dict[str, dict] = {}
         self.archived: list[str] = []
+        self.trashed: list[str] = []
         self.albums: dict[str, list[str]] = {}
 
-    def hold(self, path: Path) -> None:
+    def hold(self, path: Path, **state: bool) -> str:
         value = google_hash_of(path)
         self.held[value] = {"media_key": f"m-{len(self.held)}", "dedup_key": f"d-{len(self.held)}"}
+        self.states[self.held[value]["media_key"]] = state
+        return self.held[value]["media_key"]
 
     def lookup_hashes(self, hashes: list[str]) -> dict[str, dict]:
         return {value: self.held[value] for value in hashes if value in self.held}
+
+    def cleanup_states(self, items: list[dict]) -> dict[str, dict]:
+        usual = {"favorite": False, "original_quality": True, "app_upload": False, "shared": False}
+        return {
+            key: {**usual, **self.states.get(key, {}), "archived": key in self.archived}
+            for key in (item["media_key"] for item in items)
+            if key not in self.trashed
+        }
+
+    def trash(self, items: list[dict]) -> None:
+        self.trashed += [item["media_key"] for item in items]
 
     def archive(self, items: list[dict]) -> list[str]:
         self.archived += [item["media_key"] for item in items]
@@ -157,6 +175,99 @@ class LibraryWorkflowTest(unittest.TestCase):
         done = self.wait(task)
         self.assertEqual(done["state"], "done", done.get("error"))
         return done["result"]
+
+    def test_preview_cache_separates_tiles_large_images_and_speculative_reads(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        source = make_photo(self.card / "IMG_001.JPG", taken="2026:07:01 09:00:00", make="Apple", model="iPhone")
+        shoot_id = self.import_card()["shoot_id"]
+        photo = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]
+        url = f"/api/shoots/{shoot_id}/photos/{photo['id']}/{photo['cover']}/preview"
+        settings = "/api/preview-cache"
+
+        def action(bucket, operation):
+            return self.request("POST", settings, {"bucket": bucket, "action": operation})["buckets"]
+
+        self.assertTrue(self.request("GET", url + "?size=1600&prefetch=1"))
+        self.assertEqual(self.request("GET", settings)["buckets"]["large"]["count"], 0)
+        tile = self.request("GET", url + "?size=480")
+        request = urllib.request.Request(
+            self.base + url + "?size=480", headers={"X-Kira-Token": self.token}, method="HEAD"
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(int(response.headers["Content-Length"]), len(tile))
+            self.assertEqual(response.read(), b"")
+        large = self.request("GET", url + "?size=1600")
+        stats = self.request("GET", settings)
+        self.assertTrue(stats["online"])
+        self.assertTrue(Path(stats["path"]).is_relative_to(self.library_root.parent))
+        self.assertFalse(Path(stats["path"]).is_relative_to(self.data))
+        self.assertFalse((self.data / "thumbnails").exists())
+        self.assertEqual(stats["buckets"]["grid"]["count"], 1)
+        self.assertEqual(stats["buckets"]["large"]["count"], 1)
+        self.assertGreaterEqual(stats["buckets"]["large"]["bytes"], len(large))
+
+        with patch.object(self.app.library.preview_cache, "clear", side_effect=KiraError(409, "Drive is busy")):
+            with self.assertRaises(urllib.error.HTTPError) as failed:
+                action("large", "clear")
+            self.assertEqual(failed.exception.code, 409)
+        self.assertTrue(self.request("GET", settings)["buckets"]["large"]["enabled"])
+        buckets = action("large", "clear")
+        self.assertFalse(buckets["large"]["enabled"])
+        self.assertEqual(buckets["large"]["count"], 0)
+        self.assertEqual(buckets["grid"]["count"], 1)
+        self.assertEqual(self.request("GET", url + "?size=1600"), large)
+        self.assertEqual(action("large", "enable")["large"]["count"], 0)
+        self.request("GET", url + "?size=1600")
+        self.assertEqual(action("grid", "disable")["grid"]["count"], 1)
+        with patch.object(self.app.tiles, "invalidate") as invalidate:
+            buckets = action("grid", "rebuild")
+            invalidate.assert_called_once()
+        self.assertTrue(buckets["grid"]["enabled"])
+        self.assertEqual(buckets["grid"]["count"], 0)
+        self.assertEqual(buckets["large"]["count"], 1)
+        self.assertTrue(source.is_file())
+        self.assertEqual(self.request("GET", url + "?size=480"), tile)
+
+    def test_preview_cache_controls_validate_requests_without_creating_missing_drive(self) -> None:
+        settings = "/api/preview-cache"
+        self.assertFalse(self.request("GET", settings)["online"])
+        with patch.object(KiraRequestHandler, "_is_loopback", return_value=False):
+            for method in ("GET", "POST"):
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    self.request(method, settings)
+                self.assertEqual(denied.exception.code, 403)
+        for action, bucket, expected in (("clear", "../", 400), ("drop", "grid", 400), ("clear", "large", 409)):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request("POST", settings, {"bucket": bucket, "action": action})
+            self.assertEqual(error.exception.code, expected)
+        self.assertFalse(self.library_root.exists())
+
+    def test_google_preview_rejects_broken_response_and_recovers_on_reconnect(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        self.app.library.state.execute(
+            """INSERT INTO gp_items (media_key, dedup_key, thumbnail_url, width, height, video, archived, owned, seen_at)
+               VALUES ('k', 'd', 'https://example.invalid/preview', 32, 20, 0, 0, 1, '')"""
+        )
+        url = "/api/gphotos/thumbnail?key=k&size=400"
+        folder = self.temp / "away"
+        buf = BytesIO()
+        Image.new("RGB", (32, 20), "red").save(buf, "JPEG")
+        with patch.object(self.app.gphotos_index.web, "thumbnail", return_value=b"invalid") as fetch:
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request("GET", url)
+            self.assertEqual(error.exception.code, 502)
+            fetch.return_value = buf.getvalue()
+            self.library_root.rename(folder)
+            try:
+                self.assertTrue(self.request("GET", url))
+                self.assertFalse(self.library_root.exists())
+                self.assertFalse((self.data / "gphotos-thumbnails").exists())
+            finally:
+                folder.rename(self.library_root)
+            expected = self.request("GET", url)
+            self.assertEqual(self.request("GET", url), expected)
+            self.assertEqual(fetch.call_count, 3)
 
     def test_import_recognises_files_already_in_library_without_copying(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
@@ -297,7 +408,9 @@ class LibraryWorkflowTest(unittest.TestCase):
         returned = self.request("POST", "/api/ipad/receive?name=export.jpg", raw=edit.read_bytes())
         self.assertEqual(returned["role"], "edit")
         self.assertEqual(returned["photo_id"], photo_ids["DSC00002"])
-        self.assertFalse(any(shoot["name"] == "iPad inbox" for shoot in self.request("GET", "/api/library")["shoots"]))
+        self.assertFalse(
+            any(shoot["name"] == "Mobile inbox" for shoot in self.request("GET", "/api/library")["shoots"])
+        )
         # Clearing keeps the delivery record, so the iPad still counts as having it.
         resend = {"shoot_id": shoot_id, "photo_ids": [photo_ids["DSC00002"]]}
         self.assertEqual(self.request("POST", "/api/ipad/send", resend)["on_ipad"], ["DSC00002"])
@@ -352,9 +465,80 @@ class LibraryWorkflowTest(unittest.TestCase):
             edit = make_photo(
                 self.temp / "export.jpg", taken=f"2026:07:01 10:0{i}:00", software="Lightroom", seed=i, tint=35
             )
-            self.assertEqual(fetch(upload, edit.read_bytes()).decode(), f"Saved Photo {i}_edit1.jpg")
-            self.assertIn("already in the library", fetch(upload, edit.read_bytes()).decode())
+            send = f"{upload}&version={SHORTCUT_VERSIONS['Send to Kira']}"
+            self.assertEqual(fetch(send, edit.read_bytes()).decode(), f"Saved Photo {i}_edit1.jpg")
+            self.assertIn("already in the library", fetch(send, edit.read_bytes()).decode())
         self.assertTrue(all(item["returned"] for item in self.request("GET", "/api/ipad/outbox")["items"]))
+
+    @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
+    def test_ipad_shortcuts_hear_about_newer_versions_of_themselves(self, _local_ip) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        outbox = self.request("GET", "/api/ipad/outbox")
+        upload, manifest, cleanup = outbox["return_url"], outbox["import_url"], outbox["replace_url"]
+
+        def fetch(url, body=None):
+            with urllib.request.urlopen(url, data=body, timeout=10) as response:
+                return response.read()
+
+        def shortcuts(state):
+            return {item["name"] for item in self.request("GET", "/api/ipad/outbox")["shortcuts"] if item[state]}
+
+        self.assertEqual({item["name"] for item in outbox["shortcuts"]}, set(SHORTCUT_VERSIONS))
+        self.assertEqual(shortcuts("installed") | shortcuts("outdated"), set())
+
+        # The first shortcuts did not send a version, but each makes requests of its own. The connection test does not count.
+        fetch(manifest + "&connect=1&format=return")
+        fetch(manifest + "&connect=1")
+        self.assertEqual(shortcuts("installed"), set())
+        edit = make_photo(self.temp / "export.jpg", taken="2026:07:01 10:00:00", seed=1)
+        first_run = {
+            "Kira Import": (manifest,),
+            "Kira Photos": (manifest + "&destination=photos&mode=chunks",),
+            "Kira Cleanup": (cleanup,),
+            "Send to Kira": (upload, edit.read_bytes()),
+            "Kira + Photos": (upload + "&photos=1", edit.read_bytes()),
+        }
+        for count, request in enumerate(first_run.values(), start=1):
+            fetch(*request)
+            self.assertEqual(shortcuts("outdated"), set(list(first_run)[:count]))
+
+        # Sharing says so too, once a day.
+        self.assertEqual(self.app.outbox.update_hint("Send to Kira"), "")
+        self.app.outbox._update_hints.clear()
+        self.assertTrue(
+            fetch(*first_run["Send to Kira"]).decode().endswith(" · Update Send to Kira on Kira's Mobile page")
+        )
+        self.assertNotIn("Update", fetch(*first_run["Send to Kira"]).decode())
+        self.assertIn(" · Update Kira + Photos on", fetch(*first_run["Kira + Photos"]).decode())
+
+        def address(link):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+            self.assertEqual((link.split("?")[0], query["name"]), ("shortcuts://run-shortcut", [SHORTCUT_INSTALLER]))
+            return query["text"][0]
+
+        links = {item["name"]: item["url"] for item in outbox["shortcuts"]}
+        self.assertEqual(fetch(address(links["Kira Cleanup"]) + "&name=1&version=1"), b"Kira Cleanup")
+        self.assertEqual(shortcuts("installed") - set(first_run), {SHORTCUT_INSTALLER})
+        self.assertIn("Kira Cleanup", shortcuts("outdated"))  # Only asked for its name so far.
+        for name in SHORTCUT_VERSIONS:
+            with urllib.request.urlopen(address(links[name]), timeout=10) as response:
+                self.assertEqual(response.headers.get_filename(), f"{name}.shortcut")
+                self.assertEqual(response.read(), (STATIC_ROOT / "shortcuts" / f"{name}.shortcut").read_bytes())
+            self.assertIn(name, shortcuts("installed"))
+            self.assertNotIn(name, shortcuts("outdated"))
+        fetch(cleanup)  # An old "Kira Cleanup 2" that is still around.
+        self.assertEqual(shortcuts("outdated"), {"Kira Cleanup"})
+        fetch(cleanup + f"&version={SHORTCUT_VERSIONS['Kira Cleanup']}")
+        self.assertEqual(shortcuts("outdated"), set())
+
+        for refused_url, status in (
+            (cleanup + "&version=x", 400),
+            (address(links["Kira Cleanup"]).replace("Cleanup", "Import"), 401),
+            (self.base + "/api/ipad/shortcut/Kira%20Cleanup.shortcut", 401),
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                fetch(refused_url)
+            self.assertEqual(refused.exception.code, status)
 
     @patch("kira.api.discover_local_ip", return_value="127.0.0.1")
     def test_apple_photos_import_uses_one_camera_jpeg_and_leaves_raw_only_for_lightroom(self, _local_ip) -> None:
@@ -647,7 +831,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [second["id"]], "rejected": True})
         self.assertTrue((self.library_root / "2026" / "2026-07 NYC" / "_rejects" / "DSC00002.JPG").exists())
 
-        # Only the matching JPEG and pinned Final go to Drive, regardless of other edits or rejects.
+        # Only the matching JPEG and pinned Final are backed up, regardless of other edits or rejects.
         [archive] = archives.plan(self.app.library)
         self.assertEqual([m.name for m in archive.members], ["Finals/DSC00001_edit1.jpg", "Unedited/DSC00001.JPG"])
 
@@ -685,6 +869,153 @@ class LibraryWorkflowTest(unittest.TestCase):
             self.assertEqual(self.app.photos.upload_finals()["removed"], 2)
             self.assertEqual(fake.albums["★ All Finals"], [])
             self.assertEqual(fake.archived, ["m-0"])
+
+    def test_a_small_export_never_replaces_a_full_size_final_and_says_so(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Shot.JPG", taken=taken, size=(3600, 2400))
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        photo_id = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]["id"]
+        warning = "Small copy (2048 px)"
+
+        def send(width: int, tint: int, height: int = 0) -> str:
+            size = (width, height or width * 2 // 3)
+            edit = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", size=size, tint=tint)
+            query = f"name=x.jpg&format=text&version={SHORTCUT_VERSIONS['Send to Kira']}"
+            return self.request("POST", f"/api/ipad/receive?{query}", raw=edit.read_bytes()).decode()
+
+        def view() -> dict:
+            return self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]
+
+        # With nothing better it is the Final, but the iPad hears about it right away.
+        self.assertRegex(send(2048, 10), rf"^Saved Shot_edit1.jpg · {re.escape(warning)}")
+        self.assertEqual((view()["final"], view()["small"]), ("Shot_edit1.jpg", ["Shot_edit1.jpg"]))
+        self.assertEqual(send(3600, 20), "Saved Shot_edit2.jpg")
+        self.assertEqual(view()["final"], "Shot_edit2.jpg")
+        self.assertIn(warning, send(2048, 40))
+        self.assertEqual((view()["final"], view()["small"]), ("Shot_edit2.jpg", ["Shot_edit1.jpg", "Shot_edit3.jpg"]))
+        self.assertEqual([m.name for m in archives.plan(self.app.library)[0].members][0], "Finals/Shot_edit2.jpg")
+
+        # A tight crop has few pixels too, but nobody shrank it.
+        self.assertEqual(send(1500, 50, 900), "Saved Shot_edit4.jpg")
+        self.assertEqual(view()["final"], "Shot_edit4.jpg")
+        # Choosing the small one by hand still works.
+        self.request("POST", f"/api/shoots/{shoot_id}/final", {"photo_id": photo_id, "name": "Shot_edit3.jpg"})
+        self.assertEqual(view()["final"], "Shot_edit3.jpg")
+
+    def test_a_small_export_of_a_small_photo_is_an_ordinary_edit(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Shot.JPG", taken=taken, size=(2048, 1365))
+        self.import_card("Trip")
+        edit = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", size=(2048, 1365), tint=20)
+        self.assertFalse(self.request("POST", "/api/ipad/receive?name=x.jpg", raw=edit.read_bytes())["small"])
+
+    def test_clean_up_waits_until_google_photos_has_the_final(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Shot.JPG", taken=taken)
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        photos, fake = self.app.photos, FakeWeb()
+        photos.web = fake
+        folder = self.library_root / "2026" / "Trip"
+
+        def edit(tint: int) -> Path:
+            export = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", tint=tint)
+            return folder / self.request("POST", "/api/ipad/receive?name=x.jpg", raw=export.read_bytes())["file"]
+
+        fake.hold(folder / "Shot.JPG")
+        fake.hold(edit(20))
+        second = edit(40)
+        # The first edit is the only one Google Photos shows, so hiding it would leave the photo without any.
+        self.assertEqual(photos.cleanup_plan()["items"], [])
+        fake.hold(second)
+        items = photos.cleanup_plan()["items"]
+        self.assertEqual({item["name"] for item in items}, {"Shot.JPG", "Shot_edit1.jpg"})
+
+        # A list from before a newer edit arrived must not hide them either.
+        third = edit(60)
+        keys = [item["media_key"] for item in items]
+        with self.assertRaisesRegex(KiraError, "Find copies again"):
+            photos.cleanup_apply(keys)
+        self.assertEqual(fake.archived, [])
+        fake.hold(third)
+        self.assertEqual(photos.cleanup_apply(keys), {"trash": 0, "archive": 2, "reject": 0})
+
+        # A rejected photo has no Final to wait for.
+        photo_id = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]["id"]
+        self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [photo_id], "rejected": True})
+        self.assertTrue(photos.cleanup_plan()["items"])
+
+    def test_tidy_up_only_trashes_what_no_phone_holds(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        taken = "2026:07:01 10:00:00"
+        make_photo(self.card / "Shot.JPG", taken=taken)
+        make_photo(self.card / "Miss.JPG", taken="2026:07:01 11:00:00", seed=3)
+        shoot_id = self.import_card("Trip")["shoot_id"]
+        library, photos, fake = self.app.library, self.app.photos, FakeWeb()
+        photos.web = fake
+        state = library.state
+        folder = self.library_root / "2026" / "Trip"
+        by_stem = {photo["stem"]: photo for photo in library.shoots[shoot_id]["photos"].values()}
+
+        def edit(tint: int, *, uploaded: bool = True, **google: bool) -> str:
+            export = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", tint=tint)
+            name = self.request("POST", "/api/ipad/receive?name=x.jpg", raw=export.read_bytes())["file"]
+            digest = hashlib.sha256((folder / name).read_bytes()).hexdigest()
+            if uploaded:
+                state.execute("INSERT INTO gphotos_uploads VALUES (?,'id',NULL,'now')", (digest,))
+            return fake.hold(folder / name, app_upload=uploaded, **google), digest
+
+        ours, ours_sha = edit(10)
+        on_ipad, on_ipad_sha = edit(20)
+        state.execute("INSERT INTO ipad_replacements VALUES ('item',?,'verified',1)", (on_ipad_sha,))
+        shared, _ = edit(30, shared=True)
+        favorite, _ = edit(40, favorite=True)
+        from_phone, _ = edit(50, uploaded=False)
+        final, _ = edit(60, uploaded=False)
+        self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [by_stem["Miss"]["id"]], "rejected": True})
+        miss = fake.hold(folder / "_rejects" / "Miss.JPG")
+
+        # Google's file search never returns a photo it compressed. The last scan still lists it.
+        original = google_hash_of(folder / "Shot.JPG")
+        state.execute(
+            """INSERT INTO gp_items (media_key, dedup_key, thumbnail_url, width, height, video, archived, owned, seen_at)
+               VALUES ('m-small',?,'',640,480,0,0,1,'now')""",
+            (dedup_key_of(original),),
+        )
+
+        def actions() -> dict[str, str]:
+            return {item["media_key"]: item["action"] for item in photos.cleanup_plan()["items"]}
+
+        # With the Final itself archived, every other version is all the timeline has.
+        fake.archived = [final]
+        self.assertEqual(actions(), {miss: "reject"})
+        fake.archived = []
+        # A compressed Final is no reason to give up a better file.
+        fake.states[final]["original_quality"] = False
+        self.assertEqual(actions()[ours], "archive")
+        fake.states[final]["original_quality"] = True
+        expected = {ours: "trash", on_ipad: "archive", shared: "archive", from_phone: "archive", "m-small": "archive"}
+        self.assertEqual(actions(), {**expected, miss: "reject"})
+
+        # Saved to the iPad after the list was made: the trash would reach the iPad too.
+        state.execute("INSERT INTO ipad_replacements VALUES ('item',?,'verified',1)", (ours_sha,))
+        with self.assertRaisesRegex(KiraError, "Find copies again"):
+            photos.cleanup_apply([ours])
+        self.assertEqual((fake.trashed, fake.archived), ([], []))
+        state.execute("DELETE FROM ipad_replacements WHERE edit_sha=?", (ours_sha,))
+
+        everything = [item["media_key"] for item in self.request("GET", "/api/photos/cleanup")["items"]]
+        done = self.wait(self.request("POST", "/api/photos/cleanup/apply", {"media_keys": everything}))
+        self.assertEqual(done["result"], {"trash": 1, "archive": 4, "reject": 1})
+        self.assertEqual((fake.trashed, fake.albums), ([ours], {"Rejects": [miss]}))
+        self.assertEqual(set(fake.archived), {on_ipad, shared, from_phone, "m-small", miss})
+        self.assertEqual(self.request("GET", "/api/photos/cleanup")["items"], [])
+        self.assertEqual(actions(), {})
+        self.assertNotIn(favorite, fake.archived)
+        # Chosen as the Final again later, the trashed edit has to be uploaded again.
+        self.assertFalse(state.execute("SELECT 1 FROM gphotos_uploads WHERE sha256=?", (ours_sha,)))
 
     def test_ipad_auto_backup_keeps_one_uploader_in_both_orders(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
@@ -1010,10 +1341,22 @@ class LibraryWorkflowTest(unittest.TestCase):
 
         # Thumbnails come through Kira's session, once, and only for scanned items.
         fetched = []
-        fake.thumbnail = lambda url, size: fetched.append((url, size)) or b"thumb-jpeg"
+        source = BytesIO()
+        Image.new("RGB", (400, 400), "teal").save(source, "PNG")
+        fake.thumbnail = lambda url, size: fetched.append((url, size)) or source.getvalue()
         for _ in range(2):
-            self.assertEqual(self.request("GET", "/api/gphotos/thumbnail?key=g1&size=400"), b"thumb-jpeg")
+            tile = self.request("GET", "/api/gphotos/thumbnail?key=g1&size=400")
+            with Image.open(BytesIO(tile)) as image:
+                self.assertEqual((image.format, image.size), ("JPEG", (400, 400)))
         self.assertEqual(fetched, [("https://lh3.example/g1", 400)])
+        self.request("GET", "/api/gphotos/thumbnail?key=g1&size=1600")
+        self.assertEqual(fetched[-1], ("https://lh3.example/g1", 1600))
+        cleared = self.request("POST", "/api/preview-cache", {"action": "clear", "bucket": "google_grid"})
+        self.assertEqual(cleared["buckets"]["google_grid"]["count"], 0)
+        self.assertEqual(cleared["buckets"]["google_large"]["count"], 1)
+        self.request("GET", "/api/gphotos/thumbnail?key=g1&size=400")
+        self.assertEqual(self.request("GET", "/api/preview-cache")["buckets"]["google_grid"]["count"], 0)
+        self.assertFalse((self.data / "gphotos-thumbnails").exists())
         with self.assertRaises(urllib.error.HTTPError) as unknown:
             self.request("GET", "/api/gphotos/thumbnail?key=..%5C..%5Cconfig&size=400")
         self.assertEqual(unknown.exception.code, 404)
@@ -1389,7 +1732,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertEqual(status["pending_bytes"], original.stat().st_size + edit.stat().st_size)
         saved = self.temp / "saved.zip"
 
-        def upload(path, name, parent, digest):
+        def upload(path, name, parent, digest, task=None):
             self.assertEqual((name, parent), ("Drive.zip", "folder:2026"))
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
             shutil.copyfile(path, saved)
@@ -1416,7 +1759,7 @@ class LibraryWorkflowTest(unittest.TestCase):
             self.assertEqual(len(drive.backup()["failed"]), 1)
         self.assertEqual(drive.status()["pending"], 1)
 
-        def update(path, size, name, parent, digest, previous):
+        def update(path, size, name, parent, digest, previous, task=None):
             self.assertEqual(previous["file_id"], "zip-id")
             return upload(path, name, parent, digest)
 
@@ -1584,7 +1927,8 @@ class LibraryWorkflowTest(unittest.TestCase):
         shoot_id = self.import_card()["shoot_id"]
         photo = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]
         self.request("POST", "/api/ipad/send", {"shoot_id": shoot_id, "photo_ids": [photo["id"]]})
-        upload = self.request("GET", "/api/ipad/outbox")["return_url"] + "&photos=1"
+        version = SHORTCUT_VERSIONS["Kira + Photos"]
+        upload = self.request("GET", "/api/ipad/outbox")["return_url"] + f"&photos=1&version={version}"
 
         def send(tint):
             edit = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", tint=tint)
@@ -1799,7 +2143,7 @@ class LibraryWorkflowTest(unittest.TestCase):
 
     def test_ipad_setup_downloads_signed_shortcuts_with_their_launch_names(self) -> None:
         page = self.request("GET", "/").decode()
-        for name in ("Kira Photos", "Kira Import", "Send to Kira", "Kira + Photos", "Kira Cleanup"):
+        for name in SHORTCUT_VERSIONS:
             filename = f"{name}.shortcut"
             path = "/shortcuts/" + filename.replace(" ", "%20")
             self.assertIn(f'href="{path}"', page)

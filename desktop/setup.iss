@@ -124,6 +124,20 @@ begin
   Result := Result + '\Kira';
 end;
 
+procedure DeleteBrowserCache;
+var
+  I: Integer;
+begin
+  { Something may still be using a file in it, such as a browser that is slow to close. }
+  for I := 1 to 40 do
+  begin
+    DelTree(Profile + '\webview', True, True, True);
+    if not DirExists(Profile + '\webview') then
+      exit;
+    Sleep(250);
+  end;
+end;
+
 procedure DeleteSettings;
 begin
   { Only what Kira itself keeps there. }
@@ -138,7 +152,7 @@ procedure CurUninstallStepChanged(Step: TUninstallStep);
 begin
   if Step <> usPostUninstall then
     exit;
-  DelTree(Profile + '\webview', True, True, True);
+  DeleteBrowserCache;
   if DirExists(Profile) and (SuppressibleMsgBox(
       'Also remove Kira''s settings, thumbnails and Google sign-in from this PC?' + #13#10#13#10
       + 'Your photo library is not touched either way.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES) then

@@ -28,14 +28,16 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import qrcode
 import qrcode.image.svg
 
-from . import APP_NAME, APP_VERSION, archives
+from . import APP_NAME, APP_VERSION
 from .app import KiraApp, suggested_library
 from .errors import KiraError
 from .google_auth import SERVICES, GoogleError
+from .ipad import SHORTCUT_INSTALLER, SHORTCUT_VERSIONS
 from .logs import log
 from .media import CHUNK_COPY_SIZE, browse_directories, reveal_directory, safe_download_name, safe_filename
 from .metadata import file_kind
 from .paths import APP_ROOT, adopt_data_dir
+from .preview_cache import BUCKETS
 from .sources import camera_cards
 from .winshell import keep_awake
 
@@ -48,6 +50,7 @@ NETWORK_ADDRESS = "0.0.0.0"
 # Routes that are not desktop-only are the ones the iPad and its Shortcuts use.
 AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "network"), ("POST",), "_h_network", True),
+    (("api", "preview-cache"), ("GET", "POST"), "_h_preview_cache", True),
     (("api", "data-folder"), ("POST",), "_h_data_folder", True),
     (("api", "library"), ("GET",), "_h_library", False),
     (("api", "library", "root"), ("POST",), "_h_library_root", True),
@@ -88,6 +91,9 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "source", "trash-copies"), ("POST",), "_h_source_trash_copies", True),
     (("api", "trash"), ("GET",), "_h_trash", True),
     (("api", "trash", "empty"), ("POST",), "_h_trash_empty", True),
+    (("api", "sync"), ("GET",), "_h_sync", True),
+    (("api", "sync", "check"), ("POST",), "_h_sync_check", True),
+    (("api", "sync", "run"), ("POST",), "_h_sync_run", True),
     (("api", "tasks"), ("GET",), "_h_tasks", False),
     (("api", "tasks", "{task_id}"), ("GET",), "_h_task", False),
     (("api", "tasks", "{task_id}", "cancel"), ("POST",), "_h_task_cancel", True),
@@ -107,6 +113,7 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "ipad", "outbox", "{item_id}"), ("GET", "HEAD"), "_h_ipad_outbox_file", False),
     (("api", "ipad", "outbox", "{item_id}"), ("DELETE",), "_h_ipad_outbox_remove", False),
     (("api", "ipad", "receive"), ("POST", "PUT"), "_h_ipad_receive", False),
+    (("api", "ipad", "shortcut", "{file}"), ("GET", "HEAD"), "_h_ipad_shortcut", False),
     (("api", "ipad", "received"), ("GET",), "_h_ipad_received", False),
     (("api", "ipad", "replace"), ("GET",), "_h_ipad_replace", False),
     (("api", "ipad", "replace", "retry"), ("POST",), "_h_ipad_retry", False),
@@ -146,10 +153,12 @@ STATIC_PATHS = {
     "/index.html",
     "/app.js",
     "/shoot.js",
+    "/sync.js",
     "/compare.js",
     "/quick_edit.js",
     "/sha256.js",
     "/styles.css",
+    "/shortcuts/Kira%20Installer.shortcut",
     "/shortcuts/Kira%20Import.shortcut",
     "/shortcuts/Kira%20Photos.shortcut",
     "/shortcuts/Kira%20+%20Photos.shortcut",
@@ -383,7 +392,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         try:
             if not self.server.accepting:  # a connection the iPad kept open after access was switched off
                 self.close_connection = True
-                raise KiraError(HTTPStatus.SERVICE_UNAVAILABLE, "iPad access is turned off on the desktop")
+                raise KiraError(HTTPStatus.SERVICE_UNAVAILABLE, "Mobile access is turned off on the desktop")
             if path == "/" and method == "GET" and "state" in query and ("code" in query or "error" in query):
                 self._google_oauth_callback(query)
                 return
@@ -404,6 +413,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._require_auth(query)
+            if not self._is_loopback():
+                self.app.note_ipad()
             segments = [unquote(segment) for segment in path.strip("/").split("/")]
 
             seen_methods: set[str] = set()
@@ -490,6 +501,24 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         threading.Thread(target=self.server.shutdown, name="kira-restart", daemon=True).start()
 
     # -- Library --------------------------------------------------------------------
+
+    def _h_preview_cache(self, params: dict, query: dict) -> None:
+        library = self.app.library
+        if self.command == "POST":
+            body = self._read_json()
+            bucket, action = body.get("bucket"), body.get("action")
+            if bucket not in BUCKETS or action not in ("clear", "rebuild", "enable", "disable"):
+                raise KiraError(HTTPStatus.BAD_REQUEST, "Unknown preview cache or action")
+            if action in ("clear", "rebuild"):
+                library.preview_cache.clear(bucket)
+            # Clearing makes room until the user chooses to save previews again.
+            library.state.set(f"preview_enabled:{bucket}", "0" if action in ("clear", "disable") else "1")
+            if bucket == "grid":
+                self.app.tiles.invalidate()
+        result = library.preview_cache.stats()
+        for bucket, info in result["buckets"].items():
+            info["enabled"] = library.preview_enabled(bucket)
+        self._send_json(result)
 
     def _h_library(self, params: dict, query: dict) -> None:
         overview = self.app.library.overview()
@@ -604,15 +633,10 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_preview(self, params: dict, query: dict) -> None:
         size = int(_query(query, "size", "480") or 480)
         qe = _query(query, "qe")
-        path = self.app.library.preview(params["shoot_id"], params["photo_id"], params["name"], size, qe=qe)
-        self._serve_file(
-            path,
-            f"{Path(params['name']).stem}.jpg",
-            self.command == "HEAD",
-            "image/jpeg",
-            "inline",
-            "private, max-age=86400",
-        )
+        prefetch = _query(query, "prefetch") == "1"
+        library = self.app.library
+        data = library.preview(params["shoot_id"], params["photo_id"], params["name"], size, qe=qe, prefetch=prefetch)
+        self._send_bytes(data, "image/jpeg")
 
     def _h_file(self, params: dict, query: dict) -> None:
         shoot, photo = self.app.library.photo(params["shoot_id"], params["photo_id"])
@@ -676,10 +700,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def _h_source_preview(self, params: dict, query: dict) -> None:
         size = int(_query(query, "size", "480") or 480)
-        path = self.app.sources.preview(_query(query, "path"), size)
-        self._serve_file(
-            path, f"{Path(_query(query, 'path')).stem}.jpg", self.command == "HEAD", "image/jpeg", "inline"
-        )
+        self._send_bytes(self.app.sources.preview(_query(query, "path"), size), "image/jpeg")
 
     def _h_source_file(self, params: dict, query: dict) -> None:
         path = Path(_query(query, "path"))
@@ -710,8 +731,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def _h_review_preview(self, params: dict, query: dict) -> None:
         size = int(_query(query, "size", "480") or 480)
-        path = self.app.library.review_preview(params["review_id"], size)
-        self._serve_file(path, "preview.jpg", self.command == "HEAD", "image/jpeg", "inline")
+        self._send_bytes(self.app.library.review_preview(params["review_id"], size), "image/jpeg")
 
     def _h_review_resolve(self, params: dict, query: dict) -> None:
         body = self._read_json()
@@ -732,6 +752,17 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         if body.get("confirm") is not True:
             raise KiraError(HTTPStatus.BAD_REQUEST, "Emptying the trash needs confirm: true")
         self._send_json(self.app.library.empty_trash())
+
+    # -- Sync -----------------------------------------------------------------------
+
+    def _h_sync(self, params: dict, query: dict) -> None:
+        self._send_json(self.app.sync.view())
+
+    def _h_sync_check(self, params: dict, query: dict) -> None:
+        self._started(self.app.sync.start_check)
+
+    def _h_sync_run(self, params: dict, query: dict) -> None:
+        self._send_json(self.app.sync.start_run(self._read_json().get("steps")), status=HTTPStatus.ACCEPTED)
 
     # -- Tasks ----------------------------------------------------------------------
 
@@ -785,6 +816,15 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 "replacement_counts": counts,
                 "import_url": self._shortcut_url(base, "/api/ipad/import"),
                 "return_url": self._return_url(base),
+                "shortcuts": [
+                    {
+                        "name": name,
+                        "url": self._install_link(base, name),
+                        "installed": seen > 0,
+                        "outdated": 0 < seen < SHORTCUT_VERSIONS[name],
+                    }
+                    for name, seen in self.app.outbox.shortcuts().items()
+                ],
             }
         )
 
@@ -798,6 +838,31 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _return_url(self, base: str) -> str:
         return self._shortcut_url(base, "/api/ipad/receive") + "&format=text"
 
+    def _install_link(self, base: str, name: str) -> str:
+        """Run Kira Installer on the iPad with the address of a shortcut file."""
+        address = self._shortcut_url(base, f"/api/ipad/shortcut/{quote(name, safe='')}.shortcut")
+        installer = quote(SHORTCUT_INSTALLER, safe="")
+        return f"shortcuts://run-shortcut?name={installer}&input=text&text={quote(address, safe='')}"
+
+    def _shortcut_ran(self, name: str, query: dict) -> None:
+        """Remember which version of a shortcut the iPad has. The first ones did not say."""
+        self.app.outbox.shortcut_seen(name, int(_query(query, "version", "1")))
+
+    def _h_ipad_shortcut(self, params: dict, query: dict) -> None:
+        """Kira Installer asks for a shortcut's name, and then for the file."""
+        name = params["file"].removesuffix(".shortcut")
+        if name not in SHORTCUT_VERSIONS:
+            raise KiraError(HTTPStatus.NOT_FOUND, "Shortcut not found")
+        if "name" in query:
+            self._shortcut_ran(SHORTCUT_INSTALLER, query)
+            self._send_bytes(name.encode(), "text/plain; charset=utf-8")
+            return
+        path = self.server.static_root / "shortcuts" / f"{name}.shortcut"
+        self._serve_file(path, path.name, self.command == "HEAD", "application/octet-stream")
+        if self.command == "GET":
+            # If it was not added after all, the old one says so on its next run.
+            self.app.outbox.shortcut_seen(name, SHORTCUT_VERSIONS[name])
+
     def _h_ipad_import(self, params: dict, query: dict) -> None:
         if _query(query, "format") == "return":
             self._send_bytes(self._return_url(self._ipad_url()).encode(), "text/plain; charset=utf-8")
@@ -808,6 +873,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         limit = int(_query(query, "limit", "0"))
         if limit < 0:
             raise KiraError(HTTPStatus.BAD_REQUEST, "Invalid batch size")
+        self._shortcut_ran("Kira Photos" if _query(query, "destination") == "photos" else "Kira Import", query)
         items = self.app.outbox.items("waiting")
         prefix = "/api/ipad/import"
         if _query(query, "destination") == "photos":
@@ -921,6 +987,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._send_json(self.app.outbox.clear())
 
     def _h_ipad_replace(self, params: dict, query: dict) -> None:
+        self._shortcut_ran("Kira Cleanup", query)
         window = self.app.outbox.replacement_window()
         base = self._ipad_url()
         window["match_url"] = self._shortcut_url(base, "/api/ipad/replace/match") if window["count"] else ""
@@ -997,6 +1064,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         finally:
             staged.unlink(missing_ok=True)
         if _query(query, "format") == "text":
+            shortcut = "Kira + Photos" if _query(query, "photos") == "1" else "Send to Kira"
+            self._shortcut_ran(shortcut, query)
             if _query(query, "photos") == "1":
                 # Kira + Photos uses the "Saved " prefix to add only new exports to the camera roll.
                 if result["status"] == "duplicate":
@@ -1013,6 +1082,9 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 message = f"Check {name} in Review"
             else:
                 message = f"{name}: {result.get('detail') or result['status']}"
+            if result.get("small"):
+                message += " · Small copy (2048 px). Use Export as for full size"
+            message += self.app.outbox.update_hint(shortcut)
             self._send_bytes(message.encode("utf-8"), "text/plain; charset=utf-8")
             return
         self._send_json(result)
@@ -1056,37 +1128,22 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_web_session_delete(self, params: dict, query: dict) -> None:
         self._send_json(self.app.web.disconnect())
 
-    def _start(self, kind: str, title: str, work) -> None:
+    def _started(self, start) -> None:
         self._discard_optional_body()
-        self._send_json(self.app.tasks.start(kind, title, work), status=HTTPStatus.ACCEPTED)
+        self._send_json(start(), status=HTTPStatus.ACCEPTED)
 
     def _h_backup_run(self, params: dict, query: dict) -> None:
-        self._discard_optional_body()
-        task = self.app.tasks.start(
-            "drive-backup", "Back up shoot ZIPs to Google Drive", self.app.drive.backup, conflicts=("drive-restore",)
-        )
-        self._send_json(task, status=HTTPStatus.ACCEPTED)
+        self._started(self.app.start_drive_backup)
 
     def _h_backup_card(self, params: dict, query: dict) -> None:
         body = self._read_json()
         folder = Path(str(body.get("folder", "")).strip())
         if not folder.is_absolute() or not folder.is_dir():
             raise KiraError(HTTPStatus.BAD_REQUEST, "Choose a connected card or folder.")
-        all_jpegs = body.get("all_jpegs") is True
-        task = self.app.tasks.start(
-            "card-backup",
-            "Save shoot ZIPs to card",
-            lambda task: archives.export_card(self.app.library, folder, all_jpegs, task),
-            conflicts=("card-backup",),
-        )
-        self._send_json(task, status=HTTPStatus.ACCEPTED)
+        self._send_json(self.app.start_card_backup(folder, body.get("all_jpegs") is True), status=HTTPStatus.ACCEPTED)
 
     def _h_backup_restore(self, params: dict, query: dict) -> None:
-        self._discard_optional_body()
-        task = self.app.tasks.start(
-            "drive-restore", "Restore missing files from Drive", self.app.drive.restore, conflicts=("drive-backup",)
-        )
-        self._send_json(task, status=HTTPStatus.ACCEPTED)
+        self._started(self.app.start_drive_restore)
 
     def _h_gphotos_index(self, params: dict, query: dict) -> None:
         self._send_json(
@@ -1095,8 +1152,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
 
     def _h_gphotos_thumbnail(self, params: dict, query: dict) -> None:
         size = int(_query(query, "size", "400") or 400)
-        path = self.app.gphotos_index.thumbnail(_query(query, "key"), size)
-        self._serve_file(path, path.name, self.command == "HEAD", "image/jpeg", "inline", "private, max-age=86400")
+        self._send_bytes(self.app.gphotos_index.thumbnail(_query(query, "key"), size), "image/jpeg")
 
     def _h_gphotos_video(self, params: dict, query: dict) -> None:
         # Google serves these as sequential streams and may ignore byte-range requests.
@@ -1122,14 +1178,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
 
     def _h_gphotos_scan(self, params: dict, query: dict) -> None:
-        self._discard_optional_body()
-        task = self.app.tasks.start(
-            "gphotos-scan",
-            "Compare Google Photos with the library",
-            self.app.gphotos_index.scan,
-            conflicts=("gphotos-import",),
-        )
-        self._send_json(task, status=HTTPStatus.ACCEPTED)
+        self._started(self.app.start_gphotos_scan)
 
     def _h_gphotos_skip(self, params: dict, query: dict) -> None:
         body = self._read_json()
@@ -1164,7 +1213,8 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._send_json(task, status=HTTPStatus.ACCEPTED)
 
     def _h_photos_check(self, params: dict, query: dict) -> None:
-        self._start("photos-check", "Check what Google Photos holds", self.app.photos.check)
+        check = self.app.photos.check
+        self._started(lambda: self.app.tasks.start("photos-check", "Check what Google Photos holds", check))
 
     def _h_photos_web(self, params: dict, query: dict) -> None:
         enabled = self._read_json().get("enabled")
@@ -1178,7 +1228,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_ipad_archive(self, params: dict, query: dict) -> None:
         enabled = self._read_json().get("enabled")
         if not isinstance(enabled, bool):
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose whether to archive smaller iPad edits.")
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose whether to archive smaller mobile edits.")
         self.app.photos.set_ipad_archive(enabled)
         if enabled:
             self.app.check_ipad_backups()
@@ -1187,7 +1237,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
     def _h_ipad_auto_backup(self, params: dict, query: dict) -> None:
         enabled = self._read_json().get("enabled")
         if not isinstance(enabled, bool):
-            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose who backs up iPad edits.")
+            raise KiraError(HTTPStatus.BAD_REQUEST, "Choose who backs up mobile edits.")
         with self.app.tasks.lock:
             if any(t.kind == "photos-upload" and t.state == "running" for t in self.app.tasks.tasks.values()):
                 raise KiraError(HTTPStatus.CONFLICT, "Wait for the current Google Photos upload to finish.")
@@ -1195,20 +1245,21 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"enabled": enabled})
 
     def _h_photos_upload(self, params: dict, query: dict) -> None:
-        self._start("photos-upload", "Sync Finals with Google Photos", self.app.photos.upload_finals)
+        self._started(self.app.start_finals_sync)
 
     def _h_cleanup_plan(self, params: dict, query: dict) -> None:
-        self._start("photos-cleanup-plan", "Find copies to hide in Google Photos", self.app.photos.cleanup_plan)
+        plan = self.app.photos.cleanup_plan
+        self._started(lambda: self.app.tasks.start("photos-cleanup-plan", "Find copies to hide in Google Photos", plan))
 
     def _h_cleanup_get(self, params: dict, query: dict) -> None:
-        self._send_json(json.loads(self.app.library.state.get("gphotos_cleanup_plan") or '{"items": []}'))
+        self._send_json(self.app.photos.cleanup_saved())
 
     def _h_cleanup_apply(self, params: dict, query: dict) -> None:
         keys = _string_list(self._read_json(), "media_keys")
         photos = self.app.photos
         self._send_json(
             self.app.tasks.start(
-                "photos-cleanup", "Hide copies in Google Photos", lambda task: photos.cleanup_apply(keys, task)
+                "photos-cleanup", "Tidy up Google Photos", lambda task: photos.cleanup_apply(keys, task)
             ),
             status=HTTPStatus.ACCEPTED,
         )
@@ -1344,7 +1395,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         if path in {"/api/ipad/receive", "/api/ipad/import", "/api/ipad/replace"} or (
-            path.startswith(("/api/ipad/import/", "/api/ipad/replace/"))
+            path.startswith(("/api/ipad/import/", "/api/ipad/replace/", "/api/ipad/shortcut/"))
             and path not in {"/api/ipad/replace/retry", "/api/ipad/replace/mode"}
         ):
             if supplied and secrets.compare_digest(supplied, self._shortcut_token(path)):

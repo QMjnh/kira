@@ -6,9 +6,11 @@ import json
 import os
 import secrets
 import shutil
+import time
 from http import HTTPStatus
 from pathlib import Path
 
+from . import archives
 from .drive import DriveBackup
 from .errors import KiraError
 from .google_auth import GoogleAuth
@@ -20,7 +22,9 @@ from .library import SKIPPED_SOURCE_DIRS, STAGING_DIR, Library
 from .media import atomic_json_write, utc_now
 from .metadata import file_kind
 from .sources import SourceBrowser
+from .sync import SyncCenter
 from .tasks import TaskRunner
+from .tiles import TileMaker
 from .winshell import FIXED_DRIVE, drives
 
 LIBRARY_NAME = "Kira Library"
@@ -83,6 +87,9 @@ class KiraApp:
         self.outbox = Outbox(self.library)
         self.sources = SourceBrowser(self.library)
         self.tasks = TaskRunner()
+        self.tiles = TileMaker(self.library, self.tasks)
+        self.sync = SyncCenter(self)
+        self._ipad_noted = float("-inf")
         self.web.start_keepalive(self.check_ipad_backups)
 
     def check_ipad_backups(self) -> None:
@@ -93,7 +100,7 @@ class KiraApp:
         try:
             self.tasks.start(
                 "photos-ipad-archive",
-                "Check iPad backups in Google Photos",
+                "Check mobile backups in Google Photos",
                 self.photos.check_ipad_backups,
                 conflicts=("photos-cleanup", "photos-check", "photos-upload", "gphotos-scan"),
                 awake=False,  # it runs every ten minutes, so the PC would never sleep
@@ -102,6 +109,53 @@ class KiraApp:
             if exc.status != HTTPStatus.CONFLICT:
                 raise
             # A foreground operation is active. Retry at the next session check.
+
+    def note_ipad(self) -> None:
+        """Remember that a paired device just reached Kira, to the minute."""
+        now = time.monotonic()
+        if now - self._ipad_noted >= 60:
+            self._ipad_noted = now
+            self.library.state.set("ipad_seen_at", utc_now())
+
+    # -- Tasks that both their own page and Sync can start -------------------------------
+
+    def start_drive_check(self) -> dict:
+        return self.tasks.start(
+            "drive-check", "Check Google Drive", self.drive.check, conflicts=("drive-backup", "drive-restore")
+        )
+
+    def start_drive_backup(self) -> dict:
+        # A check would take a ZIP that is just being replaced for one changed outside Kira.
+        return self.tasks.start(
+            "drive-backup",
+            "Back up shoot ZIPs to Google Drive",
+            self.drive.backup,
+            conflicts=("drive-check", "drive-restore"),
+        )
+
+    def start_drive_restore(self) -> dict:
+        return self.tasks.start(
+            "drive-restore", "Restore missing files from Drive", self.drive.restore, conflicts=("drive-backup",)
+        )
+
+    def start_card_backup(self, folder: Path, all_jpegs: bool) -> dict:
+        return self.tasks.start(
+            "card-backup",
+            "Save shoot ZIPs to card",
+            lambda task: archives.export_card(self.library, folder, all_jpegs, task),
+            conflicts=("card-backup",),
+        )
+
+    def start_finals_sync(self) -> dict:
+        return self.tasks.start("photos-upload", "Sync Finals with Google Photos", self.photos.upload_finals)
+
+    def start_gphotos_scan(self) -> dict:
+        return self.tasks.start(
+            "gphotos-scan",
+            "Compare Google Photos with the library",
+            self.gphotos_index.scan,
+            conflicts=("gphotos-import",),
+        )
 
     @property
     def token(self) -> str:
@@ -158,6 +212,8 @@ class KiraApp:
         return self.library.overview()
 
     def close(self) -> None:
+        self.tasks.cancel_all()  # or a check of a large Google Photos library would hold up quitting
+        self.tiles.close()
         try:
             self.outbox.close()
         finally:

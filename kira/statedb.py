@@ -79,6 +79,12 @@ CREATE TABLE IF NOT EXISTS gp_items (
 CREATE INDEX IF NOT EXISTS gp_items_hash_size ON gp_items(dedup_key, size);
 -- Google Photos items the user set aside as not for the library. Kept across rescans.
 CREATE TABLE IF NOT EXISTS gp_skipped (media_key TEXT PRIMARY KEY, skipped_at TEXT NOT NULL);
+-- Where the grid tiles lie in the files on the library drive, see preview_cache.py.
+CREATE TABLE IF NOT EXISTS tiles (
+    folder TEXT NOT NULL, key TEXT NOT NULL, pack TEXT NOT NULL, start INTEGER NOT NULL, length INTEGER NOT NULL,
+    PRIMARY KEY (folder, key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS tiles_in_order ON tiles(folder, pack, start);
 CREATE INDEX IF NOT EXISTS drive_files_sha ON drive_files(sha256);
 CREATE INDEX IF NOT EXISTS source_hashes_folder ON source_hashes(folder);
 """

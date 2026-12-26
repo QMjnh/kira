@@ -22,6 +22,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "vendor"))
 
+import requests  # noqa: E402
+from requests.cookies import RequestsCookieJar, create_cookie, get_cookie_header  # noqa: E402
+
 from kira import archives, google_auth, http_pool  # noqa: E402
 from kira import drive as drive_mod  # noqa: E402
 from kira import gphotos as gphotos_mod  # noqa: E402
@@ -32,6 +35,7 @@ from kira.google_photos_web import GooglePhotosWebService  # noqa: E402
 from kira.gphotos import PhotosSync  # noqa: E402
 from kira.gpindex import dedup_key_of  # noqa: E402
 from kira.library import Library  # noqa: E402
+from kira.tasks import Task  # noqa: E402
 
 
 class FakeResponse:
@@ -114,7 +118,7 @@ class GoogleTransferOptimizationTests(unittest.TestCase):
             with self.assertRaises(KiraError):
                 drive._upload(sample, "photo.jpg", "parent-1", digest)
 
-    def test_shoot_zip_only_selects_still_finals_and_matching_jpegs(self) -> None:
+    def test_shoot_zip_only_selects_still_finals_and_their_originals(self) -> None:
         shoot = self.lib.create_shoot("Selection", "2026")
 
         def add(pid, names, pin=None):
@@ -128,16 +132,23 @@ class GoogleTransferOptimizationTests(unittest.TestCase):
             shoot["photos"][pid] = {"id": pid, "files": records, "final": pin}
 
         add("raw", [("original", "x.arw"), ("edit", "x1.jpg"), ("edit", "x2.jpg")])
+        add("pair", [("original", "b.ARW"), ("original", "b.JPG"), ("edit", "b1.jpg")])
+        add("pinned", [("original", "k.ARW"), ("original", "k.JPG")], "k.JPG")
+        add("unedited", [("original", "u.ARW"), ("original", "u.JPG")])
         add("rawpin", [("original", "r.ARW"), ("original", "r.JPG")], "r.ARW")
         add("phone", [("original", "p.JPEG"), ("live", "p.mov"), ("copy", "p2.jpg"), ("edit", "p1.png")])
         add("unpaired", [("edit", "single.jpg")])
         add("video", [("original", "v.mp4"), ("edit", "v1.mp4")])
         add("missing", [("original", "m.jpg"), ("edit", "m1.jpg")], "m1.jpg")
         shoot["photos"]["missing"]["files"][-1]["missing"] = True
+        finals = ["Finals/b1.jpg", "Finals/k.JPG", "Finals/p1.png", "Finals/single.jpg", "Finals/x2.jpg"]
+        jpegs = ["Unedited/b.JPG", "Unedited/p.JPEG"]
+        raws = ["Unedited/b.ARW", "Unedited/k.ARW", "Unedited/x.arw"]
+        # Drive gets RAW and JPEG, or whichever a photo has. A card has its own RAW files.
+        [plan] = DriveBackup(self.lib, self.auth)._plan()
+        self.assertEqual([m.name for m in plan.members], sorted(finals + jpegs + raws))
         [plan] = archives.plan(self.lib)
-        self.assertEqual(
-            [m.name for m in plan.members], ["Finals/p1.png", "Finals/single.jpg", "Finals/x2.jpg", "Unedited/p.JPEG"]
-        )
+        self.assertEqual([m.name for m in plan.members], finals + jpegs)
         (shoot["path"] / "p.JPEG").write_bytes(b"changed")
         with self.assertRaises(KiraError):
             plan.write(self.root / "invalid.zip")
@@ -176,6 +187,31 @@ class GoogleTransferOptimizationTests(unittest.TestCase):
         ):
             self.assertEqual(drive.backup()["updated"], 1)
         self.assertEqual(calls, ["PATCH", "PUT"])
+
+        # Stopping ends an upload between two chunks and says meanwhile how far it is.
+        (shoot["path"] / "edit.jpg").write_bytes(b"edited")
+        big = self.root / "big.zip"
+        big.write_bytes(b"x" * 3_000_000)
+        task, sent = Task("drive-backup", "Back up"), []
+
+        def chunk(url, data, headers, method="POST", timeout=300):
+            if method == "PATCH":
+                return 200, {"location": "session"}, b""
+            sent.append(task.current)
+            if len(sent) == 2:
+                task.cancelled.set()
+            return 308, {}, b""
+
+        with (
+            patch.object(drive, "_folder", return_value="year"),
+            patch.object(drive, "_token", return_value="token"),
+            patch.object(drive_mod, "RESUMABLE_CHUNK_SIZE", 1_000_000),
+            patch.object(drive_mod, "send_bytes", side_effect=chunk),
+            self.assertRaises(InterruptedError),
+        ):
+            previous = drive._stored()[shoot["id"]]
+            drive._upload_resumable(big, 3_000_000, "big.zip", "year", "digest", previous, task)
+        self.assertEqual(sent, ["big.zip: 0 of 3 MB", "big.zip: 1 of 3 MB"])
         self.assertEqual(drive.status()["pending"], 0)
         with patch.object(drive_mod, "request_json", return_value={"trashed": True}):
             self.assertFalse(drive._check_remote(drive._stored()[shoot["id"]]))
@@ -445,6 +481,21 @@ class GoogleTransferOptimizationTests(unittest.TestCase):
         self.assertNotEqual(sha0, sha1)
         self.assertEqual(hashlib.sha256(p0.read_bytes()).hexdigest(), sha0)
         self.assertEqual(hashlib.sha256(p1.read_bytes()).hexdigest(), sha1)
+
+    def test_a_renewed_cookie_replaces_the_saved_one_whatever_the_dot(self) -> None:
+        def cookie(value: str, domain: str, **extra):
+            return create_cookie("OSID", value, domain=domain, **extra)
+
+        host = "photos.fife.usercontent.google.com"
+        for saved, renewed in ((f".{host}", host), (host, f".{host}")):
+            jar = RequestsCookieJar()
+            for item in (cookie("old", saved), cookie("other", "photos.google.com"), cookie("path", saved, path="/u")):
+                jar.set_cookie(item)
+            session = http_pool.new_session(jar)
+            session.cookies.set_cookie(cookie("new", renewed))
+            sent = get_cookie_header(session.cookies, requests.Request("GET", f"https://{host}/pw/1").prepare())
+            self.assertEqual(sent, "OSID=new")
+            self.assertEqual(sorted(item.value for item in session.cookies), ["new", "other", "path"])
 
 
 if __name__ == "__main__":

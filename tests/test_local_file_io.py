@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,6 +18,32 @@ from test_library_api import make_photo
 from kira.errors import KiraError
 from kira.library import Library
 from kira.media import edit_pixel_digest
+
+
+def camera_jpeg(path: Path, preview_size=(1616, 1080), kind=0x010002, make="", software="") -> Path:
+    """A red photo, turned on its side, with a blue image stored after it like cameras and phones do."""
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    out = io.BytesIO()
+    preview = Image.new("RGB", preview_size, "blue")
+    Image.new("RGB", (3000, 2000), "red").save(out, "MPO", save_all=True, append_images=[preview], exif=exif)
+    data = out.getvalue()
+    with Image.open(io.BytesIO(data)) as photo:
+        size = photo.mpinfo[0xB002][1]["Size"]
+        photo.seek(1)
+        start = photo.offset
+    entry, turned = struct.pack("<LL", 0, size), struct.pack(">HHLH", 0x0112, 3, 1, 6)
+    assert (data.count(entry), data[start:].count(turned)) == (1, 1)
+    stored = data[start:].replace(turned, struct.pack(">HHLH", 0x0112, 3, 1, 1))  # only the photo says it is turned
+    photo = data[:start].replace(entry, struct.pack("<LL", kind, size))
+    if make:  # the stored offsets count from the block after this one, so it can grow
+        exif[0x010F], exif[0x0131] = make, software
+        block = exif.tobytes()
+        marker = photo.index(b"\xff\xe1")
+        end = marker + 2 + struct.unpack_from(">H", photo, marker + 2)[0]
+        photo = photo[: marker + 2] + struct.pack(">H", len(block) + 2) + block + photo[end:]
+    path.write_bytes(photo + stored)
+    return path
 
 
 class LocalFileIOTest(unittest.TestCase):
@@ -346,8 +373,32 @@ class LocalFileIOTest(unittest.TestCase):
                 "files": [{"name": stem + ".jpg", "role": "original", "missing": stem == "missing"}],
             }
         summary = self.lib.shoot_summary(shoot)
-        self.assertEqual(summary["cover"], {"photo_id": "IMG_2", "file": "IMG_2.jpg"})
+        self.assertEqual(summary["cover"], {"photo_id": "IMG_2", "file": "IMG_2.jpg", "quick_edit_hash": ""})
         self.assertEqual((summary["first_capture"], summary["last_capture"]), ("01", "03"))
+
+    def tile(self, path: Path, size: int = 480) -> tuple[tuple[int, int], str]:
+        with Image.open(io.BytesIO(self.lib._preview_of(path, path.stem, size))) as image:
+            red, _, blue = image.getpixel((image.width // 2, image.height // 2))
+            return image.size, "photo" if red > blue else "preview"
+
+    def test_grid_tiles_come_from_the_preview_a_camera_stores_after_the_photo(self):
+        path = camera_jpeg(self.card / "sony.jpg")
+        self.assertEqual(self.tile(path), ((321, 480), "preview"))
+
+    def test_grid_tiles_skip_stored_images_that_are_not_the_photo(self):
+        whole = ((320, 480), "photo")
+        self.assertEqual(self.tile(camera_jpeg(self.card / "gain-map.jpg", (1500, 1000), kind=0)), whole)
+        self.assertEqual(self.tile(camera_jpeg(self.card / "padded.jpg", (1440, 1080))), whole)
+        self.assertEqual(self.tile(camera_jpeg(self.card / "tiny.jpg", (300, 200))), whole)
+        cut = camera_jpeg(self.card / "cut-off.jpg")
+        cut.write_bytes(cut.read_bytes()[:-2000])
+        self.assertEqual(self.tile(cut), whole)
+        gone = camera_jpeg(self.card / "gone.jpg")
+        with Image.open(gone) as photo:
+            photo.seek(1)
+            start = photo.offset
+        gone.write_bytes(gone.read_bytes()[:start])
+        self.assertEqual(self.tile(gone), whole)
 
     def test_summary_and_offline_catalog_follow_updates_and_trash(self):
         sid = self.lib.create_shoot("Album", "2026")["id"]

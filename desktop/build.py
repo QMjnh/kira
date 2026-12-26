@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -45,6 +47,8 @@ INNO_SETUP = (
     "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe",
     "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0",
 )
+
+GOOGLE_CLIENT = "google-oauth-client.json"
 
 APP = ("kira", "web", "vendor", "server.py", "LICENSE", "media/kira_light.png", "media/kira_k_light.png")
 SHELL = (
@@ -115,6 +119,28 @@ def add_app() -> None:
             shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
         else:
             shutil.copyfile(source, target)
+
+
+def add_google_client(required: bool) -> None:
+    """Kira's registration with Google, so people only have to sign in. It gives no access to anyone's account.
+
+    Anyone can read it out of the app, which Google expects of desktop apps. This repository is public though, so
+    it comes from the GOOGLE_OAUTH_CLIENT variable or an ignored file in the checkout.
+    """
+    text, file = os.environ.get("GOOGLE_OAUTH_CLIENT", ""), REPO / GOOGLE_CLIENT
+    if not text and file.exists():
+        text = file.read_text(encoding="utf-8")
+    if not text:
+        if required:
+            raise SystemExit("A release needs Kira's Google client in GOOGLE_OAUTH_CLIENT")
+        print("No Google client: people would have to add their own")
+        return
+    try:
+        client = json.loads(text)["installed"]
+        client = {key: client[key] for key in ("client_id", "client_secret")}
+    except (ValueError, KeyError, TypeError):
+        raise SystemExit("The Google client is not the JSON file of a Desktop app client") from None
+    (FILES / "app" / GOOGLE_CLIENT).write_text(json.dumps({"installed": client}), encoding="utf-8")
 
 
 def add_python() -> None:
@@ -197,6 +223,7 @@ def main() -> None:
     if FILES.exists():
         shutil.rmtree(FILES)
     add_app()
+    add_google_client(required=bool(release))
     add_python()
     check()
     add_shell()

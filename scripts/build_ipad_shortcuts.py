@@ -1,9 +1,28 @@
-"""Build generic unsigned workflows. Sign each for 'anyone' before serving it from web/shortcuts."""
+"""Build the iPad shortcuts, and have them signed for anyone to add, which iPadOS requires.
+
+Run from the repository root:
+    python scripts/build_ipad_shortcuts.py <folder>                         # unsigned, to look at
+    python scripts/build_ipad_shortcuts.py <folder> --sign web/shortcuts    # signed, to ship
+
+After changing a shortcut, raise its number in ``SHORTCUT_VERSIONS`` (kira/ipad.py) before building it,
+so iPads that have the old one are offered the new one. A new copy has to ask for its permissions again, and
+iPadOS asks per action that sends something, so change shortcuts rarely and add requests only when needed.
+"""
 
 import argparse
+import hashlib
 import plistlib
+import re
+import sys
 from pathlib import Path
+from urllib.request import Request, urlopen
 from uuid import NAMESPACE_URL, uuid5
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from kira.ipad import SHORTCUT_INSTALLER, SHORTCUT_VERSIONS
+
+SIGNING_SERVICE = "https://sign.shortcuty.app/api/v1/sign"
 
 
 def identifier(name: str) -> str:
@@ -39,6 +58,7 @@ ORIGIN_PATTERN = (
 RETURN_PATTERN = ORIGIN_PATTERN + r"api/ipad/receive\?token=[a-f0-9]{64}&format=text\z"
 CLEANUP_PATTERN = ORIGIN_PATTERN + r"api/ipad/replace\?token=[a-f0-9]{64}\z"
 CLEANUP_FILE = "Kira-Cleanup.txt"
+SHORTCUT_PATTERN = ORIGIN_PATTERN + r"api/ipad/shortcut/[A-Za-z0-9%]+\.shortcut\?token=[a-f0-9]{64}\z"
 
 
 def as_text(source: dict) -> dict:
@@ -79,7 +99,166 @@ def validate_address(source: dict) -> list[dict]:
     ]
 
 
+def stop_without(matches: str, message: str | dict) -> list[dict]:
+    group = identifier(f"{matches}-missing")
+    return [
+        action(
+            "conditional",
+            GroupingIdentifier=group,
+            WFControlFlowMode=0,
+            WFCondition=101,
+            WFInput={"Type": "Variable", "Variable": attachment(output(matches, "Matches"))},
+        ),
+        action("showresult", Text=message),
+        action("exit"),
+        action("conditional", GroupingIdentifier=group, WFControlFlowMode=2, UUID=identifier(f"{matches}-found")),
+    ]
+
+
+def find_copies(name: dict, variable: str) -> list[dict]:
+    """Collect every shortcut with this name in a variable, including numbered copies such as "Kira Cleanup 2"."""
+    each, same = identifier(f"{variable}-each"), identifier(f"{variable}-same")
+    return [
+        action("getmyworkflows", UUID=identifier(f"{variable}-all")),
+        action(
+            "repeat.each",
+            GroupingIdentifier=each,
+            WFControlFlowMode=0,
+            WFInput=attachment(output(f"{variable}-all", "My Shortcuts")),
+        ),
+        action("gettext", WFTextActionText=text(REPEAT_ITEM), UUID=identifier(f"{variable}-name")),
+        action(
+            "text.replace",
+            WFInput=text(output(f"{variable}-name", "Text")),
+            WFReplaceTextFind=r"( [0-9]+)?(\.shortcut)?$",
+            WFReplaceTextReplace="",
+            WFReplaceTextRegularExpression=True,
+            UUID=identifier(f"{variable}-base"),
+        ),
+        action(
+            "conditional",
+            GroupingIdentifier=same,
+            WFControlFlowMode=0,
+            WFCondition=4,
+            WFInput={"Type": "Variable", "Variable": attachment(output(f"{variable}-base", "Updated Text"))},
+            WFConditionalActionString=text(name),
+        ),
+        action("appendvariable", WFVariableName=variable, WFInput=attachment(REPEAT_ITEM)),
+        action("conditional", GroupingIdentifier=same, WFControlFlowMode=2),
+        action("repeat.each", GroupingIdentifier=each, WFControlFlowMode=2),
+    ]
+
+
+def install_shortcut() -> list[dict]:
+    """Kira Installer: put the shortcut picked on Kira's iPad page in place of every copy of it.
+
+    Shortcuts names an import after its file, and Safari numbers repeat downloads, so the file gets its exact
+    name here. The old copies are deleted first, because Replace in Shortcuts can leave two with the same name.
+    """
+    address, name = output("shortcut-address", "Matches"), output("shortcut-name", "Matches")
+    old, left = "Old copies", "Copies left"
+
+    def when_any(variable: str, actions: list[dict]) -> list[dict]:
+        group = identifier(f"{variable}-any")
+        value = attachment({"Type": "Variable", "VariableName": variable})
+        return [
+            action(
+                "conditional",
+                GroupingIdentifier=group,
+                WFControlFlowMode=0,
+                WFCondition=100,
+                WFInput={"Type": "Variable", "Variable": value},
+            ),
+            *actions,
+            action("conditional", GroupingIdentifier=group, WFControlFlowMode=2),
+        ]
+
+    return [
+        action("gettext", WFTextActionText=text(SHORTCUT_INPUT), UUID=identifier("shortcut-requested")),
+        action(
+            "text.match",
+            WFMatchTextPattern=SHORTCUT_PATTERN,
+            text=text(output("shortcut-requested", "Text")),
+            UUID=identifier("shortcut-address"),
+        ),
+        *stop_without("shortcut-address", "Open Kira on the iPad and tap the shortcut you want to add or update."),
+        action(
+            "downloadurl",
+            WFURL=text(address, f"&name=1&version={SHORTCUT_VERSIONS[SHORTCUT_INSTALLER]}"),
+            WFHTTPMethod="GET",
+            UUID=identifier("shortcut-answer"),
+        ),
+        action(
+            "gettext",
+            WFTextActionText=as_text(output("shortcut-answer", "Contents of URL")),
+            UUID=identifier("shortcut-answer-text"),
+        ),
+        action(
+            "text.match",
+            WFMatchTextPattern=r"\A[A-Za-z+ ]+\z",
+            text=text(output("shortcut-answer-text", "Text")),
+            UUID=identifier("shortcut-name"),
+        ),
+        *stop_without("shortcut-name", "Kira did not recognize this iPad. Reload Kira's iPad page and try again."),
+        # Everything that can fail comes before the old copies go.
+        action("downloadurl", WFURL=text(address), WFHTTPMethod="GET", UUID=identifier("shortcut-file")),
+        action(
+            "setitemname",
+            WFInput=attachment(output("shortcut-file", "Contents of URL")),
+            WFName=text(name, ".shortcut"),
+            UUID=identifier("shortcut-named"),
+        ),
+        *find_copies(name, old),
+        *when_any(
+            old,
+            [
+                {
+                    "WFWorkflowActionIdentifier": "com.apple.shortcuts.DeleteWorkflowAction",
+                    "WFWorkflowActionParameters": {
+                        "AppIntentDescriptor": {
+                            "AppIntentIdentifier": "DeleteWorkflowAction",
+                            "BundleIdentifier": "com.apple.shortcuts",
+                            "Name": "Shortcuts",
+                            "TeamIdentifier": "0000000000",
+                        },
+                        "entities": attachment({"Type": "Variable", "VariableName": old}),
+                        "UUID": identifier("shortcut-deleted"),
+                    },
+                },
+                action("delay", WFDelayTime=1),
+                *find_copies(name, left),
+                *when_any(
+                    left,
+                    [
+                        action(
+                            "showresult",
+                            Text=text(name, " is still there. Delete it in the Shortcuts app, then try again."),
+                        ),
+                        action("exit"),
+                    ],
+                ),
+            ],
+        ),
+        action(
+            "openin",
+            WFInput=attachment(output("shortcut-named", "Renamed Item")),
+            WFOpenInAskWhenRun=False,
+            WFOpenInAppIdentifier="com.apple.shortcuts",
+            WFSelectedApp={
+                "BundleIdentifier": "com.apple.shortcuts",
+                "Name": "Shortcuts",
+                "TeamIdentifier": "0000000000",
+            },
+        ),
+        # Stopping right away can cancel the hand-over.
+        action("delay", WFDelayTime=1),
+        action("exit"),
+    ]
+
+
 def import_photos(*, apple_photos: bool = False) -> list[dict]:
+    name = "Kira Photos" if apple_photos else "Kira Import"
+    version = f"&version={SHORTCUT_VERSIONS[name]}"
     group = identifier("imports")
     changed = identifier("address-changed")
     connect = identifier("connect-only")
@@ -137,7 +316,7 @@ def import_photos(*, apple_photos: bool = False) -> list[dict]:
         action("conditional", GroupingIdentifier=connect, WFControlFlowMode=2, UUID=identifier("ready")),
         action(
             "downloadurl",
-            WFURL=text(SHORTCUT_INPUT, "&destination=photos&mode=chunks" if apple_photos else ""),
+            WFURL=text(SHORTCUT_INPUT, ("&destination=photos&mode=chunks" if apple_photos else "") + version),
             WFHTTPMethod="GET",
             UUID=identifier("queue"),
         ),
@@ -177,6 +356,8 @@ def save_new_export() -> list[dict]:
 
 
 def return_edits(*, save_to_photos: bool = False) -> list[dict]:
+    name = "Kira + Photos" if save_to_photos else "Send to Kira"
+    version = f"&version={SHORTCUT_VERSIONS[name]}"
     group = identifier("edits")
     address = output("saved", "Text")
     return [
@@ -185,7 +366,7 @@ def return_edits(*, save_to_photos: bool = False) -> list[dict]:
         action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0, WFInput=attachment(SHORTCUT_INPUT)),
         action(
             "downloadurl",
-            WFURL=text(address, "&photos=1" if save_to_photos else ""),
+            WFURL=text(address, ("&photos=1" if save_to_photos else "") + version),
             WFHTTPMethod="POST",
             WFHTTPBodyType="File",
             WFRequestVariable=attachment(REPEAT_ITEM),
@@ -194,6 +375,8 @@ def return_edits(*, save_to_photos: bool = False) -> list[dict]:
         *(save_new_export() if save_to_photos else []),
         action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2, UUID=identifier("receipts")),
         action("showresult", Text=text(output("receipts", "Repeat Results"))),
+        # Otherwise the receipt is also the shortcut's output, which takes another permission.
+        action("nothing"),
     ]
 
 
@@ -304,7 +487,12 @@ def cleanup_photos() -> list[dict]:
             stop("PC address changed. Use Connect for uploads, then Update Photos on the iPad page."),
             text(output("origin", "Matches")),
         ),
-        action("downloadurl", WFURL=text(ref("requested")), WFHTTPMethod="GET", UUID=identifier("plan")),
+        action(
+            "downloadurl",
+            WFURL=text(ref("requested"), f"&version={SHORTCUT_VERSIONS['Kira Cleanup']}"),
+            WFHTTPMethod="GET",
+            UUID=identifier("plan"),
+        ),
         *branch(
             "cache",
             ref("launch"),
@@ -516,12 +704,17 @@ def cleanup_photos() -> list[dict]:
 def build(folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     for name, actions in [
+        (SHORTCUT_INSTALLER, install_shortcut()),
         ("Kira Photos", import_photos(apple_photos=True)),
         ("Kira Import", import_photos()),
         ("Send to Kira", return_edits()),
         ("Kira + Photos", return_edits(save_to_photos=True)),
         ("Kira Cleanup", cleanup_photos()),
     ]:
+        # Shortcuts files "Always Allow" under the UUID of the action that asked. Since macOS 26 and its iPadOS
+        # counterpart, an action without one gets a new one on every run, and so asks every time.
+        for index, step in enumerate(actions):
+            step["WFWorkflowActionParameters"].setdefault("UUID", identifier(f"{name}/{index}"))
         share = name in {"Send to Kira", "Kira + Photos"}
         workflow = {
             "WFWorkflowName": name,
@@ -546,7 +739,32 @@ def build(folder: Path) -> None:
         (folder / f"{name}.shortcut").write_bytes(plistlib.dumps(workflow, fmt=plistlib.FMT_BINARY))
 
 
+def sign(folder: Path, signed: Path) -> None:
+    """Apple signs shortcuts only on a Mac with an iCloud account, so a public service that has one does it."""
+    for name in SHORTCUT_VERSIONS:
+        source = (folder / f"{name}.shortcut").read_bytes()
+        if re.search(r"https?://[\w.]|token=[a-f0-9]", str(plistlib.loads(source))):
+            raise SystemExit(f"{name} holds an address or a token. Shortcuts must get those from Kira when they run.")
+        boundary = hashlib.sha256(source).hexdigest()
+        body = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}.shortcut"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode() + b"%b\r\n--%b--\r\n" % (source, boundary.encode())
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "User-Agent": "Kira"}
+        with urlopen(Request(SIGNING_SERVICE, body, headers), timeout=60) as response:
+            shortcut = response.read()
+        for part, data in (("Input", source), ("Signed", shortcut)):
+            if response.headers[f"X-Shortcut-{part}-SHA256"] != hashlib.sha256(data).hexdigest():
+                raise SystemExit(f"{name} was damaged on the way to or from the signing service")
+        (signed / f"{name}.shortcut").write_bytes(shortcut)
+        print(f"Signed {name}")
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
-    build(parser.parse_args().output)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("output", type=Path, help="folder for the unsigned shortcuts")
+    parser.add_argument("--sign", type=Path, metavar="FOLDER", help="have them signed and save those here")
+    options = parser.parse_args()
+    build(options.output)
+    if options.sign:
+        sign(options.output, options.sign)

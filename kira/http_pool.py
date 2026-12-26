@@ -8,12 +8,14 @@ import threading
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from http.cookiejar import CookieJar
+from contextlib import suppress
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import requests
 from requests.adapters import HTTPAdapter
+from requests.cookies import RequestsCookieJar
 from urllib3.util.retry import Retry
 
 from .media import CHUNK_COPY_SIZE
@@ -56,8 +58,23 @@ def lower_headers(headers: Any) -> dict[str, str]:
     return {key.lower(): value for key, value in headers.items()}
 
 
+class _OneCookiePerHost(RequestsCookieJar):
+    """Lets a renewed cookie replace the saved one when only the dot before the host differs.
+
+    A sign-in saved through curl, up to 1.0.0, holds hosts with that dot and Google renews them without it.
+    Google refuses a request that carries both.
+    """
+
+    def set_cookie(self, cookie: Cookie, *args: Any, **kwargs: Any) -> None:
+        host = cookie.domain.removeprefix(".")
+        with suppress(KeyError):
+            self.clear(host if cookie.domain != host else f".{host}", cookie.path, cookie.name)
+        super().set_cookie(cookie, *args, **kwargs)
+
+
 def new_session(cookies: CookieJar | None = None) -> requests.Session:
     session = requests.Session()
+    session.cookies = _OneCookiePerHost()
     retry = Retry(
         total=_RETRY_ATTEMPTS,
         backoff_factor=_RETRY_BACKOFF_SECONDS,

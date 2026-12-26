@@ -63,19 +63,12 @@
   const topmostDialog = () => [...document.querySelectorAll('dialog[open]')].at(-1) || null;
   const {
     TO_EDIT_TAG, isMedia, driveGroups, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
-    versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
-    shootNameFor,
+    versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, nearbyPhotos, previewWindow,
+    triageChange, shootNameFor, plural, bytes,
   } = KiraShoot;
   const photoById = (id) => state.shoot?.byId.get(id);
-  const views = ['pair', 'setup', 'library', 'shoot', 'import', 'drives', 'review', 'ipad', 'received', 'cloud'];
+  const views = ['pair', 'setup', 'library', 'sync', 'shoot', 'import', 'drives', 'review', 'ipad', 'received', 'cloud'];
   const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
-  const plural = (count, word, many = `${word}s`) => `${count} ${count === 1 ? word : many}`;
-  const bytes = (value) => {
-    if (!value) return '0 B';
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const index = Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024)));
-    return `${(value / 1024 ** index).toFixed(index ? 1 : 0)} ${units[index]}`;
-  };
   const when = (iso) => (iso ? new Date(iso).toLocaleString() : 'never');
   // Capture times come in camera format ("2026:07:04 10:00:00", local time); timestamps come as ISO 8601.
   const captureDate = (value) => {
@@ -154,6 +147,7 @@
     if (!views.includes(view) || view === 'pair' || view === 'setup') return show('library');
     show(view);
     if (view === 'library') renderLibrary();
+    if (view === 'sync') return showSync(arg);
     if (view === 'import') return showImport(arg);
     if (view === 'drives') loadDrive();
     if (view === 'review') loadReview();
@@ -254,6 +248,7 @@
       const library = await loadLibrary();
       if (library.outbox_waiting !== previousWaiting && !el('view-ipad').classList.contains('hidden')) await loadIpad();
       if (!el('view-received').classList.contains('hidden') && !el('received-dialog').open) await loadReceived();
+      if (!el('view-sync').classList.contains('hidden')) await loadSync();
     } catch { /* offline */ }
   }
 
@@ -319,7 +314,7 @@
     el('empty-trash').classList.toggle('hidden', !lib.trash_count);
     el('empty-trash').textContent = `Empty trash (${plural(lib.trash_count || 0, 'file')})`;
     el('shoot-grid').innerHTML = lib.shoots.map((shoot) => {
-      const cover = shoot.cover ? `<img loading="lazy" src="${previewUrl(shoot.id, shoot.cover.photo_id, shoot.cover.file)}" alt="">` : '<div class="no-cover"></div>';
+      const cover = shoot.cover ? `<img loading="lazy" src="${previewUrl(shoot.id, shoot.cover.photo_id, shoot.cover.file, 480, shoot.cover.quick_edit_hash)}" alt="">` : '<div class="no-cover"></div>';
       const dates = shoot.first_capture ? `${day(shoot.first_capture)}${day(shoot.last_capture) !== day(shoot.first_capture) ? ` – ${day(shoot.last_capture)}` : ''}` : shoot.year;
       return `<a class="shoot-card" href="#shoot/${shoot.id}">${cover}<div class="shoot-card-body"><b>${escapeHtml(shoot.name)}</b><span class="muted">${escapeHtml(dates)}</span><span class="muted">${plural(shoot.photo_count, 'photo')}${shoot.to_edit_count ? ` · ${shoot.to_edit_count} to edit` : ''} · ${shoot.edited_count} edited</span></div></a>`;
     }).join('');
@@ -348,6 +343,50 @@
     await loadLibrary();
     renderLibrary();
   }));
+
+  // Saved previews: four caches on the library drive, each managed on its own.
+  const PREVIEW_BUCKETS = {
+    grid: ['Grid tiles', 'Refills while the drive is idle'],
+    large: ['Large previews', 'Refills as you open photos'],
+    google_grid: ['Google Photos grid', 'Refills as you browse'],
+    google_large: ['Google Photos large previews', 'Refills as you open photos'],
+  };
+
+  function renderPreviewCache(cache) {
+    el('previews-path').textContent = cache.path;
+    el('previews-offline').classList.toggle('hidden', cache.online);
+    el('previews-list').innerHTML = Object.entries(PREVIEW_BUCKETS).map(([bucket, [name, refill]]) => {
+      const {count, bytes: size, enabled} = cache.buckets[bucket];
+      const off = cache.online ? '' : 'disabled';
+      return `<li data-bucket="${bucket}">
+        <div><b>${name}</b><span>${cache.online ? `${plural(count, 'preview')} · ${bytes(size)}` : 'Not available'}</span><span class="muted small-text">${enabled ? refill : 'Not saving new ones'}</span></div>
+        <label class="row gp-organize"><input type="checkbox" role="switch" aria-label="Save ${name}" ${enabled ? 'checked' : ''}> Save</label>
+        <button type="button" class="quiet-button small" data-preview-action="rebuild" aria-label="Rebuild ${name}" ${off}>Rebuild</button>
+        <button type="button" class="danger-button small" data-preview-action="clear" aria-label="Clear ${name}" ${off}>Clear</button>
+      </li>`;
+    }).join('');
+  }
+
+  const changePreviewCache = (control, action) => guarded(control, async () => {
+    const {bucket} = control.closest('li').dataset;
+    renderPreviewCache(await post('/api/preview-cache', {bucket, action}));
+    el('previews-list').querySelector(`[data-bucket="${bucket}"] input`).focus();
+  });
+
+  el('open-previews').addEventListener('click', (event) => guarded(event.currentTarget, async () => {
+    renderPreviewCache(await api('/api/preview-cache'));
+    el('previews-dialog').showModal();
+  }));
+  el('previews-list').addEventListener('change', ({target}) => changePreviewCache(target, target.checked ? 'enable' : 'disable'));
+  el('previews-list').addEventListener('click', ({target}) => {
+    const action = target.dataset.previewAction;
+    if (!action) return;
+    const [name, refill] = PREVIEW_BUCKETS[target.closest('li').dataset.bucket];
+    const question = action === 'clear'
+      ? `Clear “${name}” and stop saving them? Your photos stay as they are.`
+      : `Clear “${name}” and save them again? ${refill}. Your photos stay as they are.`;
+    if (confirm(question)) changePreviewCache(target, action);
+  });
 
   el('new-shoot').addEventListener('click', async () => {
     const name = prompt('Name the shoot, for example "2026-07 NYC"');
@@ -510,14 +549,14 @@
     const body = {shoot_id: state.shoot.id, photo_ids: [...state.selected], format: el('send-format').value};
     let result = await post('/api/ipad/send', body);
     // Everything picked was sent before. The iPad may have deleted them, so ask instead of doing nothing.
-    if (!result.queued && result.on_ipad.length && confirm(`${plural(result.on_ipad.length, 'photo is', 'photos are')} already on the iPad. Send again?`)) {
+    if (!result.queued && result.on_ipad.length && confirm(`${plural(result.on_ipad.length, 'photo is', 'photos are')} already on your device. Send again?`)) {
       result = await post('/api/ipad/send', {...body, resend: true});
     }
     const notes = [
-      result.on_ipad.length ? `${result.on_ipad.length} already on the iPad` : '',
+      result.on_ipad.length ? `${result.on_ipad.length} already on your device` : '',
       result.skipped.length ? `${result.skipped.length} skipped` : '',
     ].filter(Boolean);
-    toast(`${plural(result.queued, 'photo')} waiting for the iPad${notes.length ? ` (${notes.join(', ')})` : ''}`);
+    toast(`${plural(result.queued, 'photo')} waiting for your device${notes.length ? ` (${notes.join(', ')})` : ''}`);
     state.selected.clear();
     updateSelection();
     loadLibrary();
@@ -694,12 +733,13 @@
       try {
         const result = await uploadFile(`/api/shoots/${state.shoot.id}/upload`, file);
         counts[result.status] = (counts[result.status] || 0) + 1;
+        if (result.small) counts['small (2048 px)'] = (counts['small (2048 px)'] || 0) + 1;
       } catch (error) {
         counts.failed = (counts.failed || 0) + 1;
         toast(`${file.name}: ${error.message}`, true);
       }
     }
-    dropZone.textContent = 'Drop files here to add them to this shoot. Kira files edits next to their originals.';
+    dropZone.textContent = 'Drop files here to add them';
     toast(Object.entries(counts).map(([status, n]) => `${n} ${status}`).join(', '));
     await Promise.all([openShoot(state.shoot.id, true), loadLibrary()]);
   });
@@ -710,25 +750,32 @@
     return api(`${path}?name=${encodeURIComponent(file.name)}`, {method: 'POST', body: file, headers});
   }
 
+  // How a file arrived. Kira files everything from a paired device as ``ipad``.
+  const sourceLabel = (source) => (source === 'ipad' ? 'mobile' : source);
+
   // -- Photo detail -----------------------------------------------------------------------
 
   const roleLabel = (file) => ({original: 'Original', edit: `Edit ${file.edit || ''}`.trim(), copy: 'Copy', live: 'Live Photo video', sidecar: 'Sidecar', project: 'Project file'}[file.role] || file.role);
 
 
   // Shows a still, or plays a video with its frame as the poster. Browsers that can't decode the
-  // video (HEVC without the Windows extension) keep the frame and say so.
-  function setViewer(viewer, image, video = '', thumbnail = null, onReady = null) {
+  // video (HEVC without the Windows extension) keep the frame and say so. ``held`` is an image that shows
+  // ``image`` already or will soon.
+  function setViewer(viewer, image, video = '', thumbnail = null, held = null) {
     const previous = viewer.querySelector('img');
     const player = viewer.querySelector('video');
     const none = viewer.querySelector('.viewer-none');
-    if (!video && !player.hasAttribute('src') && previous.getAttribute('src') === image && previous.naturalWidth) return;
+    const same = held ? previous === held : previous.getAttribute('src') === image;
+    if (!video && !player.hasAttribute('src') && same && previous.naturalWidth) return;
 
     // A reused img can display the last photo until the next request finishes.
-    const img = new Image();
-    img.alt = '';
-    img.fetchPriority = 'high';
+    const img = held || new Image();
+    if (!held) {
+      img.alt = '';
+      img.fetchPriority = 'high';
+      previous.removeAttribute('src');
+    }
     previous.replaceWith(img);
-    previous.removeAttribute('src');
     player.pause();
     player.onerror = null;
     const showStill = (message) => {
@@ -739,21 +786,24 @@
       none.classList.toggle('hidden', !message && Boolean(thumbnail));
       img.classList.toggle('hidden', !thumbnail);
       if (!image) return;
-      if (thumbnail) img.style.background = `center / contain no-repeat url("${thumbnail.src}")`;
       img.onload = () => {
         if (!img.isConnected) return;
         img.style.background = '';
         img.classList.remove('hidden');
         none.classList.toggle('hidden', !message);
-        if (onReady) onReady();
       };
+      if (img.complete && img.naturalWidth) {
+        img.onload();
+        return;
+      }
+      if (thumbnail) img.style.background = `center / contain no-repeat url("${thumbnail.src}")`;
       img.onerror = () => {
         if (!img.isConnected) return;
         img.classList.add('hidden');
         none.textContent = 'No preview for this file.';
         none.classList.remove('hidden');
       };
-      img.src = image;
+      if (!held) img.src = image;
     };
     if (!video) {
       const wasVideo = player.hasAttribute('src');
@@ -777,25 +827,35 @@
 
   const viewerVersion = (photo) => photo.final || photo.cover || photo.files[0]?.name;
 
-  // Only warm one still, after the current preview loads. The browser caches it by URL.
-  const nextPreview = new Image();
-  nextPreview.fetchPriority = 'low';
-  function preloadNeighbor(photo, step, quickEdit = false) {
-    if (document.hidden || navigator.connection?.saveData) return;
-    const next = adjacentPhoto(state.gridPhotos, photo, step, quickEdit);
-    if (!next) return;
-    const version = quickEdit ? defaultPhotoVersion(next) : viewerVersion(next);
-    const file = next.files.find((f) => f.name === version);
-    if (!canQuickEditFile(next, file)) return;
-    const hash = quickEdit ? '' : next.quick_edit_hash;
-    nextPreview.src = previewUrl(state.shoot.id, next.id, version, 1600, hash);
+  // The photo viewer and Quick Edit share the previews around the photo on screen.
+  const previews = previewWindow({
+    mayWarm: () => !document.hidden && !navigator.connection?.saveData
+      && ['photo-dialog', 'quick-edit-dialog'].includes(topmostDialog()?.id),
+  });
+  let previewStep = 1; // the way the user is going
+
+  function nearbyPreviews(photo, quickEdit = false) {
+    return nearbyPhotos(state.gridPhotos, photo, previewStep).flatMap((next) => {
+      const version = quickEdit ? defaultPhotoVersion(next) : viewerVersion(next);
+      const file = next.files.find((f) => f.name === version);
+      if (!canQuickEditFile(next, file)) return [];
+      return previewUrl(state.shoot.id, next.id, version, 1600, quickEdit ? '' : next.quick_edit_hash);
+    });
   }
 
+  document.addEventListener('visibilitychange', () => (document.hidden ? previews.pause() : previews.resume()));
+  el('photo-dialog').addEventListener('close', () => {
+    if (el('photo-dialog').open) return;
+    el('photo-viewer').querySelector('img').replaceWith(new Image());
+    if (!el('quick-edit-dialog').open) previews.clear();
+  });
+
   function showPhoto(photoId, step = 1) {
+    previewStep = step;
     state.photoId = photoId;
     state.photoShowQuickEdit = true;
     state.version = viewerVersion(state.photo);
-    if (!el('quick-edit-dialog').open) renderPhoto(step);
+    if (!el('quick-edit-dialog').open) renderPhoto();
   }
 
   function openPhoto(photoId) {
@@ -826,7 +886,7 @@
     else if (key === 'f') el('make-final').click();
   });
 
-  function renderPhoto(step = 1) {
+  function renderPhoto() {
     const photo = state.photo;
     const toEdit = isToEdit(photo);
     const hasQe = Boolean(photo.quick_edit_hash && photo.kind !== 'video');
@@ -837,10 +897,10 @@
     const files = [...photo.files].sort(versionOrder);
     el('version-list').innerHTML = files.map((file) => `
       <li class="${file.name === state.version ? 'current' : ''} ${file.missing ? 'missing' : ''}" data-version="${escapeHtml(file.name)}">
-        <span class="version-role">${escapeHtml(roleLabel(file))}${file.name === photo.final ? ' <span class="pill final">Final</span>' : ''}</span>
+        <span class="version-role">${escapeHtml(roleLabel(file))}${file.name === photo.final ? ' <span class="pill final">Final</span>' : ''}${photo.small.includes(file.name) ? ' <span class="pill warn" title="2048 px on the long side">Small</span>' : ''}</span>
         <span class="version-name">${escapeHtml(file.name)}</span>
         ${file.duplicates?.length ? `<span class="muted">${plural(file.duplicates.length, 'identical file')} hidden</span>` : ''}
-        <span class="muted">${bytes(file.size)}${file.source ? ` · from ${escapeHtml(file.source)}` : ''}${file.missing ? ' · missing' : ''}</span>
+        <span class="muted">${bytes(file.size)}${file.source ? ` · from ${escapeHtml(sourceLabel(file.source))}` : ''}${file.missing ? ' · missing' : ''}</span>
       </li>`).join('');
     const file = photo.files.find((f) => f.name === state.version);
     const playable = file && !file.missing && isVideoName(file.name);
@@ -851,9 +911,8 @@
     const thumb = el(`thumb-${photo.id}`);
     const matches = thumb?.complete && thumb.naturalWidth
       && thumb.getAttribute('src') === previewUrl(state.shoot.id, photo.id, state.version, 480, qeParam);
-    setViewer(el('photo-viewer'), still, video, matches ? thumb : null, () => {
-      if (topmostDialog() === el('photo-dialog')) preloadNeighbor(photo, step);
-    });
+    const held = previews.show(playable ? '' : still, nearbyPreviews(photo));
+    setViewer(el('photo-viewer'), still, video, matches ? thumb : null, held?.img);
     el('open-quick-edit').disabled = !canQuickEdit;
     el('toggle-qe-preview').classList.toggle('hidden', !hasQe || !canQuickEdit);
     el('toggle-qe-preview').textContent = state.photoShowQuickEdit ? 'Show original' : 'Show quick edit';
@@ -1210,7 +1269,7 @@
           file?.name === photo.final ? '<span class="pill final">Final</span>' : '',
           file?.missing ? '<span class="pill warn">Missing</span>' : '',
         ].join('');
-        meta = [file?.name || '', file ? bytes(file.size) : '', file?.source ? `from ${file.source}` : ''].filter(Boolean).join(' · ');
+        meta = [file?.name || '', file ? bytes(file.size) : '', file?.source ? `from ${sourceLabel(file.source)}` : ''].filter(Boolean).join(' · ');
         const finalBtn = finalButtonState(photo, file);
         actions = `${stepControls}<button type="button" class="${finalBtn.className}" data-photo-action="final" ${finalBtn.finalable ? '' : 'disabled'}>${finalBtn.label}</button>${removeBtn}`;
       } else {
@@ -1933,7 +1992,7 @@
     }
   }
 
-  function loadQuickEditPhoto(photoId, version = null, step = 1) {
+  function loadQuickEditPhoto(photoId, version = null, step = previewStep) {
     const photo = photoById(photoId);
     if (!photo || photo.kind === 'video') return;
     const chosen = version || defaultPhotoVersion(photo);
@@ -1952,6 +2011,7 @@
     qe.aspectFlipped = false;
     qe.img = null;
     qeHoldOriginal = false;
+    previewStep = step;
     const token = ++qe.loadToken;
 
     el('qe-status').textContent = photo.quick_edit ? 'Saved' : '';
@@ -1962,23 +2022,19 @@
     updateQuickEditPhoto();
     updateQuickEditControls();
 
-    const img = new Image();
-    img.fetchPriority = 'high';
-    img.onload = () => {
+    // Always load the untouched 1600px base preview so all edits happen live in canvas.
+    const base = previewUrl(state.shoot.id, photo.id, file.name, 1600);
+    previews.show(base, nearbyPreviews(photo, true)).ready.then((img) => {
       if (qe.loadToken !== token) return;
       qe.img = img;
       el('qe-canvas').classList.remove('hidden');
       renderQuickEditCanvas();
       updateQuickEditControls();
-      if (el('quick-edit-dialog').open) preloadNeighbor(photo, step, true);
-    };
-    img.onerror = () => {
+    }, () => {
       if (qe.loadToken !== token) return;
       el('qe-stage-note').textContent = 'No preview available for this file.';
       el('qe-stage-note').classList.remove('hidden');
-    };
-    // Always load the untouched 1600px base preview so all edits happen live in canvas.
-    img.src = previewUrl(state.shoot.id, photo.id, file.name, 1600);
+    });
   }
 
   function openQuickEdit(photoId, version = null) {
@@ -2004,6 +2060,11 @@
   });
 
   el('quick-edit-dialog').addEventListener('close', async () => {
+    if (el('quick-edit-dialog').open) return;
+    state.quickEdit.loadToken += 1;
+    state.quickEdit.img = null;
+    el('qe-canvas').width = el('qe-canvas').height = 0; // or it keeps its pixels
+    if (!el('photo-dialog').open) previews.clear();
     qeCropDrag = null;
     qeHoldOriginal = false;
     el('qe-stage').classList.remove('aligning');
@@ -2451,6 +2512,184 @@
     el('import-result').innerHTML = `${verdict}<ul><li>${result.imported} of ${result.total} files are in the library</li><li>${result.backed_up} backed up to Drive or Google Photos</li>${result.not_imported.length ? `<li>Not imported: ${escapeHtml(result.not_imported.slice(0, 8).join(', '))}${result.not_imported.length > 8 ? '…' : ''}</li>` : ''}</ul>`;
   }));
 
+  // -- Sync -------------------------------------------------------------------------------------
+
+  const {syncRows, areaOf, attention, headline, progressLabel} = KiraSync;
+  const savedChoices = () => JSON.parse(localStorage.getItem('kira-sync') || '{}');
+  let syncRequest = 0;
+  let syncTimer = null;
+  let syncShown = '';
+  // Steps the user ticked or unticked. Cards and missing files are a new question every time.
+  const ASK_EACH_TIME = ['card', 'restore'];
+  let syncChoices = savedChoices();
+  const syncNames = new Map();
+  state.syncRows = [];
+
+  const syncSteps = () => state.syncRows.flatMap((item) => item.steps);
+  const isChosen = (step) => syncChoices[step.key] ?? !step.optional;
+
+  async function showSync(arg) {
+    if (arg !== 'check') return guarded(null, loadSync);
+    history.replaceState(null, '', '#sync'); // so a reload or the back button does not check again
+    await guarded(null, checkSync);
+  }
+
+  async function checkSync() {
+    syncNames.clear();
+    watchSync(await post('/api/sync/check'));
+    await loadSync();
+  }
+
+  function watchSync(task) {
+    if (state.watched.has(task.id)) return;
+    watchTask(task, async () => {
+      if (task.kind === 'sync-run') syncChoices = savedChoices();
+      await loadLibrary();
+      await loadSync();
+    });
+  }
+
+  async function loadSync() {
+    const request = ++syncRequest;
+    const result = await api('/api/sync');
+    if (request !== syncRequest) return;
+    clearTimeout(syncTimer);
+    if (result.task) {
+      watchSync(result.task);
+      syncTimer = setTimeout(() => {
+        if (!el('view-sync').classList.contains('hidden')) loadSync().catch(() => { /* offline */ });
+      }, 1000);
+    }
+    const typing = document.activeElement?.closest('#sync-rows input[list]');
+    const shown = JSON.stringify([result, state.bootstrap.network]);
+    if (shown === syncShown || typing) return;
+    syncShown = shown;
+    renderSync(result);
+  }
+
+  function renderSync({report, checked_at: checkedAt, outcomes, busy, task}) {
+    const rows = syncRows(report, {network: state.bootstrap.network, now: Date.now(), when});
+    state.syncRows = rows;
+    const checked = Boolean(checkedAt);
+    el('sync-headline').textContent = task ? `${task.kind === 'sync-check' ? 'Checking' : task.current || 'Syncing'}…`
+      : checked ? headline(rows)
+        : 'See in one go what is out of step between your shoot folders, cards, mobile, Google Drive and Google Photos.';
+    el('sync-checked').textContent = checked && !task ? `Checked ${when(checkedAt)}` : '';
+    el('sync-stop').classList.toggle('hidden', !task);
+    el('sync-check').disabled = Boolean(task);
+    el('sync-check').textContent = checked ? 'Check again' : 'Check everything';
+    setBadge('sync-badge', checked ? attention(rows) : 0);
+    el('sync-shoots').innerHTML = state.library.shoots.map((shoot) => `<option value="${escapeHtml(shoot.name)}"></option>`).join('');
+    renderOutcomes(outcomes, Boolean(task));
+    const running = task?.kind === 'sync-run';
+    const done = new Set(outcomes.map((outcome) => outcome.key));
+    el('sync-rows').innerHTML = rows.map((item) => {
+      const job = busy[areaOf(item)];
+      const label = job ? (running && item.state !== 'unknown' ? 'Syncing…' : 'Checking…')
+        : running ? progressLabel(item, isChosen, done) : item.label;
+      const color = {ok: 'ok', todo: 'warn', you: 'warn', failed: 'failed'}[item.state] || '';
+      const pill = label === 'Done' ? 'ok' : label === item.label ? color : '';
+      const lines = item.lines.map((line) =>
+        `<p class="${line.needs ? '' : 'muted'}">${escapeHtml(line.text)}${line.href ? ` <a href="${escapeHtml(line.href)}">${escapeHtml(line.label)} →</a>` : ''}</p>`).join('');
+      return `<div class="card stack sync-row">
+        <div class="row spread"><h2>${escapeHtml(item.title)}</h2><span class="pill ${pill}">${escapeHtml(label)}</span></div>
+        ${item.steps.map((step) => syncStep(step, task)).join('')}${lines}
+        ${job?.total ? `<div class="bar"><span style="width:${Math.round((job.done / job.total) * 100)}%"></span></div>` : ''}
+        ${job?.current ? `<p class="muted small-text task-current">${escapeHtml(job.current)}</p>` : ''}
+      </div>`;
+    }).join('');
+    updateSyncButton(Boolean(task));
+  }
+
+  function syncStep(step, task) {
+    const id = `sync-step-${escapeHtml(step.key)}`;
+    const disabled = task ? 'disabled' : '';
+    const name = step.step === 'card'
+      ? `<input type="text" list="sync-shoots" data-sync-name="${escapeHtml(step.path)}" value="${escapeHtml(syncNames.get(step.path) ?? step.name)}" placeholder="Shoot name" aria-label="Shoot for the new photos" title="A new shoot, or one you already have" ${disabled}>` : '';
+    return `<div class="sync-step">
+      <input type="checkbox" id="${id}" data-sync-step="${escapeHtml(step.key)}" ${isChosen(step) ? 'checked' : ''} ${disabled}>
+      <div class="row wrap"><label for="${id}">${escapeHtml(step.text)}</label>${name}</div>
+      ${step.detail ? `<span class="muted small-text">${escapeHtml(step.detail)}</span>` : ''}
+    </div>`;
+  }
+
+  function updateSyncButton(busy) {
+    const steps = syncSteps();
+    const count = steps.filter(isChosen).length;
+    el('sync-run').textContent = `Sync now (${count})`;
+    el('sync-run').disabled = busy || !count;
+    el('sync-run').classList.toggle('hidden', !steps.length);
+    el('sync-check').classList.toggle('primary-button', !steps.length);
+    el('sync-check').classList.toggle('quiet-button', steps.length > 0);
+  }
+
+  // One line when all went well, opened when something did not.
+  function renderOutcomes(outcomes, busy) {
+    const node = el('sync-outcomes');
+    const failed = outcomes.filter((outcome) => outcome.error || outcome.result?.failed?.length).length;
+    node.classList.toggle('hidden', !outcomes.length);
+    node.querySelector('summary').textContent = `${busy ? 'So far' : 'Last sync'}: ${plural(outcomes.length - failed, 'step')} done${failed ? `, ${failed} with problems` : ''}`;
+    node.querySelector('div').innerHTML = outcomes.map(describeOutcome).join('');
+    if (failed) node.open = true;
+  }
+
+  function describeOutcome({step, title, path, result, error}) {
+    const body = error ? `<p class="error-text">${escapeHtml(error)}</p>` : {
+      card: (r) => `${describeImport(r)}<a href="#shoot/${r.shoot_id}">Open the shoot →</a>`,
+      folders: describeFolders,
+      restore: describeRestore,
+      ipad: (r) => `<p class="notice ok">${plural(r.queued, 'photo')} waiting for the device. Open Kira there to import.</p>`,
+      drive: describeBackup,
+      backup: describeCardBackup,
+      photos: describeFinals,
+    }[step](result);
+    return `<div><b>${escapeHtml(title)}${path ? ` · ${escapeHtml(path)}` : ''}</b>${body}</div>`;
+  }
+
+  function describeFolders(r) {
+    const labels = {
+      edit: ['new edit', 'new edits'],
+      new: ['new photo', 'new photos'],
+      original: ['extra original', 'extra originals'],
+      copy: ['copy set aside', 'copies set aside'],
+      duplicate: ['exact duplicate moved to the trash', 'exact duplicates moved to the trash'],
+      review: ['file waiting in Review', 'files waiting in Review'],
+      sidecar: ['sidecar', 'sidecars'],
+      project: ['project file', 'project files'],
+      loose: ['other file', 'other files'],
+      changed: ['file changed in place', 'files changed in place'],
+      missing: ['file gone from its folder', 'files gone from their folders'],
+    };
+    const parts = Object.entries(r.counts).map(([key, count]) => plural(count, ...(labels[key] || [key, key])));
+    return `<p class="notice ${r.failed.length ? 'warn' : 'ok'}">${escapeHtml(parts.join(', ') || 'Nothing to file')}.</p>
+      ${r.waiting.length ? `<p class="notice warn">Still being written or in use: ${escapeHtml(r.waiting.slice(0, 3).join(', '))}${r.waiting.length > 3 ? '…' : ''}</p>` : ''}${failures(r)}`;
+  }
+
+  el('sync-check').addEventListener('click', () => guarded(null, checkSync));
+  el('sync-stop').addEventListener('click', () => guarded(el('sync-stop'), async () => {
+    const {task} = await api('/api/sync');
+    if (task) await post(`/api/tasks/${task.id}/cancel`);
+    el('sync-headline').textContent = 'Stopping…';
+  }));
+  el('sync-run').addEventListener('click', () => guarded(null, async () => {
+    const steps = syncSteps().filter(isChosen).map(({step, key, path, all_jpegs: allJpegs, name}) => ({
+      step, key, path, all_jpegs: allJpegs, shoot_name: step === 'card' ? (syncNames.get(path) ?? name).trim() : undefined,
+    }));
+    watchSync(await post('/api/sync/run', {steps}));
+    await loadSync();
+  }));
+  el('sync-rows').addEventListener('change', (event) => {
+    const step = syncSteps().find((item) => item.key === event.target.dataset.syncStep);
+    if (!step) return;
+    syncChoices[step.key] = event.target.checked;
+    const kept = Object.entries(syncChoices).filter(([key]) => !ASK_EACH_TIME.includes(key.split(' ')[0]));
+    localStorage.setItem('kira-sync', JSON.stringify(Object.fromEntries(kept)));
+    updateSyncButton(false);
+  });
+  el('sync-rows').addEventListener('input', (event) => {
+    if (event.target.dataset.syncName) syncNames.set(event.target.dataset.syncName, event.target.value);
+  });
+
   // -- Review -----------------------------------------------------------------------------------
 
   async function loadReview() {
@@ -2461,7 +2700,7 @@
         <img loading="lazy" src="${withToken(`/api/review/${item.id}/preview?size=480`)}" alt="" onerror="this.classList.add('hidden')">
         <div class="stack">
           <b>${escapeHtml(item.name)}</b>
-          <span class="muted">${escapeHtml(item.reason)} · from ${escapeHtml(item.source)}${item.capture_time ? ` · taken ${escapeHtml(day(item.capture_time))}` : ''}</span>
+          <span class="muted">${escapeHtml(item.reason)} · from ${escapeHtml(sourceLabel(item.source))}${item.capture_time ? ` · taken ${escapeHtml(day(item.capture_time))}` : ''}</span>
           <div class="candidates">${item.candidates.map((c) => `
             <div class="candidate">
               ${c.cover ? `<img loading="lazy" src="${previewUrl(c.shoot_id, c.photo_id, c.cover)}" alt="">` : '<div class="no-cover"></div>'}
@@ -2494,7 +2733,7 @@
   let received = [];
   let receivedIndex = 0;
   const dimensions = (item) => item.width && item.height ? `${item.width} × ${item.height}` : '';
-  const backupLabel = (item) => item.drive_backup ? 'Drive backup recorded' : 'No Drive backup recorded';
+  const backupLabel = (item) => item.drive_backup ? 'On Google Drive' : 'Not on Google Drive';
 
   async function loadReceived() {
     const request = ++receivedRequest;
@@ -2505,10 +2744,8 @@
     el('received-review').classList.toggle('hidden', !review_count);
     el('received-review').querySelector('a').textContent = `Match ${plural(review_count, 'more file')} in Review →`;
     el('received-more').classList.toggle('hidden', items.length >= total);
-    const count = items.length === total ? plural(total, 'file') : `Latest ${items.length} of ${total} files`;
-    el('received-summary').textContent = total
-      ? `${count} · Select a file to see the version sent from your iPad.`
-      : 'Photos sent from your iPad will appear here once filed.';
+    el('received-summary').textContent = !total ? 'Nothing received yet.'
+      : items.length === total ? plural(total, 'file') : `Latest ${items.length} of ${total} files`;
     if (JSON.stringify(items) === JSON.stringify(received)) return;
     received = items;
     const groups = new Map();
@@ -2519,10 +2756,9 @@
     });
     el('received-groups').innerHTML = [...groups].map(([date, indices]) => {
       const backed = indices.filter((index) => items[index].drive_backup).length;
-      const summary = backed ? `Drive backups recorded for ${backed} of ${indices.length}` : 'No Google Drive backups recorded';
       return `<section class="received-day">
         <h2>${escapeHtml(date)} · ${plural(indices.length, 'file')}</h2>
-        <p class="muted small-text">${summary}</p>
+        <p class="muted small-text">${backed} of ${indices.length} on Google Drive</p>
         <div class="photo-grid">${indices.map((index) => {
           const item = items[index];
           const title = escapeHtml(`${item.name} · ${when(item.added_at)} · ${backupLabel(item)}`);
@@ -2575,43 +2811,67 @@
 
   // -- iPad --------------------------------------------------------------------------------------
 
+  const runShortcut = (name, text) => `shortcuts://run-shortcut?name=${encodeURIComponent(name)}&input=text&text=${encodeURIComponent(text)}`;
+
+  function renderShortcuts(shortcuts) {
+    const point = (link, shortcut) => {
+      link.href = shortcut.url;
+      link.textContent = `${shortcut.outdated ? 'Update' : 'Get'} ${shortcut.name}`;
+    };
+    document.querySelectorAll('[data-shortcut]').forEach((link) => point(link, shortcuts.find(({name}) => name === link.dataset.shortcut)));
+    const has = (name) => shortcuts.some((shortcut) => shortcut.name === name && shortcut.installed);
+    // Open for someone who has yet to set them up, once, so it stays the way they leave it.
+    if (!renderShortcuts.shown) el('ipad-shortcuts').open = !shortcuts.some(({installed}) => installed);
+    renderShortcuts.shown = true;
+    const outdated = shortcuts.filter((shortcut) => shortcut.outdated);
+    el('ipad-updates').classList.toggle('hidden', !outdated.length);
+    el('ipad-updates-title').textContent = `${plural(outdated.length, 'shortcut')} on this device ${outdated.length === 1 ? 'is' : 'are'} out of date`;
+    el('ipad-updates-setup').classList.toggle('hidden', has('Kira Installer'));
+    el('ipad-updates-links').replaceChildren(...outdated.map((shortcut) => {
+      const link = document.createElement('a');
+      link.className = 'quiet-button small';
+      point(link, shortcut);
+      return link;
+    }));
+  }
+
   let ipadRequest = 0;
   async function loadIpad() {
     const request = ++ipadRequest;
-    const {items, import_url, photos_count, replace_url, replace_mode, replacement_counts, ipad_auto_backup} = await api('/api/ipad/outbox');
+    const {items, import_url, photos_count, replace_url, replace_mode, replacement_counts, ipad_auto_backup, shortcuts} = await api('/api/ipad/outbox');
     if (request !== ipadRequest) return;
+    renderShortcuts(shortcuts);
     const modeSelect = el('ipad-replace-mode');
-    el('ipad-backup-hint').classList.toggle('hidden', !ipad_auto_backup);
-    if (modeSelect) {
-      modeSelect.disabled = !!ipad_auto_backup;
-      modeSelect.value = replace_mode === 'fast' ? 'fast' : 'exact';
-      modeSelect.onchange = () => guarded(modeSelect, async () => {
-        await post('/api/ipad/replace/mode', {mode: modeSelect.value});
-      });
-    }
+    // Google Photos on the iPad has to back up the exact file, so there is nothing to choose then.
+    el('ipad-replace-option').classList.toggle('hidden', !!ipad_auto_backup);
+    modeSelect.value = replace_mode === 'fast' ? 'fast' : 'exact';
+    modeSelect.onchange = () => guarded(modeSelect, async () => {
+      await post('/api/ipad/replace/mode', {mode: modeSelect.value});
+    });
     const update = el('ipad-run-cleanup');
     const counts = replacement_counts || {};
     const pending = counts.pending || 0;
     const labels = {
-      verified: 'pairs verified for preview', present: 'edit already in Photos', missing: 'no eligible filename match',
-      changed: 'original bytes did not match', ambiguous: 'ambiguous matches', saved: 'saved but unverified',
-      checking: 'lookup started', failed: 'download started but unverified',
+      verified: 'matched', present: 'already in Photos', missing: 'not found in Photos',
+      changed: 'with a different original', ambiguous: 'with several matches', saved: 'saved, not confirmed',
+      checking: 'not finished', failed: 'not confirmed',
       waiting_full_size: 'waiting for a larger export or a pinned Final',
     };
     const results = Object.entries(labels).filter(([key]) => counts[key]).map(([key, label]) => `${counts[key]} ${label}`);
-    el('ipad-replacement-status').textContent = [`${pending} pending`, ...results].join(' · ');
+    el('ipad-replacement-status').textContent = [pending && `${pending} to replace`, ...results].filter(Boolean).join(' · ') || 'Nothing to replace';
     el('ipad-retry-cleanup').classList.toggle('hidden', pending > 0 || !Object.keys(labels).some(key => key !== 'waiting_full_size' && counts[key]));
     update.classList.toggle('hidden', !replace_url || pending === 0);
+    el('ipad-get-cleanup').classList.toggle('hidden', !pending || shortcuts.some(({name, installed}) => name === 'Kira Cleanup' && installed));
     if (replace_url && pending) {
       update.textContent = `Update Photos (${Math.min(200, pending)})`;
-      update.href = `shortcuts://run-shortcut?name=Kira%20Cleanup&input=text&text=${encodeURIComponent(replace_url)}`;
+      update.href = runShortcut('Kira Cleanup', replace_url);
     }
     const visible = items.filter((item) => item.state === 'waiting' || !item.returned);
     el('outbox-empty').classList.toggle('hidden', visible.length > 0);
     el('outbox-list').innerHTML = visible.map((item) => `
       <div class="outbox-item">
         <img loading="lazy" src="${previewUrl(item.shoot_id, item.photo_id, item.file_name)}" alt="" onerror="this.classList.add('hidden')">
-        <div><b>${escapeHtml(item.file_name)}</b><br><span class="muted">${escapeHtml(item.shoot_name)} · ${bytes(item.size)} · ${item.state === 'waiting' ? 'waiting' : item.returned ? 'edit received' : 'on the iPad'}</span></div>
+        <div><b>${escapeHtml(item.file_name)}</b><br><span class="muted">${escapeHtml(item.shoot_name)} · ${bytes(item.size)} · ${item.state === 'waiting' ? 'waiting' : item.returned ? 'edit received' : 'on your device'}</span></div>
         ${state.desktop ? '' : `<a class="quiet-button small link-button" href="${escapeHtml(item.url)}" download>Download</a>`}
         <button class="quiet-button small" type="button" data-remove="${item.id}" aria-label="Remove">✕</button>
       </div>`).join('');
@@ -2626,21 +2886,16 @@
     const shortcutLink = (key, value) => {
       const url = new URL(import_url);
       url.searchParams.set(key, value);
-      const shortcut = destination.value === 'photos' ? 'Kira Photos' : 'Kira Import';
-      return `shortcuts://run-shortcut?name=${encodeURIComponent(shortcut)}&input=text&text=${encodeURIComponent(url.href)}`;
+      return runShortcut(destination.value === 'photos' ? 'Kira Photos' : 'Kira Import', url.href);
     };
     const batchSize = el('ipad-batch-size');
     const updateImport = () => {
       const photos = destination.value === 'photos';
       const available = photos ? photos_count : waiting.length;
       const count = Math.min(Number(batchSize.value) || available, available);
-      el('ipad-photos-help').classList.toggle('hidden', !photos);
-      el('ipad-lightroom-help').classList.toggle('hidden', photos);
       el('ipad-get-photos').classList.toggle('hidden', !photos);
       el('ipad-get-lightroom').classList.toggle('hidden', photos);
-      const note = el('ipad-photos-unavailable');
-      note.classList.toggle('hidden', !photos || photos_count === waiting.length);
-      note.textContent = `${photos_count} available for Photos. RAW-only files stay queued for Lightroom. Paired files save once.`;
+      el('ipad-raw-only').classList.toggle('hidden', !photos || photos_count === waiting.length);
       el('ipad-connect').href = shortcutLink('connect', '1');
       el('ipad-connect').classList.remove('hidden');
       el('ipad-import').textContent = photos ? `Save ${count} to Photos` : `Import ${count} into Lightroom`;
@@ -2675,7 +2930,7 @@
   };
   el('network-on').addEventListener('click', () => guarded(el('network-on'), setNetwork(true)));
   el('network-off').addEventListener('click', () => {
-    if (!confirm('Turn off iPad access? Your iPad stays paired, but it cannot reach Kira until you turn this on again.')) return;
+    if (!confirm('Turn off mobile access? Your device stays paired, but it cannot reach Kira until you turn this on again.')) return;
     guarded(el('network-off'), setNetwork(false));
   });
 
@@ -2694,10 +2949,10 @@
     if (button) guarded(button, async () => { await api(`/api/ipad/outbox/${button.dataset.remove}`, {method: 'DELETE'}); await Promise.all([loadIpad(), loadLibrary()]); });
   });
   el('outbox-clear').addEventListener('click', () => guarded(el('outbox-clear'), async () => {
-    if (!confirm('Clear the iPad outbox? This cancels photos waiting to download and removes sent entries from the list. Your library photos stay in place.')) return;
+    if (!confirm('Clear the mobile outbox? This cancels photos waiting to download and removes sent entries from the list. Your library photos stay in place.')) return;
     const {cleared} = await api('/api/ipad/outbox', {method: 'DELETE'});
     await Promise.all([loadIpad(), loadLibrary()]);
-    toast(cleared ? `Cleared ${plural(cleared, 'outbox entry', 'outbox entries')}` : 'The iPad outbox is already empty');
+    toast(cleared ? `Cleared ${plural(cleared, 'outbox entry', 'outbox entries')}` : 'The mobile outbox is already empty');
   }));
 
   el('ipad-upload').addEventListener('change', async (event) => {
@@ -2708,7 +2963,7 @@
       out.innerHTML = `<p class="muted">Sending ${index + 1} of ${files.length}: ${escapeHtml(file.name)}</p>`;
       try {
         const result = await uploadFile('/api/ipad/receive', file);
-        lines.push(`<li>${escapeHtml(file.name)}: ${escapeHtml(result.detail || result.status)}</li>`);
+        lines.push(`<li>${escapeHtml(file.name)}: ${escapeHtml(result.detail || result.status)}${result.small ? ' · Small copy (2048 px)' : ''}</li>`);
       } catch (error) {
         lines.push(`<li class="error-text">${escapeHtml(file.name)}: ${escapeHtml(error.message)}</li>`);
       }
@@ -2736,16 +2991,15 @@
       : `To enable backup and uploads, save your Google OAuth credentials as google-oauth-client.json in ${state.bootstrap?.data_dir || 'Kira’s data folder'}.`;
     document.querySelectorAll('[data-google]').forEach((button) => { button.disabled = !account.configured; });
     el('google-account').classList.toggle('hidden', !account.connected);
-    el('google-account-state').textContent = `Connected for ${[account.drive && 'Drive backup', account.photos && 'Photos uploads'].filter(Boolean).join(' and ')}.`;
+    el('google-account-state').textContent = `Connected to ${[account.drive && 'Drive', account.photos && 'Photos'].filter(Boolean).join(' and ')}`;
     const drive = status.drive;
     el('drive-connect').classList.toggle('hidden', drive.connected);
     el('drive-backup').classList.toggle('hidden', !drive.connected);
     el('drive-facts').classList.toggle('hidden', !drive.connected && !drive.last_run);
     const uploadSize = drive.pending_bytes >= 1e9 ? `${(drive.pending_bytes / 1e9).toFixed(2)} GB` : bytes(drive.pending_bytes);
     el('drive-facts').innerHTML = `
-      <dt>Selected</dt><dd>${plural(drive.finals ?? 0, 'Final')} · ${plural(drive.unedited ?? 0, 'unedited JPEG')}</dd>
-      <dt>Up to date</dt><dd>${plural(drive.backed_up ?? 0, 'shoot ZIP')}</dd>
-      <dt>To upload</dt><dd>${plural(drive.pending ?? 0, 'shoot ZIP')}${drive.pending_bytes ? ` (about ${uploadSize})` : ''}</dd>
+      <dt>Up to date</dt><dd>${plural(drive.backed_up ?? 0, 'shoot')}</dd>
+      <dt>To upload</dt><dd>${plural(drive.pending ?? 0, 'shoot')}${drive.pending_bytes ? ` (about ${uploadSize})` : ''}</dd>
       <dt>Last run</dt><dd>${escapeHtml(when(drive.last_run))}</dd>
       ${drive.last_error ? `<dt>Last problem</dt><dd class="error-text">${escapeHtml(drive.last_error)}</dd>` : ''}
       ${status.missing ? `<dt>Missing locally</dt><dd class="error-text">${status.missing} files · ${status.restorable} restorable</dd>` : ''}`;
@@ -2761,12 +3015,11 @@
     el('photos-connect').classList.toggle('hidden', photos.upload_connected);
     el('photos-upload').classList.toggle('hidden', !photos.upload_connected);
     el('photos-facts').innerHTML = `
-      <dt>New uploads</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` · ${photos.skipped_finals} unsupported` : ''}</dd>
-      ${photos.ipad_auto_backup ? `<dt>iPad edits awaiting confirmation</dt><dd>${photos.waiting_for_ipad}</dd>` : ''}
-      ${web ? `<dt>Album sync</dt><dd>${photos.web_signed_in ? 'Ready' : 'Sign in to Photos web'}</dd>
-      <dt>Web session</dt><dd>${photos.web_signed_in ? `signed in${photos.web.account ? ` as ${escapeHtml(photos.web.account)}` : ''}` : 'not signed in'}</dd>
+      <dt>To upload</dt><dd>${photos.pending_finals}${photos.skipped_finals ? ` · ${photos.skipped_finals} unsupported` : ''}</dd>
+      ${photos.ipad_auto_backup ? `<dt>Waiting for mobile</dt><dd>${photos.waiting_for_ipad}</dd>` : ''}
+      ${web ? `<dt>Photos web</dt><dd>${photos.web_signed_in ? escapeHtml(photos.web.account || 'Signed in') : 'Not signed in'}</dd>
       <dt>Last check</dt><dd>${escapeHtml(when(photos.last_check))}</dd>` : ''}
-      ${web && photos.phone_not_in_photos ? `<dt>Phone originals without an exact match</dt><dd>${photos.phone_not_in_photos}</dd>` : ''}`;
+      ${web && photos.phone_not_in_photos ? `<dt>Phone photos without an exact copy</dt><dd>${photos.phone_not_in_photos}</dd>` : ''}`;
     el('photos-upload').disabled = !photos.web_signed_in && !photos.pending_finals;
     el('photos-upload').textContent = photos.web_signed_in ? 'Sync Finals' : 'Upload Finals';
     el('photos-facts').classList.toggle('hidden', !web && !photos.upload_connected);
@@ -2783,12 +3036,15 @@
     const warn = (drive.pending || 0) + (status.missing || 0);
     setBadge('cloud-badge', warn);
     // A backup or upload can refresh Cloud while the user is choosing what to archive.
+    const listed = new Set(state.cleanup.map((item) => item.media_key));
     state.cleanup = plan?.items || [];
     state.cleanupChosen = new Set(state.cleanup.map((item) => item.media_key)
-      .filter((key) => state.cleanupChosen.has(key)));
+      .filter((key) => !listed.has(key) || state.cleanupChosen.has(key)));
     renderCleanup();
     if (!plan) el('cleanup-list').textContent = 'Could not load the saved selection. Click Find copies to try again.';
   }
+
+  const cleanupActions = {trash: 'Trash', archive: 'Archive', reject: 'Rejects album'};
 
   function renderCleanup() {
     const items = state.cleanup;
@@ -2797,9 +3053,9 @@
       <label class="cleanup-item">
         <input type="checkbox" data-key="${escapeHtml(item.media_key)}" ${state.cleanupChosen.has(item.media_key) ? 'checked' : ''}>
         <img loading="lazy" src="${previewUrl(item.shoot_id, item.photo_id, item.name)}" alt="" onerror="this.classList.add('hidden')">
-        <span><b>${escapeHtml(item.name)}</b><br><span class="muted">${escapeHtml(item.shoot_name)} · ${escapeHtml(item.reason_text)}</span></span>
-      </label>`).join('') : '<p class="muted">Click Find copies to see what could be hidden.</p>';
-    el('cleanup-apply').textContent = `Hide ${state.cleanupChosen.size} in Google Photos`;
+        <span><b>${escapeHtml(item.name)}</b><br><span class="muted">${escapeHtml(item.shoot_name)} · ${escapeHtml(item.reason_text)} → ${cleanupActions[item.action]}</span></span>
+      </label>`).join('') : '';
+    el('cleanup-apply').textContent = `Tidy up ${state.cleanupChosen.size}`;
     el('cleanup-apply').disabled = !state.cleanupChosen.size;
     el('cleanup-toggle').textContent = state.cleanupChosen.size === items.length ? 'Select none' : 'Select all';
   }
@@ -2874,26 +3130,29 @@
   }
 
   const failures = (result) => (result.failed?.length ? `<p class="error-text">${result.failed.length} failed, e.g. ${escapeHtml(result.failed[0].file)}: ${escapeHtml(result.failed[0].error)}</p>` : '');
-  cloudTask(el('drive-backup'), '/api/backup/run', 'drive-result', (r) => `<p class="notice ${r.failed.length ? 'warn' : 'ok'}">${plural(r.uploaded, 'new ZIP')}, ${r.updated} updated, ${r.unchanged} unchanged.</p>${failures(r)}`);
+  const describeBackup = (r) => `<p class="notice ${r.failed.length ? 'warn' : 'ok'}">${plural(r.uploaded, 'new ZIP')}, ${r.updated} updated, ${r.unchanged} unchanged.</p>${failures(r)}`;
+  const describeCardBackup = (r) => `<p class="notice ${r.failed.length ? 'warn' : 'ok'}">${plural(r.written, 'ZIP')} saved, ${r.unchanged} unchanged. ${escapeHtml(r.folder)}</p>${failures(r)}`;
+  const describeRestore = (r) => `<p class="notice ok">${r.restored} files restored from Drive.</p>${failures(r)}`;
+  cloudTask(el('drive-backup'), '/api/backup/run', 'drive-result', describeBackup);
   el('card-destination').addEventListener('change', () => {
     el('card-backup').disabled = !el('card-destination').value;
     el('card-result').textContent = '';
   });
-  cloudTask(el('card-backup'), '/api/backup/card', 'card-result',
-    (r) => `<p class="notice ${r.failed.length ? 'warn' : 'ok'}">${plural(r.written, 'ZIP')} saved, ${r.unchanged} unchanged. ${escapeHtml(r.folder)}</p>${failures(r)}`,
+  cloudTask(el('card-backup'), '/api/backup/card', 'card-result', describeCardBackup,
     () => ({folder: el('card-destination').value, all_jpegs: el('card-all').checked}));
-  cloudTask(el('drive-restore'), '/api/backup/restore', 'drive-result', (r) => `<p class="notice ok">${r.restored} files restored from Drive.</p>${failures(r)}`);
+  cloudTask(el('drive-restore'), '/api/backup/restore', 'drive-result', describeRestore);
   const withAlbums = () => state.bootstrap.photos_web;
-  cloudTask(el('photos-upload'), '/api/photos/upload-finals', 'photos-result', (r) => `
+  const describeFinals = (r) => `
     <p class="notice ${r.failed.length || (withAlbums() && r.album_warning) ? 'warn' : 'ok'}">${plural(r.uploaded, 'new upload')}${withAlbums() ? ` · ${plural(r.albums, 'album')} synced` : ''}</p>
-    ${r.added || r.removed ? `<p>Album entries added: ${r.added} · removed: ${r.removed}. Nothing archived or deleted.</p>` : ''}
+    ${r.added || r.removed ? `<p>Album entries added: ${r.added} · removed: ${r.removed}</p>` : ''}
     ${withAlbums() && r.album_warning ? `<p class="notice warn">${escapeHtml(r.album_warning)}</p>` : ''}
-    ${r.waiting_for_ipad?.length ? `<details class="notice warn"><summary>${plural(r.waiting_for_ipad.length, 'iPad edit')} awaiting an exact match in Google Photos</summary>
+    ${r.waiting_for_ipad?.length ? `<details class="notice warn"><summary>${plural(r.waiting_for_ipad.length, 'mobile edit')} awaiting an exact match in Google Photos</summary>
       <p>Save the final export to Apple Photos once. After Google Photos finishes backing up, sync again to update the albums.</p>
       <ul>${r.waiting_for_ipad.map(item => `<li>${escapeHtml(item.shoot)} · ${escapeHtml(item.file)}</li>`).join('')}</ul></details>` : ''}
     ${r.skipped.length ? `<p class="muted">${r.skipped.length} skipped: ${escapeHtml(r.skipped.slice(0, 3).map((s) => `${s.file} (${s.reason})`).join(', '))}</p>` : ''}
-    ${failures(r)}`);
-  cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Google Photos matched ${r.present} of ${r.checked} files exactly.</p>${r.phone_not_in_photos ? `<p class="notice warn">${plural(r.phone_not_in_photos, 'phone original')} without an exact match. Drive only includes JPEG originals paired with a Final.</p>` : ''}`);
+    ${failures(r)}`;
+  cloudTask(el('photos-upload'), '/api/photos/upload-finals', 'photos-result', describeFinals);
+  cloudTask(el('photos-check'), '/api/photos/check', 'photos-result', (r) => `<p class="notice ok">Google Photos matched ${r.present} of ${r.checked} files exactly.</p>${r.phone_not_in_photos ? `<p class="notice warn">${plural(r.phone_not_in_photos, 'phone original')} without an exact match. Drive only includes originals paired with a Final.</p>` : ''}`);
 
   el('photos-ipad-backup').addEventListener('change', async (event) => {
     const checkbox = event.currentTarget;
@@ -2915,18 +3174,25 @@
     el('cleanup-list').innerHTML = '<p class="muted">Looking up copies in Google Photos…</p>';
     watchTask(task, (done) => {
       if (done.state !== 'done') { el('cleanup-list').innerHTML = `<p class="error-text">${escapeHtml(done.error)}</p>`; return; }
-      state.cleanup = done.result.items;
-      state.cleanupChosen = new Set();
-      if (!state.cleanup.length) { el('cleanup-list').innerHTML = '<p class="notice ok">No matching copies found to archive.</p>'; el('cleanup-actions').classList.add('hidden'); return; }
+      state.cleanup = done.result.items || [];
+      state.cleanupChosen = new Set(state.cleanup.map((item) => item.media_key));
+      if (!state.cleanup.length) { el('cleanup-list').innerHTML = '<p class="notice ok">Nothing to tidy up.</p>'; el('cleanup-actions').classList.add('hidden'); return; }
       renderCleanup();
     });
   }));
 
   el('cleanup-apply').addEventListener('click', () => guarded(el('cleanup-apply'), async () => {
-    if (!confirm(`Hide ${state.cleanupChosen.size} items in Google Photos? They move to Archive and stay in your account.`)) return;
+    const count = (action) => state.cleanup.filter((item) => item.action === action && state.cleanupChosen.has(item.media_key)).length;
+    const steps = [
+      [count('trash'), 'to the trash (you can restore them for 30 days)'],
+      [count('archive'), 'to the archive'],
+      [count('reject'), 'to the Rejects album and the archive'],
+    ].filter(([number]) => number).map(([number, where]) => `${number} ${where}`);
+    if (!confirm(`Move in Google Photos:\n\n${steps.join('\n')}`)) return;
     const task = await post('/api/photos/cleanup/apply', {media_keys: [...state.cleanupChosen]});
     watchTask(task, (done) => {
-      toast(done.state === 'done' ? `${done.result.archived} items hidden` : done.error, done.state !== 'done');
+      const {trash = 0, archive = 0, reject = 0} = done.result || {};
+      toast(done.state === 'done' ? `${plural(trash + archive + reject, 'photo')} tidied up` : done.error, done.state !== 'done');
       loadCloud();
     });
   }));
@@ -2957,7 +3223,7 @@
       state.drive = null;
       el('drive-crumbs').innerHTML = '';
       el('drive-title').textContent = 'Local drives';
-      el('drive-summary').textContent = 'Look through a card or any folder without importing it. Kira shows which files the library already has and which repeat on the same drive. Nothing on the drive is moved.';
+      el('drive-summary').textContent = '';
       el('drive-folders').innerHTML = roots.directories.map((dir) => folderCard({name: dir.name, path: dir.path})).join('');
       el('drive-grid').innerHTML = '';
       el('drive-empty').classList.add('hidden');
@@ -3102,7 +3368,7 @@
     watchTask(task, async (done) => {
       if (done.state === 'done') {
         const r = done.result;
-        el('drives-result').innerHTML = `<p class="notice ok">Checked ${plural(r.total, 'file')}: ${r.hashed} hashed now, the rest already known.</p>${r.failed.length ? `<p class="error-text">${r.failed.length} could not be read, e.g. ${escapeHtml(r.failed[0].name)}</p>` : ''}`;
+        el('drives-result').innerHTML = `<p class="notice ok">Checked ${plural(r.total, 'file')}.</p>${r.failed.length ? `<p class="error-text">${r.failed.length} could not be read, e.g. ${escapeHtml(r.failed[0].name)}</p>` : ''}`;
       } else {
         el('drives-result').innerHTML = `<p class="error-text">${escapeHtml(done.error || done.state)}</p>`;
       }
@@ -3112,7 +3378,7 @@
 
   el('drive-links').addEventListener('click', () => guarded(el('drive-links'), async () => {
     const r = await post('/api/source/links', {path: state.drivePath});
-    el('drives-result').innerHTML = `<p class="notice ok">Wrote ${plural(r.links, 'shortcut')} for ${plural(r.groups, 'duplicated file')} to <code>${escapeHtml(r.folder)}</code>. Nothing was moved; DUPLICATES.txt there lists which copy each one repeats.</p>`;
+    el('drives-result').innerHTML = `<p class="notice ok">Wrote ${plural(r.links, 'shortcut')} for ${plural(r.groups, 'duplicated file')} to <code>${escapeHtml(r.folder)}</code>.</p>`;
     await loadDrive();
   }));
 
@@ -3354,8 +3620,7 @@
     el('gp-organize').checked = false;
     el('gp-organize').disabled = !state.gp.web.connected;
     el('gp-organize-hint').textContent = state.gp.web.connected
-      ? 'Archive hides items from the main Google Photos timeline. Files waiting for review stay unchanged.'
-      : 'Sign in to Photos web to use album filing and Archive.';
+      ? '' : 'Sign in to Photos web first.';
     const target = el('gp-target');
     target.innerHTML = '<option value="">New shoot…</option>' + state.library.shoots.map((shoot) =>
       `<option value="${shoot.id}">${escapeHtml(shoot.year)} / ${escapeHtml(shoot.name)}</option>`).join('');
@@ -3433,12 +3698,9 @@
     skip.classList.toggle('hidden', item.status === 'library' || item.pending_review || Boolean(gpDownload));
     skip.textContent = skipped ? "Don't skip" : 'Skip';
     skip.onclick = () => guarded(skip, async () => { await skipGP([item.media_key], !skipped); el('gp-dialog').close(); });
-    el('gp-hint').textContent = item.pending_review ? 'Already downloaded. Open Review to finish filing this item.'
-      : item.status === 'library' ? 'This item is already in your library.'
-      : skipped ? "Choose Don't skip to import it after all."
-      : !item.selectable ? 'File details are unavailable or the format is unsupported. Try refreshing the grid.'
-      : item.video ? 'Playback streams from Google Photos. Select the video to include it in your import.'
-        : 'This image is a Google Photos preview.';
+    el('gp-hint').textContent = item.pending_review ? 'Already downloaded. Finish filing it in Review.'
+      : item.selectable || skipped || item.status === 'library' ? ''
+        : 'Kira cannot import this file. Try refreshing the grid.';
     el('gp-dialog').showModal();
   }
 
@@ -3492,7 +3754,7 @@
     watchTask(task, async (done) => {
       if (done.state === 'done' && !done.result.cancelled) {
         const r = done.result;
-        el('gp-result').innerHTML = `<p class="notice ok">Compared ${plural(r.items, 'item')}: ${r.missing} not in the library, ${r.similar} the same shot as a different file, ${r.library} in the library${r.skipped ? `, ${r.skipped} skipped` : ''}.</p>`;
+        el('gp-result').innerHTML = `<p class="notice ok">Compared ${plural(r.items, 'item')}.</p>`;
       } else {
         el('gp-result').innerHTML = `<p class="error-text">${escapeHtml(done.error || done.state)}</p>`;
       }
@@ -3533,7 +3795,10 @@
   }
 
   function renderTasks() {
-    el('tasks').innerHTML = [...state.watched.values()].map(({task}) => {
+    // The Sync page shows its own progress.
+    const onSync = !el('view-sync').classList.contains('hidden');
+    const tasks = [...state.watched.values()].filter(({task}) => !(onSync && task.kind.startsWith('sync-')));
+    el('tasks').innerHTML = tasks.map(({task}) => {
       const percent = task.total ? Math.round((task.done / task.total) * 100) : 0;
       return `<div class="task"><div class="row spread"><b>${escapeHtml(task.title)}</b><span class="muted">${task.total ? `${task.done}/${task.total}` : ''}</span></div>
         <div class="bar"><span style="width:${percent}%"></span></div><span class="muted task-current">${escapeHtml(task.current || '')}</span></div>`;
