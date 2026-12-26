@@ -25,6 +25,7 @@ class TileMaker:
         self.tasks = tasks
         self._made = 0
         self._failed: set[tuple] = set()  # files without a preview, which would be read in vain every time
+        self._requests = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -37,28 +38,41 @@ class TileMaker:
         if self._thread:
             self._thread.join(timeout=5)
 
+    def invalidate(self) -> None:
+        """Look at every tile again soon, after they were cleared or saving them was switched on or off."""
+        self._failed = set()
+        self._requests += 1
+
+    def _state(self) -> tuple[int, int]:
+        """Differs once there may be other tiles to make."""
+        return self.library.changes, self._requests
+
     def _run(self) -> None:
         finished = None
         while not self._stop.wait(CHECK_SECONDS):
-            changes = self.library.changes
-            if changes == finished:
+            state = self._state()
+            if state == finished:
                 continue
             try:
                 if not self.fill():
                     continue
             except Exception:
                 log.exception("Making grid tiles in the background failed")
-            finished = changes
+            finished = state
 
     def fill(self) -> bool:
         """Make every missing tile. False when there is a reason to look again: a changed library or no drive."""
-        changes, root = self.library.changes, self.library.root
+        state, root = self._state(), self.library.root
         if root is None or not root.is_dir():
+            return False
+        if not self.library.preview_enabled("grid"):
+            return True
+        if not self._wait_for_drive(root) or self._state() != state:
             return False
         tiles = [tile for tile in self.library.missing_tiles() if tile not in self._failed]
         retried = set()
         for tile in tiles:
-            if not self._wait_for_drive(root) or self.library.changes != changes:
+            if not self._wait_for_drive(root) or self._state() != state:
                 return False
             shoot_id, photo_id, name, qe = tile
             try:

@@ -482,8 +482,8 @@ def _finish(metadata: dict, xmp: dict | None = None) -> dict:
     return metadata
 
 
-def read_metadata(path: Path) -> dict:
-    """Read capture metadata; unreadable or unknown files yield empty values."""
+def read_metadata(path: Path, *, raw_previews: list[tuple[int, int]] | None = None) -> dict:
+    """Read capture metadata and optionally collect embedded JPEG offsets and lengths for TIFF-based RAWs."""
     kind = file_kind(path)
     metadata = empty_metadata(kind)
     if kind not in {"photo", "video"}:
@@ -499,7 +499,7 @@ def read_metadata(path: Path) -> dict:
             elif head[:2] == b"\xff\xd8":
                 _read_jpeg(handle, size, metadata, xmp)
             elif head[:2] in {b"II", b"MM"}:
-                _read_tiff(handle, 0, size, metadata, [])
+                _read_tiff(handle, 0, size, metadata, raw_previews if raw_previews is not None else [])
             elif suffix in HEIF_EXTENSIONS or suffix in RAW_EXTENSIONS or head[4:8] == b"ftyp":
                 _scan_for_exif(handle, size, metadata, xmp)
             else:

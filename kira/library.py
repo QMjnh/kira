@@ -28,11 +28,12 @@ import os
 import re
 import shutil
 import stat
+import struct
 import threading
 import time
 import uuid
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import partial
@@ -49,6 +50,7 @@ from .media import (
     APPLE_VARIANT,
     EDIT_SUFFIX,
     INVALID_FILENAME,
+    JPEG_EXTENSIONS,
     MEDIA_EXTENSIONS,
     RAW_EXTENSIONS,
     VIDEO_EXTENSIONS,
@@ -64,6 +66,7 @@ from .media import (
     utc_now,
 )
 from .metadata import embedded_preview, file_kind, origin_of, read_metadata
+from .preview_cache import CACHE_DIR, PreviewCache
 from .statedb import StateDB
 from .tasks import ordered_parallel
 
@@ -87,6 +90,7 @@ READ_ONLY_ROLES = {"original", "edit", "copy", "live"}
 TO_EDIT_TAG = "to-edit"
 REJECT_SOURCE_DIRS = {"unselect", "unselected", "unselected_jpeg", "rejects", "_rejects"}
 SKIPPED_SOURCE_DIRS = {
+    CACHE_DIR.casefold(),
     "$recycle.bin",
     "system volume information",
     ".kira-staging",
@@ -109,6 +113,10 @@ MAX_VISUAL_POOL = 4000
 LOOSE_NAME_MATCH = 20
 LIVE_PAIR_SECONDS = 5
 SMALL_EXPORT = 2048  # long side of what Lightroom's plain Share sends
+GRID_SIZE = 480
+LARGE_SIZE = 1600
+CAMERA_PREVIEW_SIDES = (LARGE_SIZE, 2560)  # long side of a stored preview that can stand in for the large view
+CAMERA_PREVIEW_BYTES = 4 * 1024 * 1024  # larger ones are the full photo, too slow to send for one view
 
 
 def format_group(name: str) -> str:
@@ -184,16 +192,16 @@ def is_to_edit(photo: dict) -> bool:
 class Library:
     def __init__(self, data_root: Path, root: Path | None = None) -> None:
         self.data_root = data_root.resolve()
-        self.thumbnails_root = self.data_root / "thumbnails"
         self.cache_root = self.data_root / "manifest-cache"
-        self.thumbnails_root.mkdir(parents=True, exist_ok=True)
         self.cache_root.mkdir(parents=True, exist_ok=True)
         self.state = StateDB(self.data_root / "kira.sqlite3")
         self.lock = threading.RLock()
         self._stage_write_lock = threading.Lock()
         self.thumbnail_slots = threading.Semaphore(2)
+        self.preview_cache = PreviewCache()
         self.root: Path | None = None
         self.changes = 0  # a different number means that shoots were loaded or changed since
+        self._changed_at: dict[str, int] = {}  # shoot id to the value of ``changes`` it last caused
         self.shoots: dict[str, dict] = {}
         self._summaries: dict[str, dict] = {}
         self._last_view: tuple[str, bytes] | None = None
@@ -214,12 +222,14 @@ class Library:
         with self.lock:
             self.root = Path(root)
             self.changes += 1
+            self._changed_at.clear()
             self.shoots.clear()
             self._summaries.clear()
             self._last_view = None
             self.by_sha.clear()
             self.by_time.clear()
             self.online = self.root.is_dir()
+            self.preview_cache.set_root(self.root)
             if self.online:
                 for name in (TRASH_DIR, UNMATCHED_DIR, STAGING_DIR):
                     (self.root / name).mkdir(exist_ok=True)
@@ -290,6 +300,7 @@ class Library:
 
     def _invalidate_views(self, shoot_id: str) -> None:
         self.changes += 1
+        self._changed_at[shoot_id] = self.changes
         self._summaries.pop(shoot_id, None)
         if self._last_view and self._last_view[0] == shoot_id:
             self._last_view = None
@@ -670,7 +681,10 @@ class Library:
         for group in groups:
             for photo in sorted(group, key=lambda item: natural_key(item["stem"])):
                 if name := self._cover(photo):
-                    return {"photo_id": photo["id"], "file": name}
+                    cover = {"photo_id": photo["id"], "file": name}
+                    if photo.get("quick_edit") and photo.get("kind") != "video":
+                        cover["quick_edit_hash"] = quick_edit.quick_edit_hash(photo["quick_edit"])
+                    return cover
         return None
 
     def _cover(self, photo: dict) -> str | None:
@@ -1041,6 +1055,80 @@ class Library:
             except (OSError, SyntaxError, ValueError):  # an editor dropped or cut off the preview
                 pass
             photo.seek(0)
+
+    @staticmethod
+    def _stored_jpegs(path: Path, ranges: list[tuple[int, int]]) -> Iterator[bytes]:
+        """Yield the smallest candidate first without loading larger alternatives unnecessarily."""
+        with path.open("rb") as handle:
+            if path.suffix.casefold() in JPEG_EXTENSIONS:
+                with Image.open(handle) as photo:
+                    for index, entry in enumerate(getattr(photo, "mpinfo", {}).get(0xB002, ())):
+                        if index and entry["Attribute"]["MPType"].startswith("Large Thumbnail"):
+                            photo.seek(index)
+                            ranges.append((photo.offset, entry["Size"]))
+            for start, length in sorted(ranges, key=lambda item: item[1]):
+                if 4 <= length <= CAMERA_PREVIEW_BYTES:
+                    handle.seek(start)
+                    data = handle.read(length)
+                    if len(data) == length and data.startswith(b"\xff\xd8"):
+                        yield data
+
+    @staticmethod
+    def _turned_jpeg(data: bytes, orientation: int) -> bytes:
+        """The same compressed picture, with nothing but its orientation left in the EXIF."""
+        start = 2
+        kept = [data[:2]]
+        if orientation in range(2, 9):
+            exif = Image.Exif()
+            exif[0x0112] = orientation
+            block = exif.tobytes()
+            kept.append(b"\xff\xe1" + struct.pack(">H", len(block) + 2) + block)
+        while data[start] == 0xFF and (0xE0 <= data[start + 1] <= 0xEF or data[start + 1] == 0xFE):
+            end = start + 2 + struct.unpack_from(">H", data, start + 2)[0]
+            if not data.startswith(b"Exif\x00", start + 4):
+                kept.append(data[start:end])
+            start = end
+        if data.find(b"\xff\xd9", start) < 0:
+            raise ValueError("The picture has no end")  # zeros in its place would decode without an error
+        return b"".join([*kept, data[start:]])
+
+    def _camera_preview(self, path: Path) -> bytes | None:
+        """The screen-size JPEG inside a Sony JPEG or ARW, upright. None when it cannot stand in for the photo."""
+        if path.suffix.casefold() not in JPEG_EXTENSIONS | {".arw"}:
+            return None
+        ranges = []
+        metadata = read_metadata(path, raw_previews=ranges)
+        # An editor can change the photo and leave the camera's preview of it behind.
+        if not metadata["make"].casefold().startswith("sony") or metadata.get("edited") or metadata.get("shared"):
+            return None
+        width, height = metadata["width"], metadata["height"]
+        if metadata["orientation"] in {5, 6, 7, 8}:
+            width, height = height, width  # stored previews lie the way the sensor does
+        if not width or not height:
+            return None
+        try:
+            for data in self._stored_jpegs(path, ranges):
+                orientation = metadata["orientation"]
+                try:
+                    with Image.open(BytesIO(data)) as preview:
+                        # Black bars pad a preview whose shape differs from the photo's.
+                        if (
+                            preview.mode not in {"L", "RGB"}
+                            or not CAMERA_PREVIEW_SIDES[0] <= max(preview.size) <= CAMERA_PREVIEW_SIDES[1]
+                            or abs(preview.width * height / (preview.height * width) - 1) >= 0.01
+                        ):
+                            continue
+                        own = preview.getexif().get(0x0112, 1)
+                        if path.suffix.casefold() == ".arw" and own != 1:
+                            orientation = own
+                        preview.draft(None, (preview.width // 8, preview.height // 8))
+                        preview.load()  # at an eighth of the size, only to find data that was cut off
+                    return self._turned_jpeg(data, orientation)
+                except (OSError, SyntaxError, ValueError, ZeroDivisionError, IndexError, struct.error):
+                    continue
+        except (OSError, SyntaxError, ValueError, IndexError, KeyError, struct.error):
+            return None
+        return None
 
     @staticmethod
     def _video_frame(path: Path) -> Image.Image | None:
@@ -2491,112 +2579,183 @@ class Library:
                     pass
         self.state.execute("DELETE FROM trash")
         self.state.execute("DELETE FROM trash_reasons")
+        with self.lock:
+            # Reimports and identical retained copies still need the same previews.
+            if self.root == root:
+                discarded = {row["sha256"] for row in rows if row["sha256"]}
+                discarded.difference_update(
+                    record["sha256"]
+                    for shoot in self.shoots.values()
+                    for photo in shoot["photos"].values()
+                    for record in photo["files"]
+                )
+                discarded.difference_update(
+                    json.loads(row["payload"]).get("sha256")
+                    for row in self.state.execute("SELECT payload FROM review WHERE status='open'")
+                )
+                self.preview_cache.discard_photos(discarded)
         return {"removed": removed, "items": rows}
 
     # -- Previews -------------------------------------------------------------------
 
-    def preview(self, shoot_id: str, photo_id: str, name: str, requested_size: int, *, qe: str = "") -> Path:
-        """A cached JPEG preview. Cached previews keep working while the drive is unplugged."""
+    def preview_enabled(self, bucket: str) -> bool:
+        """Whether new previews of this kind are saved. Saved ones are shown either way."""
+        return self.state.get(f"preview_enabled:{bucket}") != "0"
+
+    @staticmethod
+    def _preview_key(digest: str, size: int, adjustments: dict | None = None) -> str:
+        edited = quick_edit.quick_edit_hash(adjustments)
+        return f"{digest}-{size}{f'-qe-{edited}' if edited else ''}"
+
+    def _tile(self, photo: dict) -> tuple[str, str, str] | None:
+        """The one tile the grid shows for a photo: its file, quick-edit hash and cache key."""
+        name = self._cover(photo)
+        if name is None:
+            return None
+        adjustments = photo.get("quick_edit") if photo.get("kind", "photo") != "video" else None
+        key = self._preview_key(self.file_record(photo, name)["sha256"], GRID_SIZE, adjustments)
+        return name, quick_edit.quick_edit_hash(adjustments), key
+
+    def preview(
+        self, shoot_id: str, photo_id: str, name: str, requested_size: int, *, qe: str = "", prefetch: bool = False
+    ) -> bytes:
+        """A JPEG preview. The grid saves one tile per photo; ``prefetch`` leaves a large view unsaved."""
         shoot, photo = self.photo(shoot_id, photo_id)
         record = self.file_record(photo, name)
-        source = self.file_path(shoot, photo, record)
-        digest = record["sha256"]
-        size = 1600 if requested_size > 640 else 480
         adjustments = photo.get("quick_edit") if qe and photo.get("kind", "photo") != "video" else None
-        qe_hash = quick_edit.quick_edit_hash(adjustments) if adjustments else ""
-        if adjustments and qe_hash and qe in {"1", qe_hash}:
-            destination = self.thumbnails_root / f"{digest}-{size}-qe-{qe_hash}.jpg"
-            if destination.exists():
-                return destination
-            # Prefer the 1600px base when available so tight crops stay sharp in 480px grid tiles.
-            high_res = self.thumbnails_root / f"{digest}-1600.jpg"
-            base = (
-                self._preview_of(source, digest, 1600)
-                if (high_res.exists() or source.is_file())
-                else self._preview_of(source, digest, size)
-            )
-            with self.thumbnail_slots:
-                if destination.exists():
-                    return destination
-                temporary = destination.with_name(f"{destination.stem}-{threading.get_ident()}.tmp")
-                try:
-                    with Image.open(base) as opened:
-                        edited = quick_edit.apply_quick_edit(opened, adjustments)
-                    edited.thumbnail((size, size), Image.Resampling.LANCZOS)
-                    edited.save(temporary, format="JPEG", quality=84)
-                    os.replace(temporary, destination)
-                except KiraError:
-                    raise
-                except Exception as exc:
-                    raise KiraError(HTTPStatus.NOT_FOUND, f"No preview for {source.name}") from exc
-                finally:
-                    temporary.unlink(missing_ok=True)
-            return destination
-        return self._preview_of(source, digest, requested_size)
+        if qe not in {"1", quick_edit.quick_edit_hash(adjustments)}:
+            adjustments = None
+        if requested_size > 640:
+            keep = not prefetch
+        else:
+            tile = self._tile(photo)
+            keep = tile is not None and tile[2] == self._preview_key(record["sha256"], GRID_SIZE, adjustments)
+        return self._preview_of(
+            self.file_path(shoot, photo, record),
+            record["sha256"],
+            requested_size,
+            group=shoot_id,
+            adjustments=adjustments,
+            keep=keep,
+            original=record["role"] == "original",
+        )
 
     def missing_tiles(self) -> list[tuple[str, str, str, str]]:
-        """Photos whose grid tile is not made yet, newest shoot first: what ``preview`` needs to make it."""
-        made = set(os.listdir(self.thumbnails_root))
+        """Photos whose grid tile is not made yet: what ``preview`` needs to make it.
+
+        The shoot that changed last comes first, then the newest one.
+        """
+        made = self.preview_cache.keys("grid")
         missing = []
-        for summary in self.overview()["shoots"]:
+        shoots = self.overview()["shoots"]
+        shoots.sort(key=lambda summary: self._changed_at.get(summary["id"], 0), reverse=True)
+        for summary in shoots:
             with self.lock:
                 shoot = self.shoots.get(summary["id"], {"photos": {}})
                 for photo in sorted(shoot["photos"].values(), key=self._photo_order):
-                    name = self._cover(photo)
-                    if name is None:
-                        continue
-                    video = photo.get("kind", "photo") == "video"
-                    qe = "" if video else quick_edit.quick_edit_hash(photo.get("quick_edit"))
-                    tile = f"{self.file_record(photo, name)['sha256']}-480{f'-qe-{qe}' if qe else ''}.jpg"
-                    if tile not in made:
-                        missing.append((shoot["id"], photo["id"], name, qe))
+                    tile = self._tile(photo)
+                    if tile and tile[2] not in made:
+                        missing.append((shoot["id"], photo["id"], tile[0], tile[1]))
         return missing
 
-    def review_preview(self, review_id: str, requested_size: int) -> Path:
+    def review_preview(self, review_id: str, requested_size: int) -> bytes:
         path = self.review_path(review_id)
         rows = self.state.execute("SELECT payload FROM review WHERE id=?", (review_id,))
-        return self._preview_of(path, json.loads(rows[0]["payload"])["sha256"], requested_size)
+        payload = json.loads(rows[0]["payload"])
+        return self._preview_of(
+            path, payload["sha256"], requested_size, group=payload["shoot_id"], original=not payload.get("edited")
+        )
 
-    def _preview_of(self, source: Path, digest: str, requested_size: int) -> Path:
-        size = 1600 if requested_size > 640 else 480
-        destination = self.thumbnails_root / f"{digest}-{size}.jpg"
-        if destination.exists():
-            return destination
-        if not source.is_file():
-            raise KiraError(HTTPStatus.NOT_FOUND, "Preview is not available while the library drive is unplugged")
-        with self.thumbnail_slots:
-            if destination.exists():
-                return destination
-            temporary = destination.with_name(f"{destination.stem}-{threading.get_ident()}.tmp")
-            try:
-                suffix = source.suffix.casefold()
-                if suffix in VIDEO_EXTENSIONS:
-                    opened = self._video_frame(source)
-                    if opened is None:
-                        raise KiraError(HTTPStatus.NOT_FOUND, "This video has no frame to show")
-                elif suffix in RAW_EXTENSIONS:
-                    opened = self._raw_preview(source)
-                    if opened is None:
-                        raise KiraError(HTTPStatus.NOT_FOUND, "This RAW file has no embedded preview")
+    def _preview_of(
+        self,
+        source: Path,
+        digest: str,
+        requested_size: int,
+        *,
+        group: str = "",
+        adjustments: dict | None = None,
+        keep: bool = True,
+        original: bool = True,
+    ) -> bytes:
+        """A saved preview, else a new one, which is saved when ``keep`` is set.
+
+        The large view of an ``original`` is the camera's own preview when it has one: already in the
+        file, it needs neither decoding nor a second copy.
+        """
+        size, bucket = (LARGE_SIZE, "large") if requested_size > 640 else (GRID_SIZE, "grid")
+        key = self._preview_key(digest, size, adjustments)
+        root = self.root
+        cached = self.preview_cache.get(bucket, key)
+        if cached is not None:
+            return cached
+        try:
+            available = source.is_file()
+            if available and original and size == LARGE_SIZE and not adjustments:
+                stored = self._camera_preview(source)
+                if stored is not None:
+                    return stored
+            with self.thumbnail_slots:
+                cached = self.preview_cache.get(bucket, key)
+                if cached is not None:
+                    return cached
+                if available:
+                    # A tight crop of a tile stays sharp only when it is cut from the large view.
+                    image = self._render(source, LARGE_SIZE if adjustments else size, stored=size == GRID_SIZE)
                 else:
-                    opened = Image.open(source)
-                    if size == 480:  # the viewer's 1600 px still comes from the photo itself
-                        self._seek_camera_preview(opened, size)
-                    opened.draft("RGB", (size * 2, size * 2))
-                with opened:
-                    image = ImageOps.exif_transpose(opened)
-                    image.thumbnail((size, size), Image.Resampling.LANCZOS)
-                    if image.mode != "RGB":
-                        image = image.convert("RGB")
-                    image.save(temporary, format="JPEG", quality=84)
-                os.replace(temporary, destination)
-            except KiraError:
-                raise
-            except Exception as exc:  # undecodable formats have no preview
-                raise KiraError(HTTPStatus.NOT_FOUND, f"No preview for {source.name}") from exc
-            finally:
-                temporary.unlink(missing_ok=True)
-        return destination
+                    image = self._saved_base(digest, size)
+                if adjustments:
+                    image = quick_edit.apply_quick_edit(image, adjustments)
+                image.thumbnail((size, size), Image.Resampling.LANCZOS)
+                output = BytesIO()
+                image.save(output, format="JPEG", quality=72, optimize=True)
+                data = output.getvalue()
+                if keep:
+                    self._save_preview(root, bucket, key, data, group)
+                return data
+        except KiraError:
+            raise
+        except Exception as exc:  # undecodable formats have no preview
+            raise KiraError(HTTPStatus.NOT_FOUND, f"No preview for {source.name}") from exc
+
+    def _render(self, source: Path, size: int, *, stored: bool) -> Image.Image:
+        """The upright picture, at most ``size`` a side. ``stored`` accepts the camera's small preview of it."""
+        suffix = source.suffix.casefold()
+        if suffix in VIDEO_EXTENSIONS:
+            opened = self._video_frame(source)
+            if opened is None:
+                raise KiraError(HTTPStatus.NOT_FOUND, "This video has no frame to show")
+        elif suffix in RAW_EXTENSIONS:
+            preview = self._camera_preview(source) if stored else None
+            opened = Image.open(BytesIO(preview)) if preview else self._raw_preview(source)
+            if opened is None:
+                raise KiraError(HTTPStatus.NOT_FOUND, "This RAW file has no embedded preview")
+        else:
+            opened = Image.open(source)
+        with opened:
+            if stored and suffix not in RAW_EXTENSIONS:
+                self._seek_camera_preview(opened, size)
+            opened.draft("RGB", (size * 2, size * 2))
+            image = ImageOps.exif_transpose(opened)
+            image.thumbnail((size, size), Image.Resampling.LANCZOS)
+            return image if image.mode == "RGB" else image.convert("RGB")
+
+    def _saved_base(self, digest: str, size: int) -> Image.Image:
+        """What an earlier view of a file that is gone left behind."""
+        for bucket, base in (("large", LARGE_SIZE), ("grid", GRID_SIZE)):
+            data = self.preview_cache.get(bucket, self._preview_key(digest, base)) if base >= size else None
+            if data is not None:
+                return Image.open(BytesIO(data))
+        raise KiraError(HTTPStatus.NOT_FOUND, "Preview is not available while the library drive is unplugged")
+
+    def _save_preview(self, root: Path | None, bucket: str, key: str, data: bytes, group: str) -> None:
+        """Save under the lock, so nothing lands in a cache that was cleared, switched off or replaced."""
+        if not self.lock.acquire(timeout=0.5):
+            return  # a rescan can hold it for minutes, and showing the picture matters more
+        try:
+            if self.root == root and self.preview_enabled(bucket):
+                self.preview_cache.put(bucket, key, data, group=group)
+        finally:
+            self.lock.release()
 
     def close(self) -> None:
         try:

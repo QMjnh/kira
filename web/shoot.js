@@ -1,4 +1,4 @@
-/* Shoot filters, versions and actions shared by the grid and photo dialogs, and how the page writes amounts. */
+/* Shoot filters, versions, actions and previews shared by the grid and photo dialogs, and how the page writes amounts. */
 (function (root) {
   'use strict';
 
@@ -52,6 +52,105 @@
     }
   }
 
+  // The two stills on each side, nearest first and the way the user is going before the way back.
+  function nearbyPhotos(photos, photo, step) {
+    const found = [];
+    let ahead = photo;
+    let behind = photo;
+    for (let distance = 0; distance < 2; distance += 1) {
+      ahead = ahead && adjacentPhoto(photos, ahead, step, true);
+      behind = behind && adjacentPhoto(photos, behind, -step, true);
+      found.push(ahead, behind);
+    }
+    return found.filter(Boolean);
+  }
+
+  // Keeps the preview on screen and the ones around it in memory, since Kira tells browsers not to store them.
+  // ``mayWarm`` says whether previews that are not on screen may load right now.
+  function previewWindow({
+    mayWarm = () => true,
+    request = (url, options) => fetch(url, options),
+    createUrl = (blob) => URL.createObjectURL(blob),
+    revokeUrl = (src) => URL.revokeObjectURL(src),
+  } = {}) {
+    const held = new Map();
+    let current = '';
+    let nearby = [];
+    let turn = 0;
+
+    function drop(url) {
+      const entry = held.get(url);
+      held.delete(url);
+      entry.abort.abort();
+      if (entry.src) revokeUrl(entry.src);
+    }
+
+    function load(url, ahead) {
+      const entry = {src: '', ahead, abort: new AbortController()};
+      const {signal} = entry.abort;
+      entry.ready = (async () => {
+        const response = await request(ahead ? `${url}&prefetch=1` : url, {signal, priority: ahead ? 'low' : 'high'});
+        if (!response.ok) throw new Error('No preview for this file.');
+        const blob = await response.blob();
+        signal.throwIfAborted();
+        entry.src = createUrl(blob);
+        return entry.src;
+      })();
+      entry.ready.catch(() => { if (held.get(url) === entry) held.delete(url); });
+      held.set(url, entry);
+      return entry;
+    }
+
+    async function open(url) {
+      const entry = held.get(url);
+      if (entry?.ahead) {
+        try { return await entry.ready; } catch (error) {
+          // Loading it ahead failed, so ask again now that it is on screen.
+          if (entry.abort.signal.aborted || current !== url) throw error;
+        }
+      }
+      return (held.get(url) || load(url, false)).ready;
+    }
+
+    // One at a time, so the nearest come first and the drive stays free for the photo on screen.
+    async function warm(ready) {
+      const mine = ++turn;
+      try { await ready; } catch { /* the viewer says so */ }
+      for (const url of nearby) {
+        if (mine !== turn || !mayWarm()) return;
+        try { await (held.get(url) || load(url, true)).ready; } catch { /* asked again once it is on screen */ }
+      }
+    }
+
+    function pause() {
+      turn += 1;
+      for (const url of [...held.keys()]) if (url !== current) drop(url);
+    }
+
+    return {
+      // Resolves to an image source for ``url``. Without one, as for a video, only the photos around it load.
+      show(url, urls) {
+        current = url;
+        nearby = urls;
+        const waiting = url && !held.get(url)?.src;
+        for (const [other, entry] of [...held]) {
+          if (other !== url && (!urls.includes(other) || (waiting && !entry.src))) drop(other);
+        }
+        const ready = url ? open(url) : null;
+        warm(ready);
+        return ready;
+      },
+      // Leaves only the photo on screen until ``resume``.
+      pause,
+      resume() { warm(held.get(current)?.ready); },
+      clear() {
+        current = '';
+        nearby = [];
+        pause();
+      },
+    };
+  }
+
   // Advance only if the action removes the current photo from the grid.
   function triageChange(photo, action, filter) {
     if (action === 'reject') {
@@ -101,8 +200,8 @@
 
   const exported = {
     TO_EDIT_TAG, isMedia, driveGroups, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
-    versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
-    shootNameFor, plural, bytes,
+    versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, nearbyPhotos, previewWindow,
+    triageChange, shootNameFor, plural, bytes,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = exported;
   else root.KiraShoot = exported;

@@ -110,7 +110,16 @@ G:\Kira Library\2026\2026-07 NYC\
 - **Versions are never overwritten.** Each distinct edit becomes the next `_editN` file.
 - **One Final per photo.** The newest edit is the **Final** unless you pin another. A small Lightroom export (2048 px) never replaces a full-size edit on its own; Kira marks it **Small**.
 - **Repeat exports don't clutter the shoot.** The same export again is skipped, even with a different filename. Crops, color, and resolution changes still create a new version.
-- **Works offline.** A local cache keeps thumbnails browsable if the library drive is unplugged.
+- **Disconnected drives.** Kira keeps a local copy of the shoot list and photo records. Reconnect the library drive to load saved previews.
+
+### Preview storage
+
+Kira keeps generated previews on the photo library drive. For example, a library at `G:\photos` uses a library-specific folder under `G:\Kira Cache`. Your settings, Google sign-in and catalog stay in the working folder. Older preview files in the working folder are left alone.
+
+- When the drive is idle, Kira fills missing grid tiles for the library. An imported RAW and JPEG pair shares one tile. An import can finish before its thumbnails are ready. The remaining work reads from the library, so the card can be removed after the import finishes.
+- Opening a photo uses a suitable embedded camera preview when available. Kira makes other large previews on demand. Browsing ahead keeps nearby photos in memory. Google Photos previews load as you browse.
+- On the desktop, open **Library → Saved previews** to manage the library grid, large library previews, Google grid and large Google previews independently. Turning off saving keeps existing files. **Clear** also removes those cached images and leaves saving off. **Rebuild** clears the selected cache and enables saving again. Only the library grid fills in the background. These controls leave originals, edits and shoot records alone.
+- Emptying the trash also frees space used by previews of the deleted files. Kira keeps previews for files still in the library or awaiting review, including photos you reimported. Google Photos previews are unaffected.
 
 ---
 

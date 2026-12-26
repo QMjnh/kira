@@ -77,6 +77,9 @@ class SourceBrowserTest(unittest.TestCase):
         (dcim / "100MSDCF" / "C0001.MP4").write_bytes(b"not really a video")
         (dcim / "100MSDCF" / "notes.txt").write_text("x")
         (dcim / "empty").mkdir()
+        cache = self.card / "Kira Cache"
+        cache.mkdir()
+        (cache / "index.jsonl").write_bytes(b"cache")
 
         folders = {item["name"]: item for item in self.listing(dcim)["directories"]}
         self.assertEqual(folders["100MSDCF"]["media"], 3)
@@ -84,6 +87,7 @@ class SourceBrowserTest(unittest.TestCase):
         self.assertEqual((folders["empty"]["media"], folders["empty"]["cover"]), (0, None))
         # A folder of folders borrows its cover from the first one with media.
         card = {item["name"]: item for item in self.listing(self.card)["directories"]}
+        self.assertNotIn("Kira Cache", card)
         self.assertEqual((card["DCIM"]["media"], card["DCIM"]["folders"]), (0, 2))
         self.assertEqual(card["DCIM"]["cover"], folders["100MSDCF"]["cover"])
 

@@ -2,7 +2,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {
   driveGroups, filterPhotos, adjacentPhoto, triageChange, viewablePhotoFiles, defaultPhotoVersion, canQuickEditFile, finalButtonState,
-  shootNameFor,
+  shootNameFor, nearbyPhotos, previewWindow,
 } = require('../web/shoot.js');
 
 const original = {role: 'original', name: 'IMG.JPG'};
@@ -89,4 +89,131 @@ test('a drive shows one card per capture, not one per folder', () => {
   assert.equal(both.missing.length, 2);
   assert.equal(clip.video, true);
   assert.equal(copy.duplicates.length, 1);
+});
+
+test('previews load nearest first, ahead before behind, past videos and never beyond two each way', () => {
+  const photo = (id, kind = 'photo') => ({id, kind});
+  const photos = [photo(0), photo(1), photo(2), photo(3), photo(4, 'video'), photo(5), photo(6)];
+  const ids = (at, step) => nearbyPhotos(photos, photos[at], step).map((item) => item.id);
+  assert.deepEqual(ids(3, 1), [5, 2, 6, 1]);
+  assert.deepEqual(ids(3, -1), [2, 5, 1, 6]);
+  assert.deepEqual(ids(0, 1), [1, 2]);
+  assert.deepEqual(ids(4, 1), [5, 3, 6, 2]);
+  assert.deepEqual(nearbyPhotos(photos, photo(9), 1), []);
+});
+
+// A preview window whose requests the test answers itself.
+function fakePreviews(mayWarm = () => true) {
+  const requests = [];
+  const live = new Set();
+  let made = 0;
+  const previews = previewWindow({
+    mayWarm,
+    request: (url, {signal}) => new Promise((resolve, reject) => {
+      const request = {
+        url, signal,
+        answer: async (ok = true) => { resolve({ok, blob: async () => url}); await settle(); },
+      };
+      signal.addEventListener('abort', () => reject(signal.reason));
+      requests.push(request);
+    }),
+    createUrl: (blob) => { const src = `blob:${blob}#${made += 1}`; live.add(src); return src; },
+    revokeUrl: (src) => assert.ok(live.delete(src), `${src} was released twice`),
+  });
+  return {previews, requests, live, urls: () => requests.map((request) => request.url)};
+}
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test('previews around the photo load one at a time after it, and are reused when shown', async () => {
+  const {previews, requests, live, urls} = fakePreviews();
+  const first = previews.show('b', ['c', 'a']);
+  await settle();
+  assert.deepEqual(urls(), ['b']);
+  await requests[0].answer();
+  assert.equal(await first, 'blob:b#1');
+  assert.deepEqual(urls(), ['b', 'c&prefetch=1']);
+  await requests[1].answer();
+  await requests[2].answer();
+  assert.deepEqual(urls(), ['b', 'c&prefetch=1', 'a&prefetch=1']);
+
+  assert.equal(await previews.show('c', ['d', 'b', 'a']), 'blob:c&prefetch=1#2');
+  await settle();
+  assert.deepEqual(urls().slice(3), ['d&prefetch=1']);
+  await requests[3].answer();
+  assert.equal(await previews.show('b', ['a', 'c', 'd']), 'blob:b#1');
+  await settle();
+  assert.equal(requests.length, 4);
+  assert.equal(live.size, 4);
+
+  previews.clear();
+  assert.equal(live.size, 0);
+});
+
+test('moving on cancels what is no longer needed and frees what is out of reach', async () => {
+  const {previews, requests, live} = fakePreviews();
+  previews.show('a', ['b', 'c']);
+  await requests[0].answer();
+  // Its preview is on the way already, so it is not asked for again.
+  const second = previews.show('b', ['c', 'a']);
+  await requests[1].answer();
+  assert.equal(await second, 'blob:b&prefetch=1#2');
+  assert.equal(requests[2].url, 'c&prefetch=1');
+
+  // Far away: everything before it goes, and loading stops.
+  const skipped = previews.show('x', ['y']);
+  assert.ok(requests[2].signal.aborted);
+  assert.equal(live.size, 0);
+  const last = previews.show('y', ['x', 'z']);
+  await assert.rejects(skipped, {name: 'AbortError'});
+  await requests.at(-1).answer();
+  assert.equal(await last, 'blob:y#3');
+  assert.deepEqual([...live], ['blob:y#3']);
+});
+
+test('a preview that failed ahead of time is asked for again once it is on screen', async () => {
+  const {previews, requests, urls} = fakePreviews();
+  previews.show('a', ['b']);
+  await requests[0].answer();
+  const shown = previews.show('b', []);
+  await requests[1].answer(false);
+  assert.deepEqual(urls(), ['a', 'b&prefetch=1', 'b']);
+  await requests[2].answer(false);
+  await assert.rejects(shown, /No preview/);
+  // Nothing of it stays behind, so opening the photo again tries again.
+  previews.show('b', []);
+  assert.equal(requests.length, 4);
+});
+
+test('a hidden page keeps only the photo on screen and goes on when it is back', async () => {
+  const {previews, requests, live, urls} = fakePreviews();
+  previews.show('a', ['b', 'c']);
+  await requests[0].answer();
+  await requests[1].answer();
+  previews.pause();
+  assert.ok(requests[2].signal.aborted);
+  assert.deepEqual([...live], ['blob:a#1']);
+  await settle();
+  assert.equal(requests.length, 3);
+  previews.resume();
+  await settle();
+  assert.deepEqual(urls().slice(3), ['b&prefetch=1']);
+  previews.clear();
+  previews.resume();
+  await settle();
+  assert.equal(requests.length, 4);
+});
+
+test('saving data loads nothing ahead but keeps what was seen, and a video still warms its neighbors', async () => {
+  let mayWarm = false;
+  const {previews, requests, urls} = fakePreviews(() => mayWarm);
+  previews.show('a', ['b']);
+  await requests[0].answer();
+  previews.show('b', ['a']);
+  await requests[1].answer();
+  assert.equal(await previews.show('a', ['b']), 'blob:a#1');
+  assert.deepEqual(urls(), ['a', 'b']);
+  mayWarm = true;
+  assert.equal(previews.show('', ['b', 'c']), null);
+  await settle();
+  assert.deepEqual(urls().slice(2), ['c&prefetch=1']);
 });

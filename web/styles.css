@@ -116,6 +116,11 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .shoot-card img, .shoot-card .no-cover { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; display: block; background: var(--surface-soft); }
 .shoot-card-body { display: grid; gap: 2px; padding: 12px 14px; font-size: 13px; }
 .shoot-card-body b { font-size: 15px; }
+.library-links { gap: 4px 16px; }
+.library-links button { border: 0; background: none; padding: 0; color: var(--forest); text-decoration: underline; cursor: pointer; }
+.previews-list { list-style: none; margin: 0; padding: 0; }
+.previews-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.previews-list li > div { flex: 1 1 220px; display: grid; gap: 2px; }
 
 /* Photos */
 .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; position: sticky; top: 62px; z-index: 5; background: var(--paper); padding: 8px 0; }

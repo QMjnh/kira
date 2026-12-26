@@ -16,19 +16,21 @@ as ``skipped`` instead of ``missing`` or ``similar``, and the mark survives resc
 Only library files whose size equals some Google item's size are ever read, so a scan
 costs a few hashes rather than a pass over the whole library. Thumbnails are Google's own
 small previews, fetched with the signed-in session only when the page shows them and cached in
-Kira's working folder. Only an explicit selection downloads originals.
+a separate cache on the library drive. Only an explicit selection downloads originals.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http import HTTPStatus
+from io import BytesIO
 from pathlib import Path
+
+from PIL import Image, ImageOps
 
 from .errors import KiraError
 from .google_photos_web import GooglePhotosWebError, GooglePhotosWebService
@@ -60,7 +62,6 @@ class GooglePhotosIndex:
         self.photos = photos
         self.web = photos.web
         self.state = library.state
-        self.thumbnails_root = library.data_root / "gphotos-thumbnails"
         self.thumbnail_slots = threading.Semaphore(6)
 
     # -- Scan ---------------------------------------------------------------------------
@@ -726,25 +727,40 @@ class GooglePhotosIndex:
             raise KiraError(HTTPStatus.NOT_FOUND, "No video preview available")
         return self.web.video_preview(rows[0]["thumbnail_url"])
 
-    def thumbnail(self, media_key: str, requested_size: int) -> Path:
-        """A cached copy of Google's thumbnail for one scanned item, fetched on first view."""
+    def thumbnail(self, media_key: str, requested_size: int) -> bytes:
+        """Fetch only scanned items, keeping monthly Google tiles separate from large views."""
         size = 1600 if requested_size > 480 else 400
-        # Only keys of scanned items reach the file name.
-        rows = self.state.execute("SELECT thumbnail_url FROM gp_items WHERE media_key=?", (media_key,))
+        bucket = "google_large" if size == 1600 else "google_grid"
+        rows = self.state.execute("SELECT thumbnail_url, local_time FROM gp_items WHERE media_key=?", (media_key,))
         if not rows or not rows[0]["thumbnail_url"]:
             raise KiraError(HTTPStatus.NOT_FOUND, "No thumbnail for this item")
-        destination = self.thumbnails_root / f"{media_key}-{size}.jpg"
-        if destination.exists():
-            return destination
+        group = self._month(dict(rows[0]))
+        root = self.library.root
+        cache = self.library.preview_cache
+        cached = cache.get(bucket, media_key, group=group)
+        if cached is not None:
+            return cached
         with self.thumbnail_slots:
-            if destination.exists():
-                return destination
-            data = self.web.thumbnail(rows[0]["thumbnail_url"], size)
-            self.thumbnails_root.mkdir(parents=True, exist_ok=True)
-            temporary = destination.with_name(f"{destination.stem}-{threading.get_ident()}.tmp")
-            temporary.write_bytes(data)
-            os.replace(temporary, destination)
-        return destination
+            cached = cache.get(bucket, media_key, group=group)
+            if cached is not None:
+                return cached
+            raw = self.web.thumbnail(rows[0]["thumbnail_url"], size)
+            # Some Google thumbnails are PNGs. Normalize orientation, dimensions and
+            # format before caching so a first view and later reads look identical.
+            try:
+                with Image.open(BytesIO(raw)) as image:
+                    image.draft("RGB", (size * 2, size * 2))
+                    image.thumbnail((size, size), Image.Resampling.LANCZOS)
+                    upright = ImageOps.exif_transpose(image)
+                    encoded = BytesIO()
+                    upright.convert("RGB").save(encoded, "JPEG", quality=72, optimize=True)
+                    data = encoded.getvalue()
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                raise KiraError(HTTPStatus.BAD_GATEWAY, "Google returned an unreadable preview") from exc
+            with self.library.lock:
+                if root == self.library.root and self.library.preview_enabled(bucket):
+                    cache.put(bucket, media_key, data, group=group)
+            return data
 
     @staticmethod
     def _view(row: dict) -> dict:

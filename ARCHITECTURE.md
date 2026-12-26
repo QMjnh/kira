@@ -25,7 +25,7 @@ cd kira
 .\start-kira.ps1
 ```
 
-`start-kira.ps1` runs `python server.py --port 8787 --data-dir kira-data`. Working data (SQLite state, manifest cache, thumbnails, encrypted tokens, settings) lives in `kira-data/` (override with `-DataDir`); the photo library folder itself is chosen in the UI. A `WriterLease` (`.writer.lock`) prevents two Kira processes from sharing one data directory simultaneously, and Kira refuses to start while another one answers on its port.
+`start-kira.ps1` runs `python server.py --port 8787 --data-dir kira-data`. Working data (SQLite state, manifest cache, encrypted tokens, settings) lives in `kira-data/` (override with `-DataDir`); the photo library folder itself is chosen in the UI. A `WriterLease` (`.writer.lock`) prevents two Kira processes from sharing one data directory simultaneously, and Kira refuses to start while another one answers on its port.
 
 | Flag | Effect |
 | --- | --- |
@@ -102,6 +102,8 @@ ruff format .
 | `kira/errors.py` | `KiraError` HTTP-status exception type. |
 | `kira/writer.py` | Cross-platform OS file lock (`WriterLease`) ensuring a single writer per data dir with graceful in-flight request draining. |
 | `kira/library.py` | Core library: shoot folders, `_kira.json` manifests, `ingest_file` classification, Review queue, rescans, Finals, `to-edit` tags, move between shoots, rejects, trash, previews. |
+| `kira/preview_cache.py` | Per-library storage for grid and large previews with separate local and Google Photos caches. |
+| `kira/tiles.py` | Background generation of missing library tiles while the drive and task queue are idle. |
 | `kira/quick_edit.py` | Non-destructive Quick Edit normalization, affine geometry/inscribed crop math, Pillow preview/export pipeline (`render_quick_edit_jpeg` with EXIF preservation). |
 | `kira/metadata.py` | Header-only capture metadata parsing (JPEG, TIFF-based RAW, HEIC, QuickTime, XMP capture times) without decoding pixels; RAW embedded preview extraction. |
 | `kira/visual.py` | Visual signatures and perceptual distances used to separate edits from copies and resolve burst captures. |
@@ -130,7 +132,7 @@ Keep text on the page short. Buttons and labels explain themselves. Use at most 
 | --- | --- |
 | `web/index.html`, `web/styles.css` | Single-page desktop + mobile UI layout and styling. |
 | `web/app.js` | Application state, routing, views (Library, Sync, Shoot, Import, Local drives, Review, Recently received, Mobile, Cloud), viewers, and keyboard handling. |
-| `web/shoot.js` | Pure shoot filtering, sorting, and navigation helpers; formatting of counts and sizes. |
+| `web/shoot.js` | Shoot filtering, sorting, navigation, the five-photo preview window and formatting of counts and sizes. |
 | `web/sync.js` | Pure wording of the Sync page: turns the facts of a check into rows, steps, and a headline. |
 | `web/compare.js` | Pure side-by-side comparison layout, zoom/pan clamping, and 2-up slot helpers. |
 | `web/quick_edit.js` | Pure Quick Edit canvas geometry, aspect-ratio crop, and tone math mirrored from `kira/quick_edit.py`. |
@@ -168,7 +170,7 @@ Every ingest path (card/folder import, browser drag-and-drop, iPad upload, Googl
 
 - **Read-only media:** Originals, edits, copies, and Live Photo clips are marked read-only on disk. If an external editor overwrites a tracked file in place, **Rescan folder** preserves it as a new edit.
 - **Sidecars & projects:** `.xmp` and project files retain their exact names; replaced versions move to the library trash.
-- **Manifest as source of truth:** Each shoot's `_kira.json` stores photo records, Finals, `to-edit` tags, and non-destructive `quick_edit` parameters. A cache under `kira-data/` enables offline browsing when the library drive is disconnected.
+- **Manifest as source of truth:** Each shoot's `_kira.json` stores photo records, Finals, `to-edit` tags, and non-destructive `quick_edit` parameters. Copies under `kira-data/manifest-cache/` keep records available when the drive is disconnected. Generated images live on the library drive.
 - **Repeat-edit deduplication:** Before allocating a new `_editN` for an iPad or browser upload, single-frame JPEG, 8-bit PNG, and WebP edits are checked by full-resolution, orientation-corrected pixel + ICC profile digest (cached in SQLite by file SHA-256). Existing identical edits group once in shoot and **Recently received** views (preferring the Final, then latest edit) while manifests and backups still track each physical file.
 
 ---

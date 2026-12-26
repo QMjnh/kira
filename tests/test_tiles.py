@@ -72,15 +72,17 @@ class TileMakerTest(unittest.TestCase):
         self.assertEqual(self.names(), ["New0.jpg", "New1.jpg", "New2.jpg", "Old0.jpg", "Old1.jpg", "Old2.jpg"])
         self.assertTrue(self.maker.fill())
         self.assertEqual(self.names(), [])
-        self.assertEqual(len(list(self.lib.thumbnails_root.glob("*-480.jpg"))), 6)
+        self.assertEqual(len(self.lib.preview_cache.keys("grid")), 6)
 
         photo_id = next(iter(self.lib.shoots[shoot_id]["photos"]))
         self.lib.set_quick_edit(shoot_id, photo_id, {"brightness": 40})
         [(_, _, name, qe)] = self.lib.missing_tiles()
+        cover = self.lib.shoot_summary(self.lib.shoots[shoot_id])["cover"]
+        self.assertEqual((cover["photo_id"], cover["quick_edit_hash"]), (photo_id, qe))
         self.assertTrue(self.maker.fill())
         self.assertEqual(self.names(), [])
-        with patch.object(self.lib, "_preview_of", side_effect=AssertionError("the tile was not there")):
-            self.assertTrue(self.lib.preview(shoot_id, photo_id, name, 480, qe=qe).is_file())
+        with patch.object(self.lib, "_render", side_effect=AssertionError("the tile was not there")):
+            self.assertEqual(self.lib.preview(shoot_id, photo_id, name, 480, qe=qe)[:2], b"\xff\xd8")
 
     def test_it_waits_for_tasks_and_for_other_programs_on_the_drive(self):
         self.add_photos("Trip", "2026")
@@ -123,7 +125,59 @@ class TileMakerTest(unittest.TestCase):
         self.wait_for(lambda: not self.names())
         self.add_photos("Two", "2026")
         self.wait_for(lambda: not self.names())
-        self.assertEqual(len(list(self.lib.thumbnails_root.glob("*-480.jpg"))), 6)
+        self.assertEqual(len(self.lib.preview_cache.keys("grid")), 6)
+
+    def test_photos_added_to_an_old_shoot_come_first(self):
+        self.add_photos("New", "2026", count=1)
+        shoot_id = self.add_photos("Old", "2024", count=1)
+        self.assertEqual(self.names(), ["Old0.jpg", "New0.jpg"])
+        self.lib.open(self.root)
+        self.assertEqual(self.names(), ["New0.jpg", "Old0.jpg"])
+        self.lib.update_tags(shoot_id, list(self.lib.shoots[shoot_id]["photos"]), ["to-edit"], [])
+        self.assertEqual(self.names(), ["Old0.jpg", "New0.jpg"])
+
+    def test_a_change_halfway_starts_over_with_the_changed_shoot(self):
+        self.add_photos("New", "2026")
+        old = self.add_photos("Old", "2024")
+        self.lib.open(self.root)
+        real, asked = self.lib.preview, []
+
+        def preview(shoot_id, photo_id, name, size, *, qe):
+            asked.append(name)
+            if len(asked) == 1:
+                self.lib.update_tags(old, list(self.lib.shoots[old]["photos"]), ["to-edit"], [])
+            return real(shoot_id, photo_id, name, size, qe=qe)
+
+        with patch.object(self.lib, "preview", preview):
+            self.assertFalse(self.maker.fill())
+            self.assertTrue(self.maker.fill())
+        self.assertEqual(asked, ["New0.jpg", "Old0.jpg", "Old1.jpg", "Old2.jpg", "New1.jpg", "New2.jpg"])
+
+    def test_cleared_tiles_come_back_on_request_and_none_are_made_while_switched_off(self):
+        self.add_photos("Trip", "2026")
+        self.maker.start()
+        self.wait_for(lambda: not self.names())
+        self.lib.state.set("preview_enabled:grid", "0")
+        self.lib.preview_cache.clear("grid")
+        with patch.object(self.lib, "preview", side_effect=AssertionError("switched off")) as preview:
+            self.maker.invalidate()
+            self.assertTrue(self.maker.fill())
+            time.sleep(0.1)
+            preview.assert_not_called()
+        self.assertEqual(len(self.names()), 3)
+        self.lib.state.set("preview_enabled:grid", "1")
+        self.maker.invalidate()
+        self.wait_for(lambda: not self.names())
+
+    def test_a_request_tries_files_without_a_preview_again(self):
+        self.add_photos("Trip", "2026", count=1)
+        with patch.object(self.lib, "preview", side_effect=KiraError(HTTPStatus.NOT_FOUND, "No preview")):
+            self.assertTrue(self.maker.fill())
+        self.assertTrue(self.maker.fill())
+        self.assertEqual(self.names(), ["Trip0.jpg"])
+        self.maker.invalidate()
+        self.assertTrue(self.maker.fill())
+        self.assertEqual(self.names(), [])
 
     def test_a_tile_that_failed_is_tried_again_at_the_end(self):
         self.add_photos("Trip", "2026")

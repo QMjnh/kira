@@ -63,8 +63,8 @@
   const topmostDialog = () => [...document.querySelectorAll('dialog[open]')].at(-1) || null;
   const {
     TO_EDIT_TAG, isMedia, driveGroups, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
-    versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
-    shootNameFor, plural, bytes,
+    versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, nearbyPhotos, previewWindow,
+    triageChange, shootNameFor, plural, bytes,
   } = KiraShoot;
   const photoById = (id) => state.shoot?.byId.get(id);
   const views = ['pair', 'setup', 'library', 'sync', 'shoot', 'import', 'drives', 'review', 'ipad', 'received', 'cloud'];
@@ -249,6 +249,7 @@
       if (library.outbox_waiting !== previousWaiting && !el('view-ipad').classList.contains('hidden')) await loadIpad();
       if (!el('view-received').classList.contains('hidden') && !el('received-dialog').open) await loadReceived();
       if (!el('view-sync').classList.contains('hidden')) await loadSync();
+      if (el('previews-dialog').open) await loadPreviewCache();
     } catch { /* offline */ }
   }
 
@@ -314,7 +315,7 @@
     el('empty-trash').classList.toggle('hidden', !lib.trash_count);
     el('empty-trash').textContent = `Empty trash (${plural(lib.trash_count || 0, 'file')})`;
     el('shoot-grid').innerHTML = lib.shoots.map((shoot) => {
-      const cover = shoot.cover ? `<img loading="lazy" src="${previewUrl(shoot.id, shoot.cover.photo_id, shoot.cover.file)}" alt="">` : '<div class="no-cover"></div>';
+      const cover = shoot.cover ? `<img loading="lazy" src="${previewUrl(shoot.id, shoot.cover.photo_id, shoot.cover.file, 480, shoot.cover.quick_edit_hash)}" alt="">` : '<div class="no-cover"></div>';
       const dates = shoot.first_capture ? `${day(shoot.first_capture)}${day(shoot.last_capture) !== day(shoot.first_capture) ? ` – ${day(shoot.last_capture)}` : ''}` : shoot.year;
       return `<a class="shoot-card" href="#shoot/${shoot.id}">${cover}<div class="shoot-card-body"><b>${escapeHtml(shoot.name)}</b><span class="muted">${escapeHtml(dates)}</span><span class="muted">${plural(shoot.photo_count, 'photo')}${shoot.to_edit_count ? ` · ${shoot.to_edit_count} to edit` : ''} · ${shoot.edited_count} edited</span></div></a>`;
     }).join('');
@@ -343,6 +344,85 @@
     await loadLibrary();
     renderLibrary();
   }));
+
+  // Saved previews: four caches on the library drive, each managed on its own.
+  const PREVIEW_BUCKETS = {
+    grid: {name: 'Grid tiles', refill: 'Refills while the drive is idle'},
+    large: {name: 'Large previews', refill: 'Refills as you open photos'},
+    google_grid: {name: 'Google Photos grid', refill: 'Refills as you browse'},
+    google_large: {name: 'Google Photos large previews', refill: 'Refills as you open photos'},
+  };
+  let previewCacheRequest = 0;
+  let previewCacheBusy = false;
+
+  function renderPreviewCache(cache) {
+    el('previews-path').textContent = cache?.path || '';
+    el('previews-offline').classList.toggle('hidden', !cache || cache.online);
+    el('previews-list').querySelectorAll('li').forEach((row) => {
+      const {bucket} = row.dataset;
+      const stats = cache?.buckets[bucket];
+      row.querySelector('.preview-usage').textContent = !stats ? 'Loading…'
+        : cache.online ? `${plural(stats.count, 'preview')} · ${bytes(stats.bytes)}` : 'Not available';
+      row.querySelector('.preview-refill').textContent = stats && !stats.enabled ? 'Not saving new ones' : PREVIEW_BUCKETS[bucket].refill;
+      const save = row.querySelector('input');
+      save.checked = Boolean(stats?.enabled);
+      save.disabled = !stats;
+      row.querySelectorAll('button').forEach((button) => { button.disabled = !stats || !cache.online; });
+    });
+  }
+
+  async function loadPreviewCache() {
+    if (previewCacheBusy) return;
+    const request = ++previewCacheRequest;
+    const cache = await api('/api/preview-cache');
+    if (request === previewCacheRequest) renderPreviewCache(cache);
+  }
+
+  async function changePreviewCache(row, action) {
+    const {bucket} = row.dataset;
+    previewCacheRequest += 1; // an answer still on its way is out of date
+    previewCacheBusy = true;
+    el('previews-list').querySelectorAll('input, button').forEach((control) => { control.disabled = true; });
+    if (action === 'clear' || action === 'rebuild') row.querySelector('.preview-usage').textContent = 'Clearing…';
+    try {
+      renderPreviewCache(await post('/api/preview-cache', {bucket, action}));
+      if (bucket === 'grid' && action === 'rebuild') renderLibrary();
+    } catch (error) {
+      toast(error.message, true);
+      // It may have stopped halfway, so show what is there now.
+      renderPreviewCache(await api('/api/preview-cache').catch(() => null));
+    } finally {
+      previewCacheBusy = false;
+    }
+  }
+
+  el('previews-list').innerHTML = Object.entries(PREVIEW_BUCKETS).map(([bucket, {name}]) => `
+    <li data-bucket="${bucket}">
+      <div><b>${name}</b><span class="preview-usage"></span><span class="preview-refill muted small-text"></span></div>
+      <label class="row gp-organize"><input type="checkbox" role="switch" aria-label="Save ${name}"> Save</label>
+      <button type="button" class="quiet-button small" data-preview-action="rebuild" aria-label="Rebuild ${name}">Rebuild</button>
+      <button type="button" class="danger-button small" data-preview-action="clear" aria-label="Clear ${name}">Clear</button>
+    </li>`).join('');
+
+  el('open-previews').addEventListener('click', () => {
+    if (!previewCacheBusy) renderPreviewCache(null);
+    el('previews-dialog').showModal();
+    guarded(null, loadPreviewCache);
+  });
+  el('previews-list').addEventListener('change', (event) => {
+    changePreviewCache(event.target.closest('li'), event.target.checked ? 'enable' : 'disable');
+  });
+  el('previews-list').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-preview-action]');
+    if (!button) return;
+    const row = button.closest('li');
+    const {name, refill} = PREVIEW_BUCKETS[row.dataset.bucket];
+    const action = button.dataset.previewAction;
+    const question = action === 'clear'
+      ? `Clear “${name}” and stop saving them? Your photos stay as they are.`
+      : `Clear “${name}” and save them again? ${refill}. Your photos stay as they are.`;
+    if (confirm(question)) changePreviewCache(row, action);
+  });
 
   el('new-shoot').addEventListener('click', async () => {
     const name = prompt('Name the shoot, for example "2026-07 NYC"');
@@ -715,17 +795,19 @@
 
 
   // Shows a still, or plays a video with its frame as the poster. Browsers that can't decode the
-  // video (HEVC without the Windows extension) keep the frame and say so.
-  function setViewer(viewer, image, video = '', thumbnail = null, onReady = null) {
+  // video (HEVC without the Windows extension) keep the frame and say so. ``ready`` resolves to where the still
+  // is held in memory, if it is.
+  function setViewer(viewer, image, video = '', thumbnail = null, ready = null) {
     const previous = viewer.querySelector('img');
     const player = viewer.querySelector('video');
     const none = viewer.querySelector('.viewer-none');
-    if (!video && !player.hasAttribute('src') && previous.getAttribute('src') === image && previous.naturalWidth) return;
+    if (!video && !player.hasAttribute('src') && previous.dataset.image === image && previous.naturalWidth) return;
 
     // A reused img can display the last photo until the next request finishes.
     const img = new Image();
     img.alt = '';
     img.fetchPriority = 'high';
+    img.dataset.image = image;
     previous.replaceWith(img);
     previous.removeAttribute('src');
     player.pause();
@@ -744,7 +826,6 @@
         img.style.background = '';
         img.classList.remove('hidden');
         none.classList.toggle('hidden', !message);
-        if (onReady) onReady();
       };
       img.onerror = () => {
         if (!img.isConnected) return;
@@ -752,7 +833,8 @@
         none.textContent = 'No preview for this file.';
         none.classList.remove('hidden');
       };
-      img.src = image;
+      if (ready) showWhenReady(img, ready);
+      else img.src = image;
     };
     if (!video) {
       const wasVideo = player.hasAttribute('src');
@@ -776,25 +858,43 @@
 
   const viewerVersion = (photo) => photo.final || photo.cover || photo.files[0]?.name;
 
-  // Only warm one still, after the current preview loads. The browser caches it by URL.
-  const nextPreview = new Image();
-  nextPreview.fetchPriority = 'low';
-  function preloadNeighbor(photo, step, quickEdit = false) {
-    if (document.hidden || navigator.connection?.saveData) return;
-    const next = adjacentPhoto(state.gridPhotos, photo, step, quickEdit);
-    if (!next) return;
-    const version = quickEdit ? defaultPhotoVersion(next) : viewerVersion(next);
-    const file = next.files.find((f) => f.name === version);
-    if (!canQuickEditFile(next, file)) return;
-    const hash = quickEdit ? '' : next.quick_edit_hash;
-    nextPreview.src = previewUrl(state.shoot.id, next.id, version, 1600, hash);
+  // The photo viewer and Quick Edit share the previews around the photo on screen.
+  const previews = previewWindow({
+    mayWarm: () => !document.hidden && !navigator.connection?.saveData
+      && ['photo-dialog', 'quick-edit-dialog'].includes(topmostDialog()?.id),
+  });
+  let previewStep = 1; // the way the user is going
+
+  function nearbyPreviews(photo, quickEdit = false) {
+    return nearbyPhotos(state.gridPhotos, photo, previewStep).flatMap((next) => {
+      const version = quickEdit ? defaultPhotoVersion(next) : viewerVersion(next);
+      const file = next.files.find((f) => f.name === version);
+      if (!canQuickEditFile(next, file)) return [];
+      return previewUrl(state.shoot.id, next.id, version, 1600, quickEdit ? '' : next.quick_edit_hash);
+    });
   }
 
+  function showWhenReady(img, ready) {
+    ready.then((src) => { img.src = src; }, (error) => {
+      if (error.name !== 'AbortError') img.onerror();
+    });
+  }
+
+  document.addEventListener('visibilitychange', () => (document.hidden ? previews.pause() : previews.resume()));
+  el('photo-dialog').addEventListener('close', () => {
+    if (el('photo-dialog').open) return;
+    const img = el('photo-viewer').querySelector('img');
+    img.removeAttribute('src');
+    img.style.background = '';
+    if (!el('quick-edit-dialog').open) previews.clear();
+  });
+
   function showPhoto(photoId, step = 1) {
+    previewStep = step;
     state.photoId = photoId;
     state.photoShowQuickEdit = true;
     state.version = viewerVersion(state.photo);
-    if (!el('quick-edit-dialog').open) renderPhoto(step);
+    if (!el('quick-edit-dialog').open) renderPhoto();
   }
 
   function openPhoto(photoId) {
@@ -825,7 +925,7 @@
     else if (key === 'f') el('make-final').click();
   });
 
-  function renderPhoto(step = 1) {
+  function renderPhoto() {
     const photo = state.photo;
     const toEdit = isToEdit(photo);
     const hasQe = Boolean(photo.quick_edit_hash && photo.kind !== 'video');
@@ -850,9 +950,8 @@
     const thumb = el(`thumb-${photo.id}`);
     const matches = thumb?.complete && thumb.naturalWidth
       && thumb.getAttribute('src') === previewUrl(state.shoot.id, photo.id, state.version, 480, qeParam);
-    setViewer(el('photo-viewer'), still, video, matches ? thumb : null, () => {
-      if (topmostDialog() === el('photo-dialog')) preloadNeighbor(photo, step);
-    });
+    const ready = previews.show(playable ? '' : still, nearbyPreviews(photo));
+    setViewer(el('photo-viewer'), still, video, matches ? thumb : null, ready);
     el('open-quick-edit').disabled = !canQuickEdit;
     el('toggle-qe-preview').classList.toggle('hidden', !hasQe || !canQuickEdit);
     el('toggle-qe-preview').textContent = state.photoShowQuickEdit ? 'Show original' : 'Show quick edit';
@@ -1932,7 +2031,7 @@
     }
   }
 
-  function loadQuickEditPhoto(photoId, version = null, step = 1) {
+  function loadQuickEditPhoto(photoId, version = null, step = previewStep) {
     const photo = photoById(photoId);
     if (!photo || photo.kind === 'video') return;
     const chosen = version || defaultPhotoVersion(photo);
@@ -1951,6 +2050,7 @@
     qe.aspectFlipped = false;
     qe.img = null;
     qeHoldOriginal = false;
+    previewStep = step;
     const token = ++qe.loadToken;
 
     el('qe-status').textContent = photo.quick_edit ? 'Saved' : '';
@@ -1969,7 +2069,6 @@
       el('qe-canvas').classList.remove('hidden');
       renderQuickEditCanvas();
       updateQuickEditControls();
-      if (el('quick-edit-dialog').open) preloadNeighbor(photo, step, true);
     };
     img.onerror = () => {
       if (qe.loadToken !== token) return;
@@ -1977,7 +2076,7 @@
       el('qe-stage-note').classList.remove('hidden');
     };
     // Always load the untouched 1600px base preview so all edits happen live in canvas.
-    img.src = previewUrl(state.shoot.id, photo.id, file.name, 1600);
+    showWhenReady(img, previews.show(previewUrl(state.shoot.id, photo.id, file.name, 1600), nearbyPreviews(photo, true)));
   }
 
   function openQuickEdit(photoId, version = null) {
@@ -2003,9 +2102,16 @@
   });
 
   el('quick-edit-dialog').addEventListener('close', async () => {
+    if (el('quick-edit-dialog').open) return;
+    // Revoking a blob URL alone leaves its decoded pixels and canvas allocated.
+    state.quickEdit.loadToken += 1;
+    state.quickEdit.img = null;
+    const canvas = el('qe-canvas');
+    canvas.width = canvas.height = 0;
     qeCropDrag = null;
     qeHoldOriginal = false;
     el('qe-stage').classList.remove('aligning');
+    if (!el('photo-dialog').open) previews.clear();
     await flushQuickEditSave();
     if (state.shoot) renderShoot();
     if (el('photo-dialog').open && state.photo) renderPhoto();
