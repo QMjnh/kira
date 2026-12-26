@@ -56,9 +56,9 @@ Kira checks GitHub for updates when it starts. Uninstall from **Settings → App
 <summary>Run it from the source code instead</summary>
 
 - **[Python 3.11+](https://www.python.org/downloads/windows/)** (check **Add Python to PATH** on Windows)
-- **Pillow:** `pip install pillow`
+- **Packages:** `pip install -r requirements.txt`
 
-*Optional:* `pi-heif` (iPhone HEIC), `av` (video thumbnails, e.g. iPhone HEVC), `curl_cffi` (faster Google transfers).
+*Optional:* `pi-heif` (iPhone HEIC), `av` (video thumbnails, e.g. iPhone HEVC).
 
 ```powershell
 .\start-kira.ps1
