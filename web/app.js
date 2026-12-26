@@ -63,8 +63,8 @@
   const topmostDialog = () => [...document.querySelectorAll('dialog[open]')].at(-1) || null;
   const {
     TO_EDIT_TAG, isMedia, driveGroups, isToEdit, photoFormats, isVideoName, canQuickEditFile, finalButtonState,
-    versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, triageChange,
-    shootNameFor, plural, bytes,
+    versionOrder, viewablePhotoFiles, defaultPhotoVersion, filterPhotos, adjacentPhoto, nearbyPhotos, previewWindow,
+    triageChange, shootNameFor, plural, bytes,
   } = KiraShoot;
   const photoById = (id) => state.shoot?.byId.get(id);
   const views = ['pair', 'setup', 'library', 'sync', 'shoot', 'import', 'drives', 'review', 'ipad', 'received', 'cloud'];
@@ -759,19 +759,23 @@
 
 
   // Shows a still, or plays a video with its frame as the poster. Browsers that can't decode the
-  // video (HEVC without the Windows extension) keep the frame and say so.
-  function setViewer(viewer, image, video = '', thumbnail = null, onReady = null) {
+  // video (HEVC without the Windows extension) keep the frame and say so. ``held`` is an image that shows
+  // ``image`` already or will soon.
+  function setViewer(viewer, image, video = '', thumbnail = null, held = null) {
     const previous = viewer.querySelector('img');
     const player = viewer.querySelector('video');
     const none = viewer.querySelector('.viewer-none');
-    if (!video && !player.hasAttribute('src') && previous.getAttribute('src') === image && previous.naturalWidth) return;
+    const same = held ? previous === held : previous.getAttribute('src') === image;
+    if (!video && !player.hasAttribute('src') && same && previous.naturalWidth) return;
 
     // A reused img can display the last photo until the next request finishes.
-    const img = new Image();
-    img.alt = '';
-    img.fetchPriority = 'high';
+    const img = held || new Image();
+    if (!held) {
+      img.alt = '';
+      img.fetchPriority = 'high';
+      previous.removeAttribute('src');
+    }
     previous.replaceWith(img);
-    previous.removeAttribute('src');
     player.pause();
     player.onerror = null;
     const showStill = (message) => {
@@ -782,21 +786,24 @@
       none.classList.toggle('hidden', !message && Boolean(thumbnail));
       img.classList.toggle('hidden', !thumbnail);
       if (!image) return;
-      if (thumbnail) img.style.background = `center / contain no-repeat url("${thumbnail.src}")`;
       img.onload = () => {
         if (!img.isConnected) return;
         img.style.background = '';
         img.classList.remove('hidden');
         none.classList.toggle('hidden', !message);
-        if (onReady) onReady();
       };
+      if (img.complete && img.naturalWidth) {
+        img.onload();
+        return;
+      }
+      if (thumbnail) img.style.background = `center / contain no-repeat url("${thumbnail.src}")`;
       img.onerror = () => {
         if (!img.isConnected) return;
         img.classList.add('hidden');
         none.textContent = 'No preview for this file.';
         none.classList.remove('hidden');
       };
-      img.src = image;
+      if (!held) img.src = image;
     };
     if (!video) {
       const wasVideo = player.hasAttribute('src');
@@ -820,25 +827,35 @@
 
   const viewerVersion = (photo) => photo.final || photo.cover || photo.files[0]?.name;
 
-  // Only warm one still, after the current preview loads. The browser caches it by URL.
-  const nextPreview = new Image();
-  nextPreview.fetchPriority = 'low';
-  function preloadNeighbor(photo, step, quickEdit = false) {
-    if (document.hidden || navigator.connection?.saveData) return;
-    const next = adjacentPhoto(state.gridPhotos, photo, step, quickEdit);
-    if (!next) return;
-    const version = quickEdit ? defaultPhotoVersion(next) : viewerVersion(next);
-    const file = next.files.find((f) => f.name === version);
-    if (!canQuickEditFile(next, file)) return;
-    const hash = quickEdit ? '' : next.quick_edit_hash;
-    nextPreview.src = previewUrl(state.shoot.id, next.id, version, 1600, hash);
+  // The photo viewer and Quick Edit share the previews around the photo on screen.
+  const previews = previewWindow({
+    mayWarm: () => !document.hidden && !navigator.connection?.saveData
+      && ['photo-dialog', 'quick-edit-dialog'].includes(topmostDialog()?.id),
+  });
+  let previewStep = 1; // the way the user is going
+
+  function nearbyPreviews(photo, quickEdit = false) {
+    return nearbyPhotos(state.gridPhotos, photo, previewStep).flatMap((next) => {
+      const version = quickEdit ? defaultPhotoVersion(next) : viewerVersion(next);
+      const file = next.files.find((f) => f.name === version);
+      if (!canQuickEditFile(next, file)) return [];
+      return previewUrl(state.shoot.id, next.id, version, 1600, quickEdit ? '' : next.quick_edit_hash);
+    });
   }
 
+  document.addEventListener('visibilitychange', () => (document.hidden ? previews.pause() : previews.resume()));
+  el('photo-dialog').addEventListener('close', () => {
+    if (el('photo-dialog').open) return;
+    el('photo-viewer').querySelector('img').replaceWith(new Image());
+    if (!el('quick-edit-dialog').open) previews.clear();
+  });
+
   function showPhoto(photoId, step = 1) {
+    previewStep = step;
     state.photoId = photoId;
     state.photoShowQuickEdit = true;
     state.version = viewerVersion(state.photo);
-    if (!el('quick-edit-dialog').open) renderPhoto(step);
+    if (!el('quick-edit-dialog').open) renderPhoto();
   }
 
   function openPhoto(photoId) {
@@ -869,7 +886,7 @@
     else if (key === 'f') el('make-final').click();
   });
 
-  function renderPhoto(step = 1) {
+  function renderPhoto() {
     const photo = state.photo;
     const toEdit = isToEdit(photo);
     const hasQe = Boolean(photo.quick_edit_hash && photo.kind !== 'video');
@@ -894,9 +911,8 @@
     const thumb = el(`thumb-${photo.id}`);
     const matches = thumb?.complete && thumb.naturalWidth
       && thumb.getAttribute('src') === previewUrl(state.shoot.id, photo.id, state.version, 480, qeParam);
-    setViewer(el('photo-viewer'), still, video, matches ? thumb : null, () => {
-      if (topmostDialog() === el('photo-dialog')) preloadNeighbor(photo, step);
-    });
+    const held = previews.show(playable ? '' : still, nearbyPreviews(photo));
+    setViewer(el('photo-viewer'), still, video, matches ? thumb : null, held?.img);
     el('open-quick-edit').disabled = !canQuickEdit;
     el('toggle-qe-preview').classList.toggle('hidden', !hasQe || !canQuickEdit);
     el('toggle-qe-preview').textContent = state.photoShowQuickEdit ? 'Show original' : 'Show quick edit';
@@ -1976,7 +1992,7 @@
     }
   }
 
-  function loadQuickEditPhoto(photoId, version = null, step = 1) {
+  function loadQuickEditPhoto(photoId, version = null, step = previewStep) {
     const photo = photoById(photoId);
     if (!photo || photo.kind === 'video') return;
     const chosen = version || defaultPhotoVersion(photo);
@@ -1995,6 +2011,7 @@
     qe.aspectFlipped = false;
     qe.img = null;
     qeHoldOriginal = false;
+    previewStep = step;
     const token = ++qe.loadToken;
 
     el('qe-status').textContent = photo.quick_edit ? 'Saved' : '';
@@ -2005,23 +2022,19 @@
     updateQuickEditPhoto();
     updateQuickEditControls();
 
-    const img = new Image();
-    img.fetchPriority = 'high';
-    img.onload = () => {
+    // Always load the untouched 1600px base preview so all edits happen live in canvas.
+    const base = previewUrl(state.shoot.id, photo.id, file.name, 1600);
+    previews.show(base, nearbyPreviews(photo, true)).ready.then((img) => {
       if (qe.loadToken !== token) return;
       qe.img = img;
       el('qe-canvas').classList.remove('hidden');
       renderQuickEditCanvas();
       updateQuickEditControls();
-      if (el('quick-edit-dialog').open) preloadNeighbor(photo, step, true);
-    };
-    img.onerror = () => {
+    }, () => {
       if (qe.loadToken !== token) return;
       el('qe-stage-note').textContent = 'No preview available for this file.';
       el('qe-stage-note').classList.remove('hidden');
-    };
-    // Always load the untouched 1600px base preview so all edits happen live in canvas.
-    img.src = previewUrl(state.shoot.id, photo.id, file.name, 1600);
+    });
   }
 
   function openQuickEdit(photoId, version = null) {
@@ -2047,6 +2060,11 @@
   });
 
   el('quick-edit-dialog').addEventListener('close', async () => {
+    if (el('quick-edit-dialog').open) return;
+    state.quickEdit.loadToken += 1;
+    state.quickEdit.img = null;
+    el('qe-canvas').width = el('qe-canvas').height = 0; // or it keeps its pixels
+    if (!el('photo-dialog').open) previews.clear();
     qeCropDrag = null;
     qeHoldOriginal = false;
     el('qe-stage').classList.remove('aligning');
