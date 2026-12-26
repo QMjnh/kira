@@ -212,6 +212,8 @@ def _valid_subsec(value: str) -> str:
 
 
 def _xmp_value(text: str, tag: str) -> str:
+    if tag not in text:
+        return ""  # at once, where the patterns would search through 57 KB of blanks in a Sony JPEG
     attr_re, elem_re = _XMP_PROP_PATTERNS[tag]
     match = attr_re.search(text)
     if match:
