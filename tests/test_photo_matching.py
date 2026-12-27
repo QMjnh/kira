@@ -10,7 +10,7 @@ from test_library_api import make_photo
 
 from kira import tiles
 from kira.ipad import Outbox
-from kira.library import LOOKS_THE_SAME, NO_MATCH, Library
+from kira.library import LOOKS_THE_SAME, NO_MATCH, Library, stem_key
 from kira.tasks import TaskRunner
 from kira.tiles import TileMaker
 
@@ -169,6 +169,21 @@ class PhotoMatchingTest(unittest.TestCase):
         again = Library(self.base / "data", self.base / "Library")
         self.addCleanup(again.close)
         self.assertEqual(again.unsigned_photos(), [(one["shoot_id"], one["photo_id"])])
+
+    def test_numbers_after_a_clock_time_count_different_photos(self):
+        whatsapp = "WhatsApp Image 2026-08-18 at 02.47.56"
+        names = [f"{whatsapp}{number}.jpeg" for number in ("", " (1)", " (2)", " (3)")]
+        self.assertEqual(len({stem_key(name) for name in names}), 4)
+        self.assertEqual(stem_key(f"{whatsapp} (1)_edit2.jpeg"), stem_key(names[1]))
+        for name in ("IMG_1234 (1).jpg", "IMG_1234(2).jpg", "IMG_1234  (3).jpg", "IMG_1234 (1) (1).jpg"):
+            self.assertEqual(stem_key(name), "img_1234")
+
+        base = make_photo(self.base / "group.jpg", taken="2026:08:18 02:47:56", seed=2)
+        results = self.add(
+            "Baltimore", *(self.undated(base, name, moved=number * 50) for number, name in enumerate(names))
+        )
+        self.assertEqual([result["status"] for result in results], ["new"] * 4)
+        self.assertEqual([result["file"] for result in results], names)
 
     def test_the_review_count_does_not_look_for_suggestions(self):
         self.receive(self.edit("a.jpg", "2026:05:01 10:00:00", 1))
