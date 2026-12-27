@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import shutil
 import threading
@@ -18,6 +19,7 @@ from test_library_api import FakeWeb, make_photo
 from kira import drive as drive_module
 from kira import google_auth
 from kira.api import KiraRequestHandler
+from kira.errors import KiraError
 from kira.google_auth import DRIVE_SCOPE, PHOTOS_APPEND_SCOPE, GoogleError
 from kira.gphotos import google_hash_of
 from kira.media import utc_now
@@ -450,18 +452,24 @@ class RunTest(SyncTest):
         [entry] = self.check()["drives"]["found"]
         self.assertEqual(entry["photos"]["new"], 52 - len(seen))
 
-    def test_a_backup_and_a_drive_check_never_overlap(self) -> None:
+    def test_drive_work_never_overlaps_whichever_starts_first(self) -> None:
         self.connect_google()
-        started, go = threading.Event(), threading.Event()
-
-        def backup(task):
-            started.set()
-            go.wait(10)
-
-        self.app.drive.backup = backup
+        go = threading.Event()
         self.addCleanup(go.set)
-        self.ask("POST", "/api/backup/run")
-        self.assertTrue(started.wait(10))
+        drive = self.app.drive
+        drive.check = drive.backup = drive.restore = lambda task: go.wait(10)
+        starts = (self.app.start_drive_check, self.app.start_drive_backup, self.app.start_drive_restore)
+        for first, second in itertools.permutations(starts, 2):
+            with self.subTest(first=first.__name__, second=second.__name__):
+                running = first()
+                with self.assertRaises(KiraError) as refused:
+                    second()
+                self.assertEqual(refused.exception.status, 409)
+                self.assertEqual(first()["id"], running["id"])
+                go.set()
+                self.assertTrue(self.app.tasks.tasks[running["id"]].ended.wait(10))
+                go.clear()
+        self.app.start_drive_backup()
         self.assertIn("Already running", self.check()["drive"]["error"])
 
     def test_a_second_import_is_refused_and_leaves_no_empty_shoot(self) -> None:

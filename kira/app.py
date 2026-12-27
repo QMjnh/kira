@@ -148,7 +148,10 @@ class KiraApp:
 
     def start_drive_restore(self) -> dict:
         return self.tasks.start(
-            "drive-restore", "Restore missing files from Drive", self.drive.restore, conflicts=("drive-backup",)
+            "drive-restore",
+            "Restore missing files from Drive",
+            self.drive.restore,
+            conflicts=("drive-check", "drive-backup"),
         )
 
     def start_card_backup(self, folder: Path, all_jpegs: bool) -> dict:
