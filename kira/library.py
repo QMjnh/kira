@@ -1542,15 +1542,16 @@ class Library:
     def _demote(self, shoot: dict, photo: dict, name: str) -> None:
         """Turn a lower-quality original into a hidden copy to make room for a better one."""
         record = self.file_record(photo, name)
-        source = self.file_path(shoot, photo, record)
         number = sum(1 for item in photo["files"] if item["role"] == "copy") + 1
-        record["role"] = "copy"
-        record["name"] = f"{photo['stem']}_copy{number}{Path(name).suffix.lower()}"
-        target = self._free_path(shoot["path"] / COPIES_DIR, record["name"])
-        record["name"] = target.name
-        self._move(source, target)
+        target = self._free_path(shoot["path"] / COPIES_DIR, f"{photo['stem']}_copy{number}{Path(name).suffix.lower()}")
+        self._move(self.file_path(shoot, photo, record), target)
+        record["role"], record["name"] = "copy", target.name
+        # The better original takes over the old name, so this digest must stop pointing at it.
+        if self.by_sha.get(record["sha256"]) == (shoot["id"], photo["id"], name):
+            self.by_sha[record["sha256"]] = (shoot["id"], photo["id"], target.name)
         if photo.get("final") == name:
             photo["final"] = None
+        self._touch(shoot)  # the file has moved, even if filing the better one fails now
 
     def _to_trash(self, shoot: dict, path: Path, digest: str) -> Path:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

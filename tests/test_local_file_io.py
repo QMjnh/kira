@@ -16,8 +16,9 @@ from PIL import Image, ImageDraw
 from test_library_api import make_photo
 
 from kira.errors import KiraError
-from kira.library import Library
+from kira.library import COPIES_DIR, Library
 from kira.media import edit_pixel_digest
+from kira.sources import SourceBrowser
 
 
 def camera_jpeg(path: Path, preview_size=(1616, 1080), kind=0x010002, make="", software="") -> Path:
@@ -321,6 +322,89 @@ class LocalFileIOTest(unittest.TestCase):
         self.lib.open(self.root)
         self.assert_one_edited_photo(sid)
         self.assertEqual(self.lib.rescan(sid)["regrouped"], [])
+
+    def two_sizes(self) -> tuple[Path, Path]:
+        """The same photo twice, first as a small export and then in full size."""
+        full = make_photo(self.card / "full" / "T.JPG", taken="2026:07:01 12:00:00", size=(1280, 960))
+        small = self.card / "small" / "T.JPG"
+        small.parent.mkdir()
+        with Image.open(full) as image:
+            image.resize((640, 480)).save(small, "JPEG", quality=92, exif=image.info["exif"])
+        return small, full
+
+    def names_on_disk(self, library: Library) -> dict[str, str]:
+        """What the library says each file is called, by the digest of the bytes that are really there."""
+        names = {}
+        for digest, (shoot_id, photo_id, name) in library.by_sha.items():
+            shoot, photo = library.photo(shoot_id, photo_id)
+            path = library.file_path(shoot, photo, library.file_record(photo, name))
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest, name)
+            self.assertFalse(path.stat().st_mode & stat.S_IWRITE, name)
+            names[digest] = name
+        return names
+
+    def test_a_better_original_takes_the_name_and_both_files_can_still_be_found(self):
+        small, full = self.two_sizes()
+        shoot_id = self.lib.create_shoot("2026-07 Trip")["id"]
+        self.lib.import_folder(small.parent, shoot_id)
+        self.lib.import_folder(full.parent, shoot_id)
+        names = {hashlib.sha256(p.read_bytes()).hexdigest(): n for p, n in ((small, "T_copy1.jpg"), (full, "T.JPG"))}
+        self.assertEqual(self.names_on_disk(self.lib), names)
+        self.assertEqual(self.lib.ingest_file(small, shoot_id, source_kind="folder")["file"], "T_copy1.jpg")
+
+        outside = self.base / "Outside"
+        outside.mkdir()
+        (outside / "again.jpg").write_bytes(small.read_bytes())
+        sources = SourceBrowser(self.lib)
+        sources.scan(outside)
+        cleaned = sources.trash_library_copies(str(outside))
+        self.assertEqual((cleaned["moved"], cleaned["failed"]), (1, []))
+
+        reopened = Library(self.base / "data", self.root)
+        self.addCleanup(reopened.close)
+        self.assertEqual(self.names_on_disk(reopened), names)
+
+    def test_a_deleted_lower_quality_copy_no_longer_counts_as_imported(self):
+        small, full = self.two_sizes()
+        for name, in_kira in (("By hand", False), ("In Kira", True)):
+            with self.subTest(name):
+                shoot = self.lib.shoot(self.lib.create_shoot(name)["id"])
+                self.lib.import_folder(small.parent, shoot["id"])
+                photo_id = self.lib.ingest_file(full, shoot["id"], source_kind="folder")["photo_id"]
+                if in_kira:
+                    self.lib.delete_file(shoot["id"], photo_id, "T_copy1.jpg")
+                else:
+                    copy = shoot["path"] / COPIES_DIR / "T_copy1.jpg"
+                    copy.chmod(stat.S_IWRITE)
+                    copy.unlink()
+                    self.assertEqual(self.lib.rescan(shoot["id"])["missing"], ["T_copy1.jpg"])
+                self.assertEqual(self.lib.check_source(small.parent)["not_imported"], ["T.JPG"])
+                self.assertEqual(self.lib.import_folder(small.parent, shoot["id"])["counts"], {"copy": 1})
+                self.lib.delete_shoot(shoot["id"])
+
+    def test_a_better_original_that_cannot_be_filed_leaves_the_library_as_it_was(self):
+        small, full = self.two_sizes()
+        shoot = self.lib.shoot(self.lib.create_shoot("2026-07 Trip")["id"])
+        photo_id = self.lib.ingest_file(small, shoot["id"], source_kind="folder")["photo_id"]
+        self.lib.set_final(shoot["id"], photo_id, "T.JPG")
+        before = json.dumps(shoot["photos"][photo_id]), dict(self.lib.by_sha)
+        with patch.object(self.lib, "_move", side_effect=OSError("in use")), self.assertRaises(OSError):
+            self.lib.ingest_file(full, shoot["id"], source_kind="folder")
+        self.assertEqual((json.dumps(shoot["photos"][photo_id]), dict(self.lib.by_sha)), before)
+
+        # The old original has made room, but the better one cannot take its place.
+        def move(source, target, real=self.lib._move):
+            if target.parent.name != COPIES_DIR:
+                raise OSError("in use")
+            real(source, target)
+
+        with patch.object(self.lib, "_move", move), self.assertRaises(OSError):
+            self.lib.ingest_file(full, shoot["id"], source_kind="folder")
+        self.lib.flush()
+        self.assertEqual(list(self.names_on_disk(self.lib).values()), ["T_copy1.jpg"])
+        reopened = Library(self.base / "data", self.root)
+        self.addCleanup(reopened.close)
+        self.assertEqual(list(self.names_on_disk(reopened).values()), ["T_copy1.jpg"])
 
     def test_move_rejects_collisions_and_does_not_copy_on_access_errors(self):
         source = self.root / "first.jpg"
