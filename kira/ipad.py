@@ -793,7 +793,7 @@ class Outbox:
                 if not record.get("missing") and record["role"] in {"original", "edit", "copy"}
             ]
             versions.sort(key=lambda row: (row[2].get("added_at", ""), row[2]["sha256"]), reverse=True)
-            pending = sum(item.get("source") == "ipad" for item in self.library.review_items())
+            pending = self.library.review_count("ipad")
             backed = {row["sha256"] for row in self.state.execute("SELECT sha256 FROM drive_sources")}
             items = [
                 {

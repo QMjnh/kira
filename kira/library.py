@@ -33,6 +33,7 @@ import threading
 import time
 import uuid
 import zlib
+from bisect import bisect_left
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -53,6 +54,7 @@ from .media import (
     JPEG_EXTENSIONS,
     MEDIA_EXTENSIONS,
     RAW_EXTENSIONS,
+    UNNAMED_UPLOAD,
     VIDEO_EXTENSIONS,
     atomic_write_bytes,
     clean_folder_name,
@@ -109,8 +111,10 @@ STAGE_WORKERS = 4
 # A second thread helps a single large stream. Small photos already overlap across files.
 PIPELINE_MIN_BYTES = 32 * 1024 * 1024
 LARGE_STREAM_CHUNK = 8 * 1024 * 1024
-MAX_VISUAL_POOL = 4000
 LOOSE_NAME_MATCH = 20
+MAX_SUGGESTIONS = 3
+LOOKS_THE_SAME = "Looks the same as a photo in the library"
+NO_MATCH = "No matching photo found"
 LIVE_PAIR_SECONDS = 5
 SMALL_EXPORT = 2048  # long side of what Lightroom's plain Share sends
 GRID_SIZE = 480
@@ -206,7 +210,10 @@ class Library:
         self._last_view: tuple[str, bytes] | None = None
         self.by_sha: dict[str, tuple[str, str, str]] = {}
         self.by_time: dict[str, set[tuple[str, str]]] = {}
-        self._signatures: dict[str, tuple[int, int] | None] = {}
+        self._signatures: dict[str, tuple[int, int] | None] = {
+            row["sha256"]: (int(row["frequency"]), int(row["difference"]))
+            for row in self.state.execute("SELECT * FROM signatures")
+        }
         self._edit_pixels = {
             row["sha256"]: row["pixels"] for row in self.state.execute("SELECT sha256, pixels FROM edit_pixels")
         }
@@ -482,11 +489,9 @@ class Library:
         return None
 
     def _stem_keys(self, photo: dict) -> set[str]:
-        keys = {stem_key(photo["stem"] + ".x")}
-        for record in photo["files"]:
-            if record["role"] in MEDIA_ROLES and record.get("original_name"):
-                keys.add(stem_key(record["original_name"]))
-        return keys
+        names = [photo["stem"] + ".x"]
+        names += [r["original_name"] for r in photo["files"] if r["role"] in MEDIA_ROLES and r.get("original_name")]
+        return {stem_key(name) for name in names if not UNNAMED_UPLOAD.match(name)}
 
     def _shoot_stems(self, shoot: dict) -> set[str]:
         return {photo["stem"].casefold() for photo in shoot["photos"].values()}
@@ -768,7 +773,7 @@ class Library:
                 "online": bool(self.root and self.root.is_dir()),
                 "root": str(self.root) if self.root else "",
                 "shoots": shoots,
-                "review_count": len(self.review_items()),
+                "review_count": self.review_count(),
                 "trash_count": self.state.execute("SELECT COUNT(*) AS n FROM trash")[0]["n"],
             }
 
@@ -914,7 +919,7 @@ class Library:
                 elif kind == "video":
                     decision = self._classify_video(name, source, metadata, shoot, batch)
                 else:
-                    decision = self._classify_photo(staged, name, metadata, shoot, hints, source_kind)
+                    decision = self._classify_photo(staged, name, digest, metadata, shoot, hints, source_kind)
                 if (
                     source_kind in {"ipad", "upload"}
                     and not in_place
@@ -1109,20 +1114,70 @@ class Library:
         record = self._reference(shoot, photo)
         if record is None:
             return None
-        digest = record["sha256"]
-        if digest in self._signatures:
-            return self._signatures[digest]
-        rows = self.state.execute("SELECT frequency, difference FROM signatures WHERE sha256=?", (digest,))
-        if rows:
-            signature = (int(rows[0]["frequency"]), int(rows[0]["difference"]))
-        else:
-            signature = self._signature_of(self.file_path(shoot, photo, record))
-            if signature:
-                self.state.execute(
-                    "INSERT OR REPLACE INTO signatures VALUES (?,?,?)", (digest, str(signature[0]), str(signature[1]))
-                )
-        self._signatures[digest] = signature
-        return signature
+        return self._signature(record["sha256"], self.file_path(shoot, photo, record))
+
+    def _signature(self, digest: str, path: Path) -> tuple[int, int] | None:
+        """What a file looks like, worked out once. None when it cannot be compared."""
+        if digest not in self._signatures:
+            signature = self._signature_of(path)
+            if signature is None and not path.is_file():
+                return None  # its drive may come back
+            self._keep_signature(digest, signature)
+        return self._signatures[digest]
+
+    def _keep_signature(self, digest: str, signature: tuple[int, int] | None) -> None:
+        with self.lock:
+            self._signatures[digest] = signature
+        if signature:
+            self.state.execute(
+                "INSERT OR REPLACE INTO signatures VALUES (?,?,?)", (digest, str(signature[0]), str(signature[1]))
+            )
+
+    def unsigned_photos(self) -> list[tuple[str, str]]:
+        """Photos that cannot be found by their look yet."""
+        found = []
+        for shoot in list(self.shoots.values()):
+            with self.lock:
+                for photo in shoot["photos"].values():
+                    record = self._reference(shoot, photo)
+                    if record and record["sha256"] not in self._signatures:
+                        found.append((shoot["id"], photo["id"]))
+        return found
+
+    def sign_photo(self, shoot_id: str, photo_id: str) -> None:
+        """Let a photo be found by its look.
+
+        Its grid tile does for that. The whole photo would find 3 more copies in 100, but takes ten times as long.
+        """
+        with self.lock:
+            shoot, photo = self.photo(shoot_id, photo_id)
+            record = self._reference(shoot, photo)
+            path = self.file_path(shoot, photo, record) if record else None
+        if record:
+            tile = self._preview_of(path, record["sha256"], GRID_SIZE, keep=False)
+            self._keep_signature(record["sha256"], visual.version_signature(tile))
+
+    def _same_picture(self, digest: str, path: Path, captured: str) -> list[tuple[dict, dict]]:
+        """Photos anywhere in the library that show this picture, closest first.
+
+        Only looks at photos with a signature. ``TileMaker`` makes the missing ones, which takes minutes.
+        """
+        mine = self._signature(digest, path)
+        if mine is None or not mine[1]:  # a blank picture is like any other
+            return []
+        found: dict[str, tuple] = {}
+        for other, signature in self._signatures.items():
+            if signature is None or other == digest or other not in self.by_sha:
+                continue
+            distance = visual.version_distance(mine, signature)
+            if not visual.found_by_look(distance):
+                continue
+            shoot, photo = self.photo(*self.by_sha[other][:2])
+            if captured and photo["capture"].get("time", captured) != captured:
+                continue
+            if photo["id"] not in found or distance < found[photo["id"]][0]:
+                found[photo["id"]] = (distance, shoot, photo)
+        return [row[1:] for row in sorted(found.values(), key=lambda row: row[0])[:MAX_SUGGESTIONS]]
 
     def _ranked(self, signature: tuple[int, int] | None, pool: list[tuple[dict, dict]]) -> list[tuple]:
         """Pool members that can be compared, closest first: (distance, shoot, photo)."""
@@ -1181,7 +1236,7 @@ class Library:
         return None
 
     def _classify_photo(
-        self, path: Path, name: str, metadata: dict, shoot: dict, hints: set[str] | None, source_kind: str
+        self, path: Path, name: str, digest: str, metadata: dict, shoot: dict, hints: set[str] | None, source_kind: str
     ) -> dict:
         name_key = stem_key(name)
         edit_like = bool(metadata.get("edited")) or source_kind == "ipad"
@@ -1198,12 +1253,7 @@ class Library:
                 return self._attach(named[0], "edit", "iPhone edit of the same photo")
             edit_like = True
         pixels = int(metadata.get("width", 0)) * int(metadata.get("height", 0))
-        cache: dict[str, tuple[int, int] | None] = {}
-
-        def signature() -> tuple[int, int] | None:
-            if "value" not in cache:
-                cache["value"] = self._signature_of(path)
-            return cache["value"]
+        signature = partial(self._signature, digest, path)
 
         candidates = self._candidates(metadata, "photo")
         if hints:
@@ -1233,6 +1283,8 @@ class Library:
                 return self._attach(closest[1:], role, "smaller rendition of the same capture")
             return {"action": "new", "role": "original"}
 
+        # Nothing was taken at the same moment. A name is the next best evidence.
+        captured = metadata.get("capture_time", "")
         if hints:
             pool = [
                 (owner, photo)
@@ -1240,26 +1292,15 @@ class Library:
                 for photo in owner["photos"].values()
                 if photo["id"] in hints
             ]
-        elif not metadata.get("capture_time"):
-            pool = [
-                (shoot, photo)
-                for photo in shoot["photos"].values()
-                if photo.get("kind", "photo") == "photo"
-                and any(record["role"] in MEDIA_ROLES for record in photo["files"])
-            ]
         else:
             # A dated file can still be a version of a same-named photo whose own file had no capture time.
             pool = [
                 (shoot, photo)
                 for photo in shoot["photos"].values()
                 if photo.get("kind", "photo") == "photo"
-                and not photo["capture"].get("time")
+                and not (captured and photo["capture"].get("time"))
                 and any(record["role"] in MEDIA_ROLES for record in photo["files"])
-                and name_key in self._stem_keys(photo)
             ]
-            if not pool:
-                return {"action": "new", "role": "edit" if metadata.get("edited") else "original"}
-
         named = [pair for pair in pool if name_key in self._stem_keys(pair[1])]
         if len(named) == 1:
             ranked = self._ranked(signature(), named)
@@ -1271,24 +1312,12 @@ class Library:
                     return self._attach(named[0], "copy", "same name and same picture")
                 return self._attach(named[0], "edit", "same name")
             return self._review(named, "Same name as an existing photo, but it looks different")
-        if len(pool) > MAX_VISUAL_POOL:
-            return {"action": "new", "role": "original"}
-        ranked = self._ranked(signature(), pool)
-        if ranked:
-            best = ranked[0]
-            runner_up = ranked[1][0] if len(ranked) > 1 else None
-            if visual.same_pixels(best[0]) and not (runner_up and visual.same_pixels(runner_up)):
-                role = "edit" if edit_like else "copy"
-                return self._attach(best[1:], role, "same picture without capture metadata")
-            if best[0][0] <= visual.EDIT_PHASH and (
-                runner_up is None or runner_up[0] - best[0][0] >= visual.EDIT_MARGIN
-            ):
-                if source_kind == "ipad":
-                    return self._attach(best[1:], "edit", "closest match among the photos sent to mobile")
-                return self._review([best[1:]], "Looks like an edit of an existing photo")
-        if source_kind == "ipad":
-            return self._review([row[1:] for row in ranked[:3]], "Could not match this return to a photo")
-        return {"action": "new", "role": "original"}
+        # Looks alone never file anything, and photos straight from a camera are not searched for.
+        if edit_like or metadata.get("shared") or not captured:
+            same = self._same_picture(digest, path, captured)
+            if same or source_kind == "ipad":
+                return self._review(same, LOOKS_THE_SAME if same else NO_MATCH)
+        return {"action": "new", "role": "edit" if captured and metadata.get("edited") else "original"}
 
     def _classify_rendition(
         self, path: Path, name: str, metadata: dict, pair: tuple[dict, dict], signature: Callable
@@ -1591,26 +1620,65 @@ class Library:
         )
         return {"name": name, "status": "review", "review_id": review_id, "detail": decision["reason"]}
 
+    def review_count(self, source: str = "") -> int:
+        rows = self.state.execute(
+            "SELECT COUNT(*) AS n FROM review WHERE status='open' AND ? IN ('', json_extract(payload, '$.source'))",
+            (source,),
+        )
+        return rows[0]["n"]
+
     def review_items(self) -> list[dict]:
+        """The waiting files, with the photos each may belong to and the shoot it goes to when it is a new one."""
         items = []
         for row in self.state.execute("SELECT * FROM review WHERE status='open' ORDER BY created_at"):
-            payload = json.loads(row["payload"])
-            candidates = []
-            for candidate in payload.get("candidates", []):
-                shoot = self.shoots.get(candidate["shoot_id"])
-                photo = shoot["photos"].get(candidate["photo_id"]) if shoot else None
-                if photo:
-                    candidates.append(
-                        {
-                            "shoot_id": shoot["id"],
-                            "shoot_name": shoot["name"],
-                            "photo_id": photo["id"],
-                            "stem": photo["stem"],
-                            "cover": self._cover(photo),
-                        }
-                    )
-            items.append({**payload, "id": row["id"], "created_at": row["created_at"], "candidates": candidates})
+            item = {**json.loads(row["payload"]), "id": row["id"], "created_at": row["created_at"]}
+            with self.lock:
+                found, item["reason"] = self._suggestions(item, Path(row["path"]))
+                if item["source"] == "ipad":  # nobody chose a shoot for these
+                    item["shoot_id"] = self._shoot_near(item["capture_time"]) or item["shoot_id"]
+                item["candidates"] = [
+                    {
+                        "shoot_id": shoot["id"],
+                        "shoot_name": shoot["name"],
+                        "photo_id": photo["id"],
+                        "stem": photo["stem"],
+                        "cover": self._cover(photo),
+                    }
+                    for shoot, photo in found
+                ]
+            items.append(item)
         return items
+
+    def _suggestions(self, item: dict, path: Path) -> tuple[list[tuple[dict, dict]], str]:
+        """What a waiting file may belong to, and why.
+
+        Photos that share its time or name were found when it arrived. The ones that look the same are searched
+        for every time, as more photos get a signature or are imported.
+        """
+        captured, name_key = item["capture_time"], stem_key(item["name"])
+        found = []
+        for candidate in item["candidates"]:
+            shoot = self.shoots.get(candidate["shoot_id"])
+            photo = shoot["photos"].get(candidate["photo_id"]) if shoot else None
+            if photo and (
+                (captured and photo["capture"].get("time") == captured) or name_key in self._stem_keys(photo)
+            ):
+                found.append((shoot, photo))
+        if found:
+            return found, item["reason"]
+        found = self._same_picture(item["sha256"], path, captured)
+        return found, LOOKS_THE_SAME if found else NO_MATCH
+
+    def _shoot_near(self, captured: str) -> str | None:
+        """The shoot with the photo taken closest to this time."""
+        moment = _capture_seconds(captured)
+        if moment is None:
+            return None
+        times = sorted(time for time, photos in self.by_time.items() if photos)
+        at = bisect_left(times, captured)
+        gaps = {time: _capture_seconds(time) for time in times[max(at - 1, 0) : at + 1]}
+        near = sorted((abs(seconds - moment), time) for time, seconds in gaps.items() if seconds is not None)
+        return min(self.by_time[near[0][1]])[0] if near else None
 
     def review_path(self, review_id: str) -> Path:
         rows = self.state.execute("SELECT path FROM review WHERE id=? AND status='open'", (review_id,))

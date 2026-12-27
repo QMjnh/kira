@@ -61,7 +61,7 @@ class SyncCenter:
         report = self.report
         if report.get("library", {}).get("online"):
             # What the iPad fetches and what waits in Review change without another check.
-            review = len(self.app.library.review_items())
+            review = self.app.library.review_count()
             report = {**report, "library": {**report["library"], "review": review}, "ipad": self._ipad()}
         running = (task for task in self.app.tasks.list() if task["state"] == "running")
         return {
