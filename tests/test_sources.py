@@ -114,7 +114,7 @@ class SourceBrowserTest(unittest.TestCase):
         done = self.wait(self.request("POST", "/api/import", {"source": str(self.card), "shoot_name": "Demo"}))
         self.assertEqual(done["state"], "done")
         self.app.sources.scan(self.card)
-        kept = self.library_root / "2026" / "Demo" / source.name
+        kept = self.app.library.shoot(done["result"]["shoot_id"])["path"] / source.name
         moved = kept.with_name("renamed.jpg")
         kept.rename(moved)
         result = self.app.sources.trash_library_copies(str(self.card))
@@ -196,13 +196,15 @@ class SourceBrowserTest(unittest.TestCase):
         self.assertTrue((dcim / "DSC00001.JPG").exists())
         self.assertTrue((self.card / "extra" / "DSC00003.JPG").exists())
         why = (Path(moved["trash_folder"]) / "WHY.txt").read_text(encoding="utf-8")
+        shoot = self.app.library.shoot(done["result"]["shoot_id"])
+        shoot_dir = shoot["path"]
         self.assertIn(str(dcim / "select" / "DSC00001.JPG"), why)
-        self.assertIn("Same bytes as 2026/NYC/DSC00001.JPG", why)
+        self.assertIn(f"Same bytes as {shoot['year']}/NYC/DSC00001.JPG", why)
         items = self.request("GET", "/api/trash")["items"]
         self.assertTrue(any(item["reason"] and "Same bytes as" in item["reason"] for item in items))
 
         with self.assertRaises(urllib.error.HTTPError) as inside:
-            self.request("POST", "/api/source/trash-copies", {"path": str(self.library_root / "2026" / "NYC")})
+            self.request("POST", "/api/source/trash-copies", {"path": str(shoot_dir)})
         self.assertEqual(inside.exception.code, 400)
 
         # Checking a folder that contains the library never hashes, and so never trashes, the library's files.
@@ -211,8 +213,8 @@ class SourceBrowserTest(unittest.TestCase):
         swept = self.request("POST", "/api/source/trash-copies", {"path": str(self.temp)})
         self.assertEqual(swept["moved"], 2)  # the two card originals; the library keeps its own files
         self.assertFalse((dcim / "DSC00002.JPG").exists())
-        self.assertTrue((self.library_root / "2026" / "NYC" / "DSC00001.JPG").exists())
-        self.assertTrue((self.library_root / "2026" / "NYC" / "DSC00002.JPG").exists())
+        self.assertTrue((shoot_dir / "DSC00001.JPG").exists())
+        self.assertTrue((shoot_dir / "DSC00002.JPG").exists())
 
 
 if __name__ == "__main__":

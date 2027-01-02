@@ -918,7 +918,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         shoot_id = self.import_card("Trip")["shoot_id"]
         photos, fake = self.app.photos, FakeWeb()
         photos.web = fake
-        folder = self.library_root / "2026" / "Trip"
+        folder = self.app.library.shoot(shoot_id)["path"]
 
         def edit(tint: int) -> Path:
             export = make_photo(self.temp / "edit.jpg", taken=taken, software="Lightroom", tint=tint)
@@ -956,7 +956,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         library, photos, fake = self.app.library, self.app.photos, FakeWeb()
         photos.web = fake
         state = library.state
-        folder = self.library_root / "2026" / "Trip"
+        folder = library.shoot(shoot_id)["path"]
         by_stem = {photo["stem"]: photo for photo in library.shoots[shoot_id]["photos"].values()}
 
         def edit(tint: int, *, uploaded: bool = True, **google: bool) -> str:
@@ -1168,11 +1168,11 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         make_photo(self.card / "IMG_0001.JPG", taken="2026:07:02 09:00:00", make="Apple", model="iPhone 15 Pro", seed=3)
         shoot_id = self.import_card("Phone")["shoot_id"]
-        relative = "2026/Phone/IMG_0001.JPG"
+        photo_path = self.app.library.shoot(shoot_id)["path"] / "IMG_0001.JPG"
         self.assertEqual(archives.plan(self.app.library), [])
 
         fake = FakeWeb()
-        fake.hold(self.library_root / relative)
+        fake.hold(photo_path)
         self.app.photos.web = fake
         result = self.app.photos.check()
         self.assertEqual(result["present"], 1)
@@ -1223,12 +1223,13 @@ class LibraryWorkflowTest(unittest.TestCase):
         moved = next(photo for photo in nott["photos"] if photo["stem"] == "IMG_5085-2")
         self.assertEqual({record["role"] for record in moved["files"]}, {"original", "live"})
         self.assertEqual(moved["origin"], "phone")
-        folder = self.library_root / "2026"
-        self.assertFalse((folder / "London" / "IMG_5085.JPG").exists())
-        self.assertFalse((folder / "London" / "IMG_5085.MOV").exists())
-        self.assertTrue((folder / "Nott" / "IMG_5085-2.JPG").exists())
-        self.assertTrue((folder / "Nott" / "IMG_5085-2.MOV").exists())
-        self.assertTrue((folder / "Nott" / "IMG_5102.JPG").exists())
+        london_dir = self.app.library.shoot(london_id)["path"]
+        nott_dir = self.library_root / "2026" / "Nott"
+        self.assertFalse((london_dir / "IMG_5085.JPG").exists())
+        self.assertFalse((london_dir / "IMG_5085.MOV").exists())
+        self.assertTrue((nott_dir / "IMG_5085-2.JPG").exists())
+        self.assertTrue((nott_dir / "IMG_5085-2.MOV").exists())
+        self.assertTrue((nott_dir / "IMG_5102.JPG").exists())
 
     def test_skipped_google_photos_items_leave_the_default_view_and_downloads(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
@@ -1281,7 +1282,7 @@ class LibraryWorkflowTest(unittest.TestCase):
                 self.card / f"IMG_000{number}.JPG", taken=f"2026:07:02 09:0{number}:00", make="Apple", seed=number
             )
         shoot_id = self.import_card("Phone")["shoot_id"]
-        shoot_dir = self.library_root / "2026" / "Phone"
+        shoot_dir = self.app.library.shoot(shoot_id)["path"]
 
         def item(key, name, taken, size, dedup):
             return {
@@ -1733,7 +1734,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         saved = self.temp / "saved.zip"
 
         def upload(path, name, parent, digest, task=None):
-            self.assertEqual((name, parent), ("Drive.zip", "folder:2026"))
+            self.assertEqual((name, parent), ("Drive.zip", f"folder:{shoot['year']}"))
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
             shutil.copyfile(path, saved)
             return "zip-id"
@@ -1794,7 +1795,7 @@ class LibraryWorkflowTest(unittest.TestCase):
     def test_card_export_optional_all_jpegs_and_reserve(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         make_photo(self.card / "DSC00010.JPG", taken="2026:07:03 08:00:00", seed=4)
-        self.import_card("Card")
+        shoot = self.app.library.shoot(self.import_card("Card")["shoot_id"])
         destination = self.temp / "backup"
         destination.mkdir()
         body = {"folder": str(destination)}
@@ -1810,7 +1811,7 @@ class LibraryWorkflowTest(unittest.TestCase):
             usage.return_value.free = 950000
             done = self.wait(self.request("POST", "/api/backup/card", body))
             self.assertEqual(done["result"]["written"], 1)
-            path = Path(done["result"]["folder"]) / "2026/Card.zip"
+            path = Path(done["result"]["folder"]) / shoot["year"] / "Card.zip"
             with zipfile.ZipFile(path) as z:
                 self.assertEqual(z.namelist(), ["Unedited/DSC00010.JPG"])
             self.assertEqual(archives.export_card(self.app.library, destination, True)["unchanged"], 1)
@@ -1820,7 +1821,7 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         make_photo(self.card / "DSC00020.JPG", taken="2026:07:05 08:00:00", seed=6)
         shoot_id = self.import_card("Delete me")["shoot_id"]
-        folder = self.library_root / "2026" / "Delete me"
+        folder = self.app.library.shoot(shoot_id)["path"]
         self.assertTrue((folder / "DSC00020.JPG").exists())
 
         result = self.request("POST", f"/api/shoots/{shoot_id}/trash")
