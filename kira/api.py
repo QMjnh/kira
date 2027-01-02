@@ -55,6 +55,7 @@ AUTHED_ROUTES: list[tuple[tuple[str, ...], tuple[str, ...], str, bool]] = [
     (("api", "library"), ("GET",), "_h_library", False),
     (("api", "library", "root"), ("POST",), "_h_library_root", True),
     (("api", "browse"), ("GET",), "_h_browse", True),
+    (("api", "file-path"), ("GET",), "_h_file_path", True),
     (("api", "shoots"), ("POST",), "_h_shoot_create", True),
     (("api", "shoots", "{shoot_id}"), ("GET",), "_h_shoot", False),
     (("api", "shoots", "{shoot_id}", "rename"), ("POST",), "_h_shoot_rename", True),
@@ -648,6 +649,22 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             self._serve_file(path, record["name"], self.command == "HEAD", _inline_type(record["name"]), "inline")
         else:
             self._serve_file(path, record["name"], self.command == "HEAD")
+
+    def _h_file_path(self, params: dict, query: dict) -> None:
+        """Which file a picture or video on the page shows. The Windows app's right-click menu asks."""
+        shown = urlparse(_query(query, "url"))
+        library = self.app.library
+        match [unquote(segment) for segment in shown.path.strip("/").split("/")]:
+            case ["api", "shoots", shoot_id, "photos", photo_id, name, *_]:
+                shoot, photo = library.photo(shoot_id, photo_id)
+                path = library.file_path(shoot, photo, library.file_record(photo, name))
+            case ["api", "review", review_id, "preview"]:
+                path = library.review_path(review_id)
+            case ["api", "source", "preview" | "file"]:
+                path = Path(_query(parse_qs(shown.query), "path"))
+            case _:
+                raise KiraError(HTTPStatus.NOT_FOUND, "This is not a file on this PC")
+        self._send_json({"path": str(path)})
 
     # -- Import ---------------------------------------------------------------------
 

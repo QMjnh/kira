@@ -2323,6 +2323,7 @@
   const windowsApp = window.chrome?.webview;
   windowsApp?.addEventListener('message', ({data}) => {
     if (data.type === 'folder') useFolder(data.path);
+    if (data.type === 'problem') toast(data.message, true);
     if (data.type === 'update') offerUpdate(data);
     if (data.type === 'update-failed') { toast(data.message, true); offerUpdate(state.update); }
   });

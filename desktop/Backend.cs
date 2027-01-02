@@ -101,6 +101,14 @@ sealed class Backend : IDisposable
             ?["title"] as string;
     }
 
+    /// <summary>The file that a picture or video on the page shows, or null when it is not one on this PC.</summary>
+    public async Task<string> FilePathAsync(string address)
+    {
+        var token = (await TryGetAsync("api/bootstrap"))?["token"];
+        var file = token == null ? null : await TryGetAsync($"api/file-path?token={token}&url={Uri.EscapeDataString(address)}");
+        return file?["path"] as string;
+    }
+
     public async Task<bool> IpadCanConnectAsync() => (await TryGetAsync("api/bootstrap"))?["network"] is true;
 
     /// <summary>Closing its input asks the backend to stop, which also happens by itself if this app crashes.</summary>

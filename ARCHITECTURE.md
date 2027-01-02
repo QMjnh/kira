@@ -49,6 +49,7 @@ Run from a checkout, it uses that checkout's code and `kira-data` with the `pyth
 - **Closing the window** quits Kira, unless a task is running or mobile access is on. Then it stays in the notification area.
 - **A crashed backend** is started again. One that fails within a minute of starting is explained instead, with a way to the log.
 - **Only Kira's own page** loads in the window. Everything else, including Google sign-in, opens in the user's browser.
+- **Right-clicking a picture or video** offers **Copy file path** in place of the browser's own item, which copies an address that only works inside Kira. `GET /api/file-path` turns that address into the file's path.
 - **Updates** (`Updater.cs`): the page asks the app at start and every 12 hours to compare its version with the latest GitHub release. **Update now** downloads that release's `Kira-Setup.exe`, checks it against the SHA-256 GitHub lists, and runs it with `/SILENT /RELAUNCH`. Only an installed copy looks for updates.
 - **`Kira.exe --quit`** closes the running Kira and waits for it. The installer and uninstaller call it before they touch files.
 

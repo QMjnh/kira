@@ -1651,6 +1651,41 @@ class LibraryWorkflowTest(unittest.TestCase):
         self.assertEqual(len(photo["files"]), 2)
         self.assertEqual(list(self.app.library.staging_path("x.jpg").parent.iterdir()), [])
 
+    def test_the_file_path_of_a_picture_follows_the_file_on_disk(self) -> None:
+        self.request("POST", "/api/library/root", {"path": str(self.library_root)})
+        lib = self.app.library
+        name = "Bến Thành & #1.JPG"
+        source = make_photo(self.card / name, taken="2026:07:01 10:00:00")
+        shoot_id = self.import_card()["shoot_id"]
+        photo = self.request("GET", f"/api/shoots/{shoot_id}")["photos"][0]
+        picture = f"/api/shoots/{shoot_id}/photos/{photo['id']}/{urllib.parse.quote(photo['cover'])}"
+
+        def path_of(shown: str) -> Path:
+            url = urllib.parse.quote(f"{self.base}{shown}&token={self.token}", safe="")
+            return Path(self.request("GET", f"/api/file-path?url={url}")["path"])
+
+        folder = lib.shoot(shoot_id)["path"]
+        self.assertEqual(path_of(f"{picture}/preview?size=1600"), folder / photo["cover"])
+        self.assertEqual(path_of(f"{picture}?inline=1"), folder / photo["cover"])
+        self.assertTrue((folder / photo["cover"]).is_file())
+        self.request("POST", f"/api/shoots/{shoot_id}/reject", {"photo_ids": [photo["id"]], "rejected": True})
+        rejected = path_of(f"{picture}/preview?size=480")
+        self.assertNotEqual(rejected.parent, folder)
+        self.assertTrue(rejected.is_file())
+
+        on_card = urllib.parse.quote(str(source), safe="")
+        self.assertEqual(path_of(f"/api/source/preview?size=480&path={on_card}"), source)
+        self.assertEqual(path_of(f"/api/source/file?path={on_card}"), source)
+        with patch.object(lib, "_classify_photo", return_value=lib._review([], "Test")):
+            other = make_photo(self.temp / "Other.JPG", taken="2026:07:02 10:00:00", seed=3)
+            review = lib.ingest_file(other, shoot_id, source_kind="upload")["review_id"]
+        self.assertEqual(path_of(f"/api/review/{review}/preview?size=480"), lib.review_path(review))
+
+        for elsewhere in ("/api/gphotos/thumbnail?size=400&key=k", "/media/kira_light.png?", f"{picture}x/preview?"):
+            with self.subTest(elsewhere), self.assertRaises(urllib.error.HTTPError) as missing:
+                path_of(elsewhere)
+            self.assertEqual(missing.exception.code, 404)
+
     def test_review_keeps_live_photo_components_together(self) -> None:
         self.request("POST", "/api/library/root", {"path": str(self.library_root)})
         lib = self.app.library
