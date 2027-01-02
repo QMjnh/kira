@@ -435,6 +435,7 @@
       state.shoot = shoot;
       if (shoot.checking_edits) guarded(null, () => checkEdits(shoot));
     } catch (error) {
+      if (request !== shootRequest) return;
       toast(error.message, true);
       location.hash = 'library';
       return;
@@ -3216,11 +3217,16 @@
     return `<a class="shoot-card" href="#drives" data-drive-path="${escapeHtml(dir.path)}">${cover}<div class="shoot-card-body"><b>${escapeHtml(dir.name || dir.path)}</b><span class="muted">${escapeHtml(counts)}</span></div></a>`;
   }
 
+  // ``state.drivePath`` is the requested folder; until it loads, ``state.drive`` is still what is on screen.
+  let driveRequest = 0;
   async function loadDrive(path = state.drivePath) {
-    el('drive-path').value = path;
+    const request = ++driveRequest;
     if (!path) {
       const roots = await api('/api/browse?path=');
+      if (request !== driveRequest) return;
       state.drive = null;
+      state.drivePath = '';
+      el('drive-path').value = '';
       el('drive-crumbs').innerHTML = '';
       el('drive-title').textContent = 'Local drives';
       el('drive-summary').textContent = '';
@@ -3232,13 +3238,17 @@
       ['drive-scan', 'drive-links', 'drive-trash-copies', 'drive-import'].forEach((id) => el(id).classList.add('hidden'));
       return;
     }
+    let drive;
     try {
-      state.drive = await api(`/api/source?path=${encodeURIComponent(path)}${state.driveDeep ? '&recursive=1' : ''}`);
+      drive = await api(`/api/source?path=${encodeURIComponent(path)}${state.driveDeep ? '&recursive=1' : ''}`);
     } catch (error) {
+      if (request !== driveRequest) return;
       toast(error.message, true);
       return loadDrive('');
     }
-    state.drivePath = state.drive.current;
+    if (request !== driveRequest) return;
+    state.drive = drive;
+    state.drivePath = drive.current;
     localStorage.setItem('kira-drive', state.drivePath);
     renderDrive();
   }
@@ -3363,7 +3373,8 @@
   }));
 
   el('drive-scan').addEventListener('click', () => guarded(el('drive-scan'), async () => {
-    const task = await post('/api/source/scan', {path: state.drivePath});
+    if (!state.drive) return;
+    const task = await post('/api/source/scan', {path: state.drive.current});
     el('drives-result').innerHTML = '<p class="muted">Checking files… you can keep browsing.</p>';
     watchTask(task, async (done) => {
       if (done.state === 'done') {
@@ -3377,21 +3388,24 @@
   }));
 
   el('drive-links').addEventListener('click', () => guarded(el('drive-links'), async () => {
-    const r = await post('/api/source/links', {path: state.drivePath});
+    if (!state.drive) return;
+    const r = await post('/api/source/links', {path: state.drive.current});
     el('drives-result').innerHTML = `<p class="notice ok">Wrote ${plural(r.links, 'shortcut')} for ${plural(r.groups, 'duplicated file')} to <code>${escapeHtml(r.folder)}</code>.</p>`;
     await loadDrive();
   }));
 
   el('drive-trash-copies').addEventListener('click', () => guarded(el('drive-trash-copies'), async () => {
+    if (!state.drive) return;
     if (!confirm('Move every checked file under this folder whose exact bytes are already in the library into the library trash? A WHY.txt in the trash records where each came from.')) return;
-    const r = await post('/api/source/trash-copies', {path: state.drivePath});
+    const r = await post('/api/source/trash-copies', {path: state.drive.current});
     el('drives-result').innerHTML = `<p class="notice ok">Moved ${plural(r.moved, 'file')} to <code>${escapeHtml(r.trash_folder || 'the trash')}</code>.</p>${r.failed.length ? `<p class="error-text">${r.failed.length} could not be moved, e.g. ${escapeHtml(r.failed[0].name)}: ${escapeHtml(r.failed[0].error)}</p>` : ''}`;
     await loadLibrary();
     await loadDrive();
   }));
 
   el('drive-import').addEventListener('click', () => {
-    el('import-source').value = state.drivePath;
+    if (!state.drive) return;
+    el('import-source').value = state.drive.current;
     location.hash = 'import/folder';
   });
 
