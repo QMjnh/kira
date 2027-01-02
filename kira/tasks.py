@@ -93,7 +93,11 @@ class Task:
 
 
 class TaskRunner:
-    """Runs one task of each kind at a time; starting a running kind returns the running task."""
+    """Runs one task of each kind at a time; starting a running kind returns the running task.
+
+    A kind that works on something the user picked, such as a folder, lists itself in ``conflicts``.
+    The running task may be about another folder, and its result would pass for this one's.
+    """
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -103,9 +107,10 @@ class TaskRunner:
         self,
         kind: str,
         title: str,
-        work: Callable[[Task], object],
+        work: Callable[..., object],
         *,
         conflicts: tuple[str, ...] = (),
+        prepare: Callable[[], object] | None = None,
         awake: bool = True,
     ) -> dict:
         with self.lock:
@@ -120,7 +125,22 @@ class TaskRunner:
             finished = [item for item in self.tasks.values() if item.state != "running"]
             for item in sorted(finished, key=lambda item: item.started_at)[:-MAX_FINISHED]:
                 self.tasks.pop(item.id, None)
-        threading.Thread(target=self._run, args=(task, work, awake), name=f"kira-{kind}", daemon=True).start()
+        if prepare is not None:
+            try:
+                prepared = prepare()
+            except BaseException:
+                with self.lock:
+                    self.tasks.pop(task.id, None)
+                task.state = "failed"
+                task.finished_at = utc_now()
+                task.ended.set()
+                raise
+
+            def target(running: Task) -> object:
+                return work(running, prepared)
+        else:
+            target = work
+        threading.Thread(target=self._run, args=(task, target, awake), name=f"kira-{kind}", daemon=True).start()
         return task.view()
 
     @staticmethod

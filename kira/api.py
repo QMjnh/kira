@@ -666,13 +666,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
         source = Path(str(body.get("source", "")).strip())
         if not str(source).strip(". ") or not source.is_dir():
             raise KiraError(HTTPStatus.NOT_FOUND, "Import folder not found")
-        shoot_id = self._shoot_for(body)
-        library = self.app.library
-        task = self.app.tasks.start(
-            "import",
-            f"Import {source.name or source}",
-            lambda task: library.import_folder(source, shoot_id, progress=task.progress),
-        )
+        task = self.app.start_import(source, lambda: self._shoot_for(body))
         self._send_json(task, status=HTTPStatus.ACCEPTED)
 
     def _h_import_cards(self, params: dict, query: dict) -> None:
@@ -715,6 +709,7 @@ class KiraRequestHandler(BaseHTTPRequestHandler):
             "scan",
             f"Check {source.name or source}",
             lambda task: sources.scan(source, progress=task.progress, cancelled=task.cancelled),
+            conflicts=("scan",),
         )
         self._send_json(task, status=HTTPStatus.ACCEPTED)
 

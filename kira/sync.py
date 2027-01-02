@@ -257,14 +257,8 @@ class SyncCenter:
         if path not in {card["path"] for card in camera_cards()}:
             raise KiraError(HTTPStatus.CONFLICT, "The card is no longer plugged in")
         name = str(step["shoot_name"]).strip()
-        shoot_id = (library.find_shoot(name) or library.create_shoot(name))["id"]
-        started = self.app.tasks.start(
-            "import",
-            f"Import {path}",
-            lambda child: library.import_folder(
-                Path(path), shoot_id, progress=child.progress, cancelled=child.cancelled
-            ),
-            conflicts=("import",),
+        started = self.app.start_import(
+            Path(path), lambda: (library.find_shoot(name) or library.create_shoot(name))["id"]
         )
         return self._follow("drives", started, task)
 

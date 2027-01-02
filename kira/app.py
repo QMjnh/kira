@@ -7,6 +7,7 @@ import os
 import secrets
 import shutil
 import time
+from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 
@@ -119,6 +120,18 @@ class KiraApp:
 
     # -- Tasks that both their own page and Sync can start -------------------------------
 
+    def start_import(self, source: Path, shoot_for: Callable[[], str]) -> dict:
+        """``shoot_for`` finds or creates the shoot only once the import slot is reserved."""
+        return self.tasks.start(
+            "import",
+            f"Import {source.name or source}",
+            lambda task, shoot_id: self.library.import_folder(
+                source, shoot_id, progress=task.progress, cancelled=task.cancelled
+            ),
+            conflicts=("import",),
+            prepare=shoot_for,
+        )
+
     def start_drive_check(self) -> dict:
         return self.tasks.start(
             "drive-check", "Check Google Drive", self.drive.check, conflicts=("drive-backup", "drive-restore")
@@ -135,7 +148,10 @@ class KiraApp:
 
     def start_drive_restore(self) -> dict:
         return self.tasks.start(
-            "drive-restore", "Restore missing files from Drive", self.drive.restore, conflicts=("drive-backup",)
+            "drive-restore",
+            "Restore missing files from Drive",
+            self.drive.restore,
+            conflicts=("drive-check", "drive-backup"),
         )
 
     def start_card_backup(self, folder: Path, all_jpegs: bool) -> dict:

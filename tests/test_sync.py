@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import shutil
 import threading
@@ -18,6 +19,7 @@ from test_library_api import FakeWeb, make_photo
 from kira import drive as drive_module
 from kira import google_auth
 from kira.api import KiraRequestHandler
+from kira.errors import KiraError
 from kira.google_auth import DRIVE_SCOPE, PHOTOS_APPEND_SCOPE, GoogleError
 from kira.gphotos import google_hash_of
 from kira.media import utc_now
@@ -450,19 +452,89 @@ class RunTest(SyncTest):
         [entry] = self.check()["drives"]["found"]
         self.assertEqual(entry["photos"]["new"], 52 - len(seen))
 
-    def test_a_backup_and_a_drive_check_never_overlap(self) -> None:
+    def test_drive_work_never_overlaps_whichever_starts_first(self) -> None:
         self.connect_google()
-        started, go = threading.Event(), threading.Event()
-
-        def backup(task):
-            started.set()
-            go.wait(10)
-
-        self.app.drive.backup = backup
+        go = threading.Event()
         self.addCleanup(go.set)
-        self.ask("POST", "/api/backup/run")
-        self.assertTrue(started.wait(10))
+        drive = self.app.drive
+        drive.check = drive.backup = drive.restore = lambda task: go.wait(10)
+        starts = (self.app.start_drive_check, self.app.start_drive_backup, self.app.start_drive_restore)
+        for first, second in itertools.permutations(starts, 2):
+            with self.subTest(first=first.__name__, second=second.__name__):
+                running = first()
+                with self.assertRaises(KiraError) as refused:
+                    second()
+                self.assertEqual(refused.exception.status, 409)
+                self.assertEqual(first()["id"], running["id"])
+                go.set()
+                self.assertTrue(self.app.tasks.tasks[running["id"]].ended.wait(10))
+                go.clear()
+        self.app.start_drive_backup()
         self.assertIn("Already running", self.check()["drive"]["error"])
+
+    def test_a_second_import_is_refused_and_leaves_no_empty_shoot(self) -> None:
+        card, folder = self.card(), self.temp / "phone"
+        make_photo(folder / "IMG_0001.JPG", taken=TAKEN.format(7), seed=7)
+        steps = {"steps": [{"step": "card", "path": card, "shoot_name": "From the card"}]}
+        real, reading, go = self.library.import_folder, threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def held(*args, **kwargs):
+            reading.set()
+            go.wait(10)
+            return real(*args, **kwargs)
+
+        def import_from(source, name):
+            return self.ask("POST", "/api/import", {"source": str(source), "shoot_name": name})
+
+        with patch.object(self.library, "import_folder", side_effect=held):
+            first = import_from(folder, "From the phone")
+            self.assertTrue(reading.wait(10))
+            status, refused = import_from(card, "Refused")
+            self.assertEqual((status, refused["error"]), (409, "Already running: Import phone. Wait for it to finish."))
+            self.finish(self.ask("POST", "/api/sync/run", steps))
+            [outcome] = self.ask("GET", "/api/sync")[1]["outcomes"]
+            self.assertEqual(outcome["error"], refused["error"])
+            names = {shoot["name"] for shoot in self.library.shoots.values()}
+            self.assertEqual(names, {"2026-07 NYC", "From the phone"})
+            go.set()
+            self.assertEqual(self.finish(first)["result"]["counts"], {"new": 1})
+
+            reading.clear()
+            go.clear()
+            run = self.ask("POST", "/api/sync/run", steps)
+            self.assertTrue(reading.wait(10))
+            self.assertEqual(import_from(folder, "Refused")[0], 409)
+            self.assertIsNone(self.library.find_shoot("Refused"))
+            go.set()
+            self.finish(run)
+        [outcome] = self.ask("GET", "/api/sync")[1]["outcomes"]
+        self.assertEqual(outcome["result"]["counts"], {"new": 2})
+
+    def test_an_import_from_its_own_page_can_be_stopped_and_picked_up_again(self) -> None:
+        folder = self.temp / "phone"
+        for number in range(10, 40):
+            make_photo(folder / f"IMG_00{number}.JPG", taken=f"2026:07:02 10:00:{number}", seed=number, size=(200, 420))
+        real, seen, go = self.library.ingest_file, [], threading.Event()
+
+        def ingest(*args, **kwargs):
+            go.wait(10)
+            seen.append(args[0].name)
+            if len(seen) == 3:
+                self.ask("POST", f"/api/tasks/{task['id']}/cancel")
+            return real(*args, **kwargs)
+
+        body = {"source": str(folder), "shoot_name": "Boston"}
+        with patch.object(self.library, "ingest_file", side_effect=ingest):
+            reply = self.ask("POST", "/api/import", body)
+            task = reply[1]
+            go.set()
+            self.assertEqual(self.finish(reply)["state"], "cancelled")
+        self.assertLess(len(seen), 20)
+        self.assertEqual(len(self.library.find_shoot("Boston")["photos"]), len(seen))
+        self.assertEqual(list((self.temp / "Library" / ".kira-staging").iterdir()), [])
+        again = self.finish(self.ask("POST", "/api/import", body))["result"]
+        self.assertEqual(again["counts"], {"duplicate": len(seen), "new": 30 - len(seen)})
 
 
 class FinalsCheckTest(SyncTest):
