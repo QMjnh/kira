@@ -1,4 +1,4 @@
-"""Makes missing grid tiles ahead of time, but only while nothing else needs the library drive."""
+"""Makes missing grid tiles and signatures ahead of time, but only while nothing else needs the library drive."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import re
 import shutil
 import threading
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from io import BytesIO
 from pathlib import Path
 
@@ -86,13 +86,13 @@ def move_old_previews(library: Library) -> Iterator[None]:
 
 
 class TileMaker:
-    """Works through the library one tile at a time, so whatever is urgent waits for one tile at most."""
+    """Works through the library one photo at a time, so whatever is urgent waits for one photo at most."""
 
     def __init__(self, library: Library, tasks: TaskRunner) -> None:
         self.library = library
         self.tasks = tasks
         self._made = 0
-        self._failed: set[tuple] = set()  # files without a preview, which would be read in vain every time
+        self._failed: set[tuple] = set()  # what cannot be made, for which files would be read in vain every time
         self._requests = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -112,7 +112,7 @@ class TileMaker:
         self._requests += 1
 
     def _state(self) -> tuple[int, int]:
-        """Differs once there may be other tiles to make."""
+        """Differs once there may be more to make."""
         return self.library.changes, self._requests
 
     def _run(self) -> None:
@@ -129,35 +129,41 @@ class TileMaker:
             finished = state
 
     def fill(self) -> bool:
-        """Make every missing tile. False when there is a reason to look again: a changed library or no drive."""
+        """Make all that is missing. False when there is a reason to look again: a changed library or no drive."""
         state, root = self._state(), self.library.root
         if root is None or not root.is_dir() or not self._wait_for_drive(root):
             return False
         for _ in move_old_previews(self.library):
             if not self._wait_for_drive(root):
                 return False
-        if not self.library.preview_enabled("grid"):
-            return True
-        tiles = [tile for tile in self.library.missing_tiles() if tile not in self._failed]
+        if self.library.preview_enabled("grid"):
+            if not self._make(self.library.missing_tiles(), self._tile, root, state):
+                return False
+            if self._made:
+                log.info("Made %s grid tiles in the background", self._made)
+                self._made = 0
+        return self._make(self.library.unsigned_photos(), self.library.sign_photo, root, state)
+
+    def _tile(self, shoot_id: str, photo_id: str, name: str, qe: str) -> None:
+        self.library.preview(shoot_id, photo_id, name, 480, qe=qe)
+        self._made += 1
+
+    def _make(self, missing: list[tuple], make: Callable[..., None], root: Path, state: tuple[int, int]) -> bool:
+        jobs = [job for job in missing if job not in self._failed]
         retried = set()
-        for tile in tiles:
+        for job in jobs:
             if not self._wait_for_drive(root) or self._state() != state:
                 return False
-            shoot_id, photo_id, name, qe = tile
             try:
-                self.library.preview(shoot_id, photo_id, name, 480, qe=qe)
-                self._made += 1
-            except KiraError:
+                make(*job)
+            except (KiraError, OSError):
                 if not root.is_dir():
                     return False
-                if tile in retried:
-                    self._failed.add(tile)
+                if job in retried:
+                    self._failed.add(job)
                 else:  # another program may have held the file for a moment, so try once more at the end
-                    retried.add(tile)
-                    tiles.append(tile)
-        if self._made:
-            log.info("Made %s grid tiles in the background", self._made)
-            self._made = 0
+                    retried.add(job)
+                    jobs.append(job)
         return True
 
     def _wait_for_drive(self, root: Path) -> bool:

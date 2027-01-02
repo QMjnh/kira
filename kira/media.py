@@ -18,8 +18,13 @@ from .errors import KiraError
 CHUNK_COPY_SIZE = 4 * 1024 * 1024
 INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 EDIT_SUFFIX = re.compile(
-    r"(?:[\s_-]+(?:(?:edited?|edit|final|copy|lr|lightroom|google)(?:[\s_-]*v?\d+)?|v\d+)|\s*\(\d+\))$", re.IGNORECASE
+    # After a clock time, as in "WhatsApp Image 2026-08-18 at 02.47.56 (1)", the number counts different photos.
+    r"(?:[\s_-]+(?:(?:edited?|edit|final|copy|lr|lightroom|google)(?:[\s_-]*v?\d+)?|v\d+)"
+    r"|(?<!\s)(?<!\d\.\d\d\.\d\d)\s*\(\d+\))$",
+    re.IGNORECASE,
 )
+# What Kira calls an upload that comes without a name. Several can arrive in one second, so it says nothing about them.
+UNNAMED_UPLOAD = re.compile(r"ipad-\d{8}-\d{6}\b")
 # iPhone exports name the edited render IMG_E1234, the original's adjustments IMG_O1234.AAE
 # and the edit archive IMG_A1234, all belonging to the capture IMG_1234.
 APPLE_VARIANT = re.compile(r"^(IMG)_([EOA])(\d{4})$", re.IGNORECASE)

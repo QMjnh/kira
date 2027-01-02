@@ -107,7 +107,7 @@ ruff format .
 | `kira/preview_cache.py` | Previews on the library drive, in `Kira Cache` next to the photo folder: large ones as JPEG files, grid tiles appended to one `.tiles` file per shoot or Google Photos month. The `tiles` table in the SQLite state says where in it each tile is. |
 | `kira/quick_edit.py` | Non-destructive Quick Edit normalization, affine geometry/inscribed crop math, Pillow preview/export pipeline (`render_quick_edit_jpeg` with EXIF preservation). |
 | `kira/metadata.py` | Header-only capture metadata parsing (JPEG, TIFF-based RAW, HEIC, QuickTime, XMP capture times) without decoding pixels; RAW embedded preview extraction. |
-| `kira/visual.py` | Visual signatures and perceptual distances used to separate edits from copies and resolve burst captures. |
+| `kira/visual.py` | Perceptual hashes and distances used to separate edits from copies, resolve burst captures and find a picture that lost its date. |
 | `kira/media.py` | Shared helpers: extension tables, SHA-256 hashing, pixel-identity edit digests (including ICC profile), atomic file writes, safe names, folder browsing. |
 | `kira/statedb.py` | SQLite store for rebuildable state: import receipts, review items, outbox, iPad replacement tracking, trash log, Drive archives & legacy replicas, Google Photos index & managed albums. |
 | `kira/ipad.py` | iPad `Outbox`: queueing with repeat-send guard, Lightroom & chunked Apple Photos delivery, receiving edits, and single-pass `Kira Cleanup` batch replacement (`exact` and `fast` transfer modes). |
@@ -122,7 +122,7 @@ ruff format .
 | `kira/google_signin.py` | Isolated Chrome/Edge DevTools sign-in flow using `websocket-client` to capture verified Google Photos cookies without touching the user's everyday browser profile. |
 | `kira/http_pool.py` | Shared HTTP sessions (`requests`) and a bounded-RAM multi-stream `Range` downloader. |
 | `kira/winshell.py` | Windows calls through `ctypes`: COM helpers for shortcuts, File Explorer's video frames, listing drives, how busy a drive is, and keeping the PC awake during tasks and iPad transfers. |
-| `kira/tiles.py` | `TileMaker`: makes missing grid tiles in the background, one at a time. It pauses while a Kira task runs or any program uses the library drive, and goes on after the drive has rested for 3 seconds. It first moves the previews Kira 1.0.0 kept in the working folder. |
+| `kira/tiles.py` | `TileMaker`: makes missing grid tiles, then missing perceptual hashes, in the background, one at a time. It pauses while a Kira task runs or any program uses the library drive, and goes on after the drive has rested for 3 seconds. It first moves the previews Kira 1.0.0 kept in the working folder. |
 | `kira/tasks.py` | Background task runner with progress, cancellation, and `ordered_parallel` worker helper. |
 
 ### Frontend (`web/`) & Scripts (`scripts/`)
@@ -165,7 +165,10 @@ Every ingest path (card/folder import, browser drag-and-drop, iPad upload, Googl
    - Editor output → next `_editN` version.
    - Unedited same-name file → paired original (RAW + JPEG), higher-resolution original (demoting the older one), or recompressed duplicate in `_copies/`.
 3. **Burst disambiguation (multiple shots in the same second):** Compared visually (`kira/visual.py`) against only those candidate shots; ambiguous matches go to **Review**.
-4. **No capture metadata:** Matched by filename stem and visual appearance within the shoot (or within the 60-day iPad sent window for iPad uploads); otherwise queued in **Review** or filed as a new photo.
+4. **No photo from the same time:** Matched by file name within the shoot (or the 60-day iPad sent window for iPad uploads), unless the two look clearly different. Names Kira made up for unnamed uploads do not count.
+5. **Same picture anywhere in the library:** Undated files, edits and iPad uploads are compared with every photo by perceptual hash. Matches wait in **Review**: looks alone never file anything. Without one, an iPad upload waits in **Review** too, and any other file becomes a new photo.
+
+**Review** searches for the same picture each time it is opened, so photos imported or hashed later are found as well. `TileMaker` computes missing hashes in the background, from the grid tiles where there are any.
 
 ### Storage invariants & Quick Edit
 

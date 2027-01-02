@@ -385,7 +385,7 @@ details summary { cursor: pointer; }
   .dialog-body { grid-template-columns: 1fr; grid-template-rows: 55% 45%; }
   .review-item { grid-template-columns: 1fr; }
   .review-item > img { width: 100%; }
-  .candidate { grid-template-columns: 48px 1fr; }
+  .candidate { grid-template-columns: auto 1fr; justify-items: start; }
   .grid-2 { grid-template-columns: 1fr; }
   .photo-grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); }
 }

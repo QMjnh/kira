@@ -2710,6 +2710,7 @@
             </div>`).join('')}</div>
           <div class="row">
             <button class="quiet-button small" type="button" data-action="new">It's a new photo</button>
+            <select class="small" aria-label="Shoot for the new photo">${state.library.shoots.map((shoot) => `<option value="${shoot.id}" ${shoot.id === item.shoot_id ? 'selected' : ''}>${escapeHtml(shoot.name)}</option>`).join('')}</select>
             <button class="danger-button small" type="button" data-action="discard">Discard</button>
           </div>
         </div>
@@ -2719,9 +2720,10 @@
   el('review-list').addEventListener('click', (event) => {
     const button = event.target.closest('[data-action]');
     if (!button) return;
-    const id = button.closest('[data-review]').dataset.review;
+    const item = button.closest('[data-review]');
+    const shoot = button.dataset.action === 'new' ? item.querySelector('select').value : button.dataset.shoot;
     guarded(button, async () => {
-      await post(`/api/review/${id}`, {action: button.dataset.action, shoot_id: button.dataset.shoot, photo_id: button.dataset.photo});
+      await post(`/api/review/${item.dataset.review}`, {action: button.dataset.action, shoot_id: shoot, photo_id: button.dataset.photo});
       await Promise.all([loadReview(), loadLibrary()]);
     });
   });
