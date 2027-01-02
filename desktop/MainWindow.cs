@@ -6,6 +6,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -150,6 +151,7 @@ sealed class MainWindow : Form
             navigation.Cancel = true;
             OpenInBrowser(navigation.Uri);
         };
+        core.ContextMenuRequested += (_, request) => OfferPath(core, request);
         core.WebMessageReceived += (_, message) =>
         {
             if (!IsKira(message.Source)) return;
@@ -167,6 +169,35 @@ sealed class MainWindow : Form
                 await StartAsync("Starting Kira…");
             }));
         };
+    }
+
+    /// <summary>A picture's address is of no use outside Kira, so its menu copies the path of the file instead.</summary>
+    async void OfferPath(CoreWebView2 core, CoreWebView2ContextMenuRequestedEventArgs request)
+    {
+        var address = request.ContextMenuTarget.SourceUri; // HasSourceUri is false even for pictures
+        if (string.IsNullOrEmpty(address)) return;
+        var items = request.MenuItems;
+        var place = items.ToList().FindIndex(item => item.Name is "copyImageLocation" or "copyLink"); // picture, video
+        if (place < 0) return;
+        items.RemoveAt(place);
+        using var menu = request.GetDeferral();
+        var path = await backend.FilePathAsync(address);
+        if (path == null) return;
+        var copy = core.Environment.CreateContextMenuItem("Copy file path", null, CoreWebView2ContextMenuItemKind.Command);
+        copy.CustomItemSelected += (_, _) => BeginInvoke(new Action(() => Copy(path)));
+        items.Insert(place, copy);
+    }
+
+    void Copy(string text)
+    {
+        try
+        {
+            Clipboard.SetText(text);
+        }
+        catch (ExternalException) // another program kept the clipboard open
+        {
+            Tell(new { type = "problem", message = "Windows could not copy the path. Try again." });
+        }
     }
 
     async void Answer(string json)
