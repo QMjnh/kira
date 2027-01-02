@@ -139,6 +139,24 @@ class SourceBrowserTest(unittest.TestCase):
         self.assertEqual(conflict.exception.code, 409)
         self.assertEqual(note.read_bytes(), b"personal note")
 
+    def test_checking_a_second_folder_is_refused_while_one_is_running(self) -> None:
+        go = threading.Event()
+        self.addCleanup(go.set)
+        folders = [self.card / "one", self.card / "two"]
+        for folder in folders:
+            folder.mkdir(parents=True)
+        real = self.app.sources.scan
+        self.app.sources.scan = lambda *args, **kwargs: go.wait(10) and real(*args, **kwargs)
+        first = self.request("POST", "/api/source/scan", {"path": str(folders[0])})
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            self.request("POST", "/api/source/scan", {"path": str(folders[1])})
+        self.assertEqual(refused.exception.code, 409)
+        go.set()
+        self.assertEqual(self.wait(first)["state"], "done")
+        self.assertEqual(
+            self.wait(self.request("POST", "/api/source/scan", {"path": str(folders[1])}))["state"], "done"
+        )
+
     def test_browse_scan_duplicates_links_and_clean_up(self) -> None:
         dcim = self.card / "DCIM"
         make_photo(dcim / "DSC00001.JPG", taken="2026:07:01 10:00:00", seed=1)

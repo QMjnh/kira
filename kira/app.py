@@ -7,6 +7,7 @@ import os
 import secrets
 import shutil
 import time
+from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 
@@ -118,6 +119,18 @@ class KiraApp:
             self.library.state.set("ipad_seen_at", utc_now())
 
     # -- Tasks that both their own page and Sync can start -------------------------------
+
+    def start_import(self, source: Path, shoot_for: Callable[[], str]) -> dict:
+        """``shoot_for`` finds or creates the shoot only once the import slot is reserved."""
+        return self.tasks.start(
+            "import",
+            f"Import {source.name or source}",
+            lambda task, shoot_id: self.library.import_folder(
+                source, shoot_id, progress=task.progress, cancelled=task.cancelled
+            ),
+            conflicts=("import",),
+            prepare=shoot_for,
+        )
 
     def start_drive_check(self) -> dict:
         return self.tasks.start(
